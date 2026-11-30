@@ -1,10 +1,17 @@
 # launch_all.py
-# version 2.5 - Central Resource Manager (Fix Graceful Shutdown)
+# version 2.6 - Central Resource Manager (Fix Graceful Shutdown)
+# V2.6 (30.11.2026): Pfade relativ zu dieser Datei statt fest /home/admin/projects/slarc
+#       (Ordner auf dem Pi heißt inzwischen SLARC); venv-Ordner gesucht (SLARC_VENVS,
+#       ~/projects/slarc/venvs, ~/projects/SLARC/venvs); fehlende venv -> überspringen statt
+#       Absturz. Neu: "llm" (llama-server über utilities/llm_server.sh) und "brain"
+#       (ai/brain_main.py). llama-server bekommt oom_score_adj +800, damit bei Speichermangel
+#       er zuerst geht und nicht Motion oder Vision. Optionen --only, --skip, --no-llm.
 #
 # Launches all subsystems with proper Shared Memory and Semaphore setup.
 # Cleans up resources on shutdown.
 
 
+import argparse
 import subprocess
 import os
 import signal
@@ -15,10 +22,33 @@ import posix_ipc
 
 # --- 1. CONFIGURATION ---
 
-# Define Paths
-SRC_DEV_DIR = "/home/admin/projects/slarc/src_dev"
+# Define Paths (V2.6: relativ zu dieser Datei)
+SRC_DEV_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_DIR = os.path.dirname(SRC_DEV_DIR)
 VISION_MAIN_PATH = os.path.join(SRC_DEV_DIR, "vision", "vision_main.py")
 AI_MAIN_PATH = os.path.join(SRC_DEV_DIR, "ai", "ai_main.py")
+BRAIN_MAIN_PATH = os.path.join(SRC_DEV_DIR, "ai", "brain_main.py")
+LLM_SERVER_SH = os.path.join(REPO_DIR, "utilities", "llm_server.sh")
+
+
+def find_venv_dir():
+    """venv-Ordner: SLARC_VENVS, sonst der erste vorhandene Kandidat (Schreibweise slarc/SLARC)."""
+    home = os.path.expanduser("~")
+    for d in [os.environ.get("SLARC_VENVS"),
+              os.path.join(home, "projects", "slarc", "venvs"),
+              os.path.join(home, "projects", "SLARC", "venvs"),
+              os.path.join(os.path.dirname(REPO_DIR), "venvs"),
+              os.path.join(REPO_DIR, "venvs")]:
+        if d and os.path.isdir(d):
+            return d
+    return os.path.join(home, "projects", "slarc", "venvs")
+
+
+VENV_DIR = find_venv_dir()
+
+
+def venv_python(name):
+    return os.path.join(VENV_DIR, name, "bin", "python")
 
 # Vision System Shared Memory Constants
 IN_WIDTH, IN_HEIGHT = 1440, 1080
@@ -33,32 +63,45 @@ AI_READY_SEM_NAME = "/slarc_ai_ready" # Post-Processor -> AI
 # Define subprocesses configuration
 PROCESS_CONFIG = [
     {
+        "name": "llm",
+        "venv": "/bin/bash",                      # kein Python: Shell-Skript startet llama-server
+        "script": LLM_SERVER_SH,
+        "sync_args": [],
+        "oom_score_adj": 800                      # bei Speichermangel zuerst opfern
+    },
+    {
         "name": "vision", 
-        "venv": "/home/admin/projects/slarc/venvs/vision/bin/python",
+        "venv": venv_python("vision"),
         "script": VISION_MAIN_PATH,
         "sync_args": [FRAME_READY_SEM_NAME, AI_READY_SEM_NAME]
     },
     {
         "name": "ai", 
-        "venv": "/home/admin/projects/slarc/venvs/ai/bin/python",
+        "venv": venv_python("ai"),
         "script": AI_MAIN_PATH,
         "sync_args": [AI_READY_SEM_NAME]
     },
     {
+        "name": "brain",
+        "venv": venv_python("ai"),
+        "script": BRAIN_MAIN_PATH,
+        "sync_args": []
+    },
+    {
         "name": "motion_control",
-        "venv": "/home/admin/projects/slarc/venvs/motion_control/bin/python",
+        "venv": venv_python("motion_control"),
         "script": os.path.join(SRC_DEV_DIR, "motion_control", "motion_control_main.py"),
         "sync_args": []
     },
     {
         "name": "sensors",
-        "venv": "/home/admin/projects/slarc/venvs/sensors/bin/python",
+        "venv": venv_python("sensors"),
         "script": os.path.join(SRC_DEV_DIR, "sensors", "sensors_main.py"),
         "sync_args": []
     },
     {
         "name": "slam",
-        "venv": "/home/admin/projects/slarc/venvs/slam/bin/python",
+        "venv": venv_python("slam"),
         "script": os.path.join(SRC_DEV_DIR, "slam", "slam_main.py"),
         "sync_args": []
     }
@@ -106,18 +149,24 @@ def create_posix_semaphores():
             shutdown_all(None, None)
             sys.exit(1)
 
-def launch_all_subsystems():
+def launch_all_subsystems(selected=None):
     """Launches all subsystems using subprocess.Popen."""
-    print("[launcher] Starting all subsystems...")
+    print(f"[launcher] Starting all subsystems (Repo {REPO_DIR}, venvs {VENV_DIR})...")
     for config in PROCESS_CONFIG:
+        if selected is not None and config["name"] not in selected:
+            continue
         script_path = config["script"]
         
         # Check if file exists before launching
         if not os.path.exists(script_path):
             print(f"[launcher WARNING] Subsystem script '{config['name']}' not found at: {script_path}. Skipping launch.")
             continue
+        if not os.path.exists(config["venv"]):
+            print(f"[launcher WARNING] Interpreter for '{config['name']}' not found: {config['venv']} "
+                  f"(utilities/setup_venvs.sh). Skipping launch.")
+            continue
             
-        print(f"[launcher] Starting {config['name']} using VENV: {os.path.dirname(os.path.dirname(config['venv']))}...")
+        print(f"[launcher] Starting {config['name']} with {config['venv']}...")
         
         # Build command: [venv_python_path, script_path, sync_arg1, sync_arg2, ...]
         command = [config["venv"], script_path] + config["sync_args"]
@@ -126,6 +175,14 @@ def launch_all_subsystems():
         # This is necessary for robust signal handling using os.killpg.
         p = subprocess.Popen(command, start_new_session=True)
         
+        # V2.6: bei Speichermangel diesen Prozess zuerst beenden (erhöhen geht ohne root)
+        if config.get("oom_score_adj"):
+            try:
+                with open(f"/proc/{p.pid}/oom_score_adj", "w") as f:
+                    f.write(str(config["oom_score_adj"]))
+            except OSError as e:
+                print(f"[launcher WARNING] oom_score_adj für {config['name']} nicht gesetzt: {e}")
+
         # Store process info for clean shutdown
         processes.append({"name": config["name"], "process": p})
 
@@ -149,8 +206,8 @@ def shutdown_all(sig, frame):
                 # Send SIGINT to the entire process group (PGID is the PID due to start_new_session=True)
                 os.killpg(p.pid, signal.SIGINT)
                 
-                # Wait for the process to exit gracefully
-                p.wait(timeout=5)
+                # Wait for the process to exit gracefully (llama-server gibt ~4 GB frei: länger)
+                p.wait(timeout=15 if name == "llm" else 5)
                 print(f" -> {name} terminated successfully.")
                 
             except ProcessLookupError:
@@ -192,15 +249,27 @@ def shutdown_all(sig, frame):
 # --- 3. MAIN EXECUTION ---
 
 if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="SLARC: alle Teilsysteme starten")
+    ap.add_argument("--only", default="", help="nur diese, kommagetrennt (z. B. llm,brain)")
+    ap.add_argument("--skip", default="", help="diese nicht starten, kommagetrennt")
+    ap.add_argument("--no-llm", action="store_true", help="ohne llama-server und Brain (~4,3 GB weniger)")
+    args = ap.parse_args()
+    names = [c["name"] for c in PROCESS_CONFIG]
+    selected = set(x for x in args.only.split(",") if x) or set(names)
+    selected -= set(x for x in args.skip.split(",") if x)
+    if args.no_llm:
+        selected -= {"llm", "brain"}
+
     # Register the shutdown handler for Ctrl+C
     signal.signal(signal.SIGINT, shutdown_all)
+    signal.signal(signal.SIGTERM, shutdown_all)
 
     # 1. Create all global resources
     create_global_shm()
     create_posix_semaphores()
     
     # 2. Launch all systems via Popen
-    launch_all_subsystems()
+    launch_all_subsystems(selected)
     
     print("\n[launcher] All running subsystems initiated. Press Ctrl+C to stop.")
     
