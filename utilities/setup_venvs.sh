@@ -2,10 +2,14 @@
 
 # =============================================================================
 # setup_venvs.sh
-# Version 2.0 (13.11.2026)
+# Version 2.1 (01.12.2026)
 # Richtet alle virtuellen Environments für das SLARC-Projekt ein, installiert den
 # Hailo-Stack (hailo-all), baut llama-server für das High-Level-Brain und lädt die Modelle.
 #
+# V2.1: - venvs im Projektordner (<Repo>/venvs, per .gitignore ausgenommen) statt fest
+#         ~/projects/slarc/venvs; der Ordner heißt auf dem Pi inzwischen SLARC. SLARC_VENVS
+#         überschreibt. Aliase in ~/.bashrc mit altem Pfad werden ersetzt.
+#       - Neuer Alias slarc-start (src_dev/launch_all.py mit venv slarc_base).
 # V2.0: - Läuft immer als normaler User. Mit sudo gestartet, startet es sich selbst als
 #         SUDO_USER neu; sudo nur noch für apt/Hailo. Vorher gehörten venvs, Modelle und
 #         ~/llama-cpp-python root. Solche Ordner werden einmalig zurückgegeben (chown).
@@ -70,7 +74,9 @@ USER_HOME="$HOME"
 echo "👤 Running setup for user: $ACTUAL_USER (home: $USER_HOME)"
 
 # Base directory for venvs
-VENV_DIR="$USER_HOME/projects/slarc/venvs"
+# [V2.1] im Projektordner, unabhängig von dessen Schreibweise (slarc/SLARC)
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+VENV_DIR="${SLARC_VENVS:-$REPO_DIR/venvs}"
 
 # Festes Verzeichnis für das llama-cpp-python Repository
 LLAMA_REPO_DIR="$USER_HOME/llama-cpp-python"
@@ -528,6 +534,12 @@ install_bashrc_aliases() {
     local bashrc="${USER_HOME}/.bashrc"
     local marker="# SLARC venv shortcuts"
 
+    # [V2.1] Block mit altem venv-Pfad (z. B. ~/projects/slarc) entfernen und neu schreiben
+    if grep -q "$marker" "$bashrc" 2>/dev/null && ! grep -qF "source ${VENV_DIR}/ai/bin/activate" "$bashrc"; then
+        echo "🔧 Ersetze SLARC venv aliases mit altem Pfad in ${bashrc}..."
+        sed -i "/^${marker}\$/,/^alias venv-off=/d" "$bashrc"
+    fi
+
     # Idempotent: nur einfügen wenn der Marker noch nicht vorhanden ist
     if grep -q "$marker" "$bashrc" 2>/dev/null; then
         echo "✅ SLARC venv aliases already in ${bashrc}."
@@ -550,6 +562,9 @@ EOF
 
     # [V2.0] eigener Marker, damit bestehende Installationen den Alias nachträglich bekommen
     local marker_llm="# SLARC llm-server shortcut"
+    if grep -q "$marker_llm" "$bashrc" 2>/dev/null && ! grep -qF "bash ${SCRIPT_DIR}/llm_server.sh" "$bashrc"; then
+        sed -i "/^${marker_llm}\$/,/^alias llm-server=/d" "$bashrc"          # [V2.1] alter Pfad
+    fi
     if grep -q "$marker_llm" "$bashrc" 2>/dev/null; then
         echo "✅ llm-server alias already in ${bashrc}."
     else
@@ -559,6 +574,22 @@ ${marker_llm}
 alias llm-server='bash ${SCRIPT_DIR}/llm_server.sh'
 EOF
         echo "✅ Alias llm-server added (startet den Brain-Server, siehe utilities/llm_server.sh)."
+    fi
+
+    # [V2.1] Gesamtstart; Optionen gehen durch (slarc-start --no-llm, --only llm,brain)
+    local marker_start="# SLARC start shortcut"
+    if grep -q "$marker_start" "$bashrc" 2>/dev/null && ! grep -qF "${REPO_DIR}/src_dev/launch_all.py" "$bashrc"; then
+        sed -i "/^${marker_start}\$/,/^alias slarc-start=/d" "$bashrc"
+    fi
+    if grep -q "$marker_start" "$bashrc" 2>/dev/null; then
+        echo "✅ slarc-start alias already in ${bashrc}."
+    else
+        cat >> "$bashrc" << EOF
+
+${marker_start}
+alias slarc-start='${VENV_DIR}/slarc_base/bin/python ${REPO_DIR}/src_dev/launch_all.py'
+EOF
+        echo "✅ Alias slarc-start added (startet alle Teilsysteme, src_dev/launch_all.py)."
     fi
 }
 
@@ -590,3 +621,4 @@ echo "   - llama-server:             $LLAMA_SERVER_BIN"
 echo "   - llama-cpp-python Repo:    $LLAMA_REPO_DIR"
 echo "   - Modelle:                  $MODELS_DIR"
 echo "   - venvs:                    $VENV_DIR"
+echo "   - Alles starten:            slarc-start   (Optionen: --no-llm, --only, --skip)"

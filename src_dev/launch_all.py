@@ -1,5 +1,8 @@
 # launch_all.py
-# version 2.6 - Central Resource Manager (Fix Graceful Shutdown)
+# version 2.7 - Central Resource Manager (Fix Graceful Shutdown)
+# V2.7 (01.12.2026): Ohne posix_ipc (System-Python) startet sich der Launcher selbst mit dem
+#       Python der venv slarc_base bzw. vision neu; „python3 src_dev/launch_all.py“ reicht.
+#       venv-Ordner im Projekt (REPO/venvs) wird zuerst gesucht.
 # V2.6 (30.11.2026): Pfade relativ zu dieser Datei statt fest /home/admin/projects/slarc
 #       (Ordner auf dem Pi heißt inzwischen SLARC); venv-Ordner gesucht (SLARC_VENVS,
 #       ~/projects/slarc/venvs, ~/projects/SLARC/venvs); fehlende venv -> überspringen statt
@@ -18,7 +21,6 @@ import signal
 import sys
 import time
 from multiprocessing import shared_memory
-import posix_ipc
 
 # --- 1. CONFIGURATION ---
 
@@ -35,10 +37,10 @@ def find_venv_dir():
     """venv-Ordner: SLARC_VENVS, sonst der erste vorhandene Kandidat (Schreibweise slarc/SLARC)."""
     home = os.path.expanduser("~")
     for d in [os.environ.get("SLARC_VENVS"),
+              os.path.join(REPO_DIR, "venvs"),                     # [V2.7] zuerst im Projekt
               os.path.join(home, "projects", "slarc", "venvs"),
               os.path.join(home, "projects", "SLARC", "venvs"),
-              os.path.join(os.path.dirname(REPO_DIR), "venvs"),
-              os.path.join(REPO_DIR, "venvs")]:
+              os.path.join(os.path.dirname(REPO_DIR), "venvs")]:
         if d and os.path.isdir(d):
             return d
     return os.path.join(home, "projects", "slarc", "venvs")
@@ -49,6 +51,22 @@ VENV_DIR = find_venv_dir()
 
 def venv_python(name):
     return os.path.join(VENV_DIR, name, "bin", "python")
+
+
+# [V2.7] posix_ipc gibt es nur in den venvs. Mit System-Python einmal in eine venv wechseln.
+try:
+    import posix_ipc
+except ImportError:
+    if not os.environ.get("SLARC_LAUNCH_REEXEC"):
+        for _name in ("slarc_base", "vision"):
+            _py = venv_python(_name)
+            # venv-Python ist meist ein Symlink auf /usr/bin/python3, daher über sys.prefix prüfen
+            if os.path.exists(_py) and os.path.realpath(sys.prefix) != os.path.realpath(os.path.join(VENV_DIR, _name)):
+                print(f"[launcher] posix_ipc fehlt in {sys.executable}, starte neu mit {_py}")
+                os.environ["SLARC_LAUNCH_REEXEC"] = "1"
+                os.execv(_py, [_py, os.path.abspath(__file__)] + sys.argv[1:])
+    sys.exit(f"[launcher ERROR] posix_ipc fehlt. venvs gesucht in {VENV_DIR}; "
+             "anlegen mit utilities/setup_venvs.sh oder SLARC_VENVS setzen.")
 
 # Vision System Shared Memory Constants
 IN_WIDTH, IN_HEIGHT = 1440, 1080
