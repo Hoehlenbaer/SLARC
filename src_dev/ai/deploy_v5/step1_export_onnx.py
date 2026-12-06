@@ -1,0 +1,244 @@
+"""
+step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
+
+Version 1.0 (06.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+
+Quelle der Gewichte (eine von beiden):
+    --deploy-pth  checkpoint_v5_0_deploy.pth   SWA-Mittel + Faltung, gespeichert vom V5.2-Notebook
+    --checkpoints a.pth b.pth ...              Trainings-Checkpoints, SWA wird hier neu gebildet
+                                               (V5.2: best + step_105228/104720/103488/102256/101024)
+
+Ablauf (wie das V5.2-Notebook, Zellen 5/7/8):
+    1. Modell in Trainingsstruktur bauen (deploy=False)
+    2. Gewichte: SWA aus Checkpoints ODER Faltung wie beim Speichern und dann den Deploy-Stand laden
+    3. RepConv falten (FPN/Geo-Stem ja, YOLO-Head nein), Deploy-Flags setzen
+    4. Export hexapod_v5_{backbone,geometry,detection}.onnx (opset 13, gleiche Ein-/Ausgangsnamen wie V5.2),
+       vereinfacht mit onnxsim (*_simplified.onnx)
+    5. Prüfung: PyTorch gegen ONNX Runtime (max. Abweichung), YOLO-Köpfe 46 Kanäle, Formen laut hef_layout
+    6. manifest.json mit Quelle, md5, Versionen, Formen
+
+Usage:
+    python step1_export_onnx.py --deploy-pth ~/<...>/checkpoints/checkpoint_v5_0_deploy.pth --out ~/slarc_models/V5.3
+    python step1_export_onnx.py --checkpoints ckpt/checkpoint_v5_0_best.pth ckpt/checkpoint_v5_0_step_105228.pth ... --out ...
+"""
+
+import argparse
+import contextlib
+import copy
+import hashlib
+import inspect
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+
+import numpy as np
+import torch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, '..'))
+with contextlib.redirect_stdout(io.StringIO()):
+    import fused_hexapod_v5 as fh          # noqa: E402  (Notebook-Ausgaben beim Import unterdrückt)
+import hef_layout as hl                     # noqa: E402
+
+PARTS = {
+    'backbone': {
+        'wrapper': fh.BackboneWrapper,
+        'inputs': [('input_layer1', (1, 1, 480, 640))],
+        'outputs': ['f_s4', 'f_s8', 'f_s16', 'f_s32'],
+    },
+    'geometry': {
+        'wrapper': fh.GeometryWrapper,
+        'inputs': [('f_s4_l', (1, 64, 120, 160)), ('f_s8_l', (1, 128, 60, 80)),
+                   ('f_s4_r', (1, 64, 120, 160)), ('f_s8_r', (1, 128, 60, 80))],
+        'outputs': ['disp_s4', 'normals_s4', 'disp_s8'],
+    },
+    'detection': {
+        'wrapper': fh.DetectionWrapper,
+        'inputs': [('f_s4_l', (1, 64, 120, 160)), ('f_s8_l', (1, 128, 60, 80)),
+                   ('f_s16_l', (1, 128, 30, 40)), ('f_s32_l', (1, 256, 15, 20)),
+                   ('normals_s4', (1, 3, 120, 160))],
+        'outputs': ['seg', 'yolo_s8', 'yolo_s16', 'yolo_s32'],
+    },
+}
+EXPECT_OUT = {**{k: v for k, v in hl.BACKBONE_OUT_SHAPES.items()},
+              **hl.GEOMETRY_OUT_SHAPES, **hl.DETECTION_OUT_SHAPES}
+
+
+def md5(path, chunk=1 << 20):
+    h = hashlib.md5()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(chunk), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def quiet(fn, *a, **k):
+    """Notebook-Funktionen geben viel aus (z. B. Modul-Repr bei den Deploy-Flags) – hier zusammenfassen."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        res = fn(*a, **k)
+    return res, buf.getvalue()
+
+
+def build_model():
+    cfg = copy.deepcopy(fh.CONFIG)
+    cfg['deploy'] = False
+    model, _ = quiet(fh.FusedHexapodModel, cfg)
+    return model.eval()
+
+
+def load_weights(args):
+    model = build_model()
+    info = {}
+    if args.checkpoints:
+        print(f"② SWA über {len(args.checkpoints)} Checkpoint(s)")
+        for p in args.checkpoints:
+            print(f"   {p}  md5 {md5(p)}")
+        sd = fh.compute_swa_state_dict(args.checkpoints)
+        _, log = quiet(fh.load_state_smart, model, sd)
+        print("   " + log.strip().replace("\n", "\n   "))
+        if 'Shape-Mismatch' in log or 'Fehlende Keys' in log:
+            sys.exit("❌ Gewichte passen nicht vollständig zum Modell (siehe oben)")
+        model.eval()
+        n, log = quiet(fh.fold_repconv, model)
+        quiet(fh.enable_deploy_flags, model)
+        print(f"③ RepConv gefaltet: {n} (YOLO-Head nicht)")
+        info['source'] = {'type': 'swa', 'checkpoints': [{'path': os.path.abspath(p), 'md5': md5(p)}
+                                                         for p in args.checkpoints]}
+        deploy_out = os.path.join(args.out, 'checkpoint_deploy.pth')
+        torch.save(model.state_dict(), deploy_out)
+        info['deploy_pth'] = {'path': deploy_out, 'md5': md5(deploy_out)}
+        print(f"   Deploy-Stand gespeichert: {deploy_out}")
+    else:
+        p = args.deploy_pth
+        print(f"② Deploy-Stand laden: {p}  md5 {md5(p)}")
+        n, _ = quiet(fh.fold_repconv, model)       # gleiche Struktur wie beim Speichern im Notebook
+        quiet(fh.enable_deploy_flags, model)
+        sd = torch.load(p, map_location='cpu', weights_only=False)
+        sd = sd.get('model_state_dict', sd.get('model_state', sd)) if isinstance(sd, dict) else sd
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+        missing = [k for k in missing if 'y_coords' not in k and 'x_coords' not in k]
+        if missing or unexpected:
+            sys.exit(f"❌ Deploy-Stand passt nicht: fehlend {missing[:5]} (…{len(missing)}), "
+                     f"unerwartet {unexpected[:5]} (…{len(unexpected)})")
+        print(f"   {len(sd)} Tensoren geladen, Struktur mit {n} gefalteten RepConv")
+        info['source'] = {'type': 'deploy_pth', 'path': os.path.abspath(p), 'md5': md5(p)}
+    return model.eval(), info
+
+
+def export(model, out_dir, opset, simplify):
+    try:
+        import onnx
+    except ImportError:
+        sys.exit("onnx fehlt (pip install onnx)")
+    kw = {}
+    if 'dynamo' in inspect.signature(torch.onnx.export).parameters:
+        kw['dynamo'] = False                      # alter Exporter wie im Notebook (torch 2.5)
+    paths = {}
+    for part, spec in PARTS.items():
+        wrapper = spec['wrapper'](model).eval()
+        dummy = tuple(torch.randn(*s) for _, s in spec['inputs'])
+        raw = os.path.join(out_dir, f'hexapod_v5_{part}.onnx')
+        with torch.no_grad():
+            torch.onnx.export(wrapper, dummy, raw, input_names=[n for n, _ in spec['inputs']],
+                              output_names=spec['outputs'], opset_version=opset,
+                              do_constant_folding=True, **kw)
+        onnx.checker.check_model(onnx.load(raw))
+        final = raw
+        if simplify:
+            try:
+                from onnxsim import simplify as onnxsim_simplify
+                m, ok = onnxsim_simplify(onnx.load(raw))
+                if ok:
+                    final = os.path.join(out_dir, f'hexapod_v5_{part}_simplified.onnx')
+                    onnx.save(m, final)
+                else:
+                    print(f"   ⚠️ onnxsim: Prüfung fehlgeschlagen, nehme Roh-ONNX für {part}")
+            except ImportError:
+                print("   ⚠️ onnxsim fehlt (pip install onnxsim) – Roh-ONNX wird verwendet")
+        paths[part] = final
+        print(f"④ {part:9} → {os.path.basename(final)}  ({os.path.getsize(final) / 1e6:.1f} MB)")
+    return paths
+
+
+def validate(model, paths, image=None):
+    import onnxruntime as ort
+    print("⑤ Prüfung PyTorch gegen ONNX Runtime")
+    torch.manual_seed(0)
+    ok_all = True
+    report = {}
+    for part, spec in PARTS.items():
+        wrapper = spec['wrapper'](model).eval()
+        if part == 'backbone' and image is not None:
+            x = [torch.from_numpy(((image.astype(np.float32) - hl.NORM_MEAN) / hl.NORM_STD)[None, None])]
+        else:
+            x = [torch.randn(*s) for _, s in spec['inputs']]
+        with torch.no_grad():
+            pt = wrapper(*x)
+        pt = pt if isinstance(pt, (list, tuple)) else [pt]
+        sess = ort.InferenceSession(paths[part], providers=['CPUExecutionProvider'])
+        ot = sess.run(None, {n: t.numpy() for (n, _), t in zip(spec['inputs'], x)})
+        names = [o.name for o in sess.get_outputs()]
+        report[part] = {}
+        for name, a, b in zip(names, pt, ot):
+            diff = float(np.abs(a.numpy() - b).max())
+            shape = tuple(b.shape[2:]) + (b.shape[1],)       # NCHW → (H, W, C)
+            want = EXPECT_OUT.get(name)
+            shape_ok = want is None or tuple(want) == shape
+            ok = diff < 1e-3 and shape_ok
+            ok_all &= ok
+            report[part][name] = {'shape_hwc': shape, 'max_diff': diff}
+            print(f"   {'✅' if ok else '❌'} {part:9} {name:11} {str(shape):16} max_diff {diff:.2e}"
+                  + ('' if shape_ok else f"  erwartet {want}"))
+    if not ok_all:
+        sys.exit("❌ Prüfung fehlgeschlagen")
+    return report
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Schritt 1: Export der drei ONNX-Teile')
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument('--deploy-pth', help='checkpoint_v5_0_deploy.pth aus dem V5.2-Notebook')
+    src.add_argument('--checkpoints', nargs='+', help='Trainings-Checkpoints für SWA')
+    ap.add_argument('--out', default=os.path.expanduser('~/slarc_models/V5.3'))
+    ap.add_argument('--opset', type=int, default=13)
+    ap.add_argument('--no-simplify', action='store_true')
+    ap.add_argument('--image', help='Optional: Testbild (grau 640×480) für die Backbone-Prüfung')
+    args = ap.parse_args()
+
+    os.makedirs(args.out, exist_ok=True)
+    t0 = time.time()
+    print(f"① Modell bauen (Trainingsstruktur), torch {torch.__version__}")
+    model, info = load_weights(args)
+    paths = export(model, args.out, args.opset, not args.no_simplify)
+    img = None
+    if args.image:
+        import cv2
+        raw = cv2.imread(args.image)
+        if raw is None:
+            sys.exit(f"Bild nicht lesbar: {args.image}")
+        img = cv2.cvtColor(cv2.resize(raw, (640, 480)), cv2.COLOR_BGR2GRAY)
+    report = validate(model, paths, img)
+
+    try:
+        commit = subprocess.run(['git', '-C', HERE, 'rev-parse', '--short', 'HEAD'],
+                                capture_output=True, text=True).stdout.strip()
+    except Exception:
+        commit = ''
+    manifest = {
+        'step': 1, 'created': time.strftime('%Y-%m-%d %H:%M:%S'), 'git_commit': commit,
+        'torch': torch.__version__, 'opset': args.opset, 'weights': info,
+        'onnx': {p: {'file': os.path.basename(f), 'md5': md5(f)} for p, f in paths.items()},
+        'validation': report,
+    }
+    with open(os.path.join(args.out, 'manifest_step1.json'), 'w') as f:
+        json.dump(manifest, f, indent=2)
+    print(f"⑥ manifest_step1.json geschrieben, {time.time() - t0:.0f} s. Weiter mit Schritt 2.")
+
+
+if __name__ == '__main__':
+    main()
