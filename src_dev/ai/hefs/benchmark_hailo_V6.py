@@ -1,7 +1,11 @@
 """
 benchmark_hailo_V6.py — 3-HEF-Pipeline: Schnittstelle zwischen den HEFs als UINT8 statt FLOAT32
 
-Version 6.0 (01.12.2026)
+Version 6.1 (06.12.2026)
+    6.1: Rechenvarianten der LUT (--lut, Sweep gegen die FLOAT32-Referenz), Vergleich auf Ebene
+         der Detektionen nach Dekodierung + NMS, mehrere Bildpaare (--pairs).
+         Anlass: Messung 06.12.2026 – Detection-Ausgänge wichen um 1–2 LSB ab (0,7–2,6 % der Werte).
+    6.0: UINT8-Schnittstelle mit LUT, Messmatrix, CPU-Last, Ergebnisvergleich in LSB.
 
 Hintergrund (Befund aus benchmark_hailo_V5.py + hailort.log):
     V5 liest die Backbone-Ausgänge als FLOAT32 und füttert Geometry/Detection mit FLOAT32.
@@ -29,9 +33,27 @@ Ergebnisprüfung:
 
 CPU-Last: Prozesszeit (inkl. HailoRT-Threads) / Wandzeit, in % eines Kerns (V5: ~58 %).
 
+LUT-Varianten (6.1), Vermutung: HailoRT rechnet Dequant/Quant in float32, die LUT in float64:
+    f64             (q_s - zp_s) * s_s / s_d + zp_d in float64, rint (wie 6.0)
+    f32             dasselbe in float32, rint (halbe Werte zur geraden Zahl)
+    f32_halfup      float32, floor(y + 0.5)
+    f32_inv         float32, Division als Multiplikation mit 1/s_d, rint
+    f32_inv_halfup  float32, 1/s_d, floor(y + 0.5)
+    f32_trunc       float32, abschneiden (C-Cast)
+    Der Sweep rechnet jede Variante gegen float:activate. Trifft eine Variante 0 LSB, ist die
+    Ursache geklärt; sie wird dann mit --lut für alle Läufe gewählt.
+
+Detektionen (6.1): Dekodierung wie in der Visualisierung von FusedHexapodModel_V5_0-Phase-1.py:
+    Kanäle [reg 4 | obj 1 | cls 41], cx = (gx + σ(t0))·stride, w = exp(min(t2, 5))·stride,
+    Score = σ(obj)·max σ(cls), Schwelle 0,30, NMS klassenunabhängig IoU 0,45.
+    Vergleich je Bildpaar: Anzahl, zugeordnet (gleiche Klasse, IoU ≥ 0,5), nur in Referenz /
+    nur im Test, Score-Differenz, kleinste IoU der Zuordnungen.
+
 Usage (auf dem Pi, im Ordner mit den HEFs):
     python benchmark_hailo_V6.py
     python benchmark_hailo_V6.py --left l.png --right r.png      # echtes Paar für den Vergleich
+    python benchmark_hailo_V6.py --pairs bilder/                 # alle *l.png mit passendem *r.png
+    python benchmark_hailo_V6.py --lut f32 --configs float:activate,uint8:scheduler
     python benchmark_hailo_V6.py --configs uint8:scheduler --frames 200
     python benchmark_hailo_V6.py --hef-dir ../V5.2_.../hefs
 """
@@ -94,15 +116,36 @@ def format_of(dtype):
     return FormatType.UINT16 if dtype == np.uint16 else FormatType.UINT8
 
 
-def make_lut(src_scale, src_zp, src_dtype, dst_scale, dst_zp, dst_dtype):
+LUT_VARIANTS = ('f64', 'f32', 'f32_halfup', 'f32_inv', 'f32_inv_halfup', 'f32_trunc')
+
+
+def make_lut(src_scale, src_zp, src_dtype, dst_scale, dst_zp, dst_dtype, variant='f64'):
     """
-    Tabelle Quellcode -> Zielcode: q_dst = clip(rint((q_src - zp_s) * s_s / s_d + zp_d)).
+    Tabelle Quellcode -> Zielcode: q_dst = clip(round((q_src - zp_s) * s_s / s_d + zp_d)).
+    variant legt Rechengenauigkeit und Rundung fest (siehe Kopf). [V6.1]
     Gibt (lut, identisch, Anzahl abgeschnittener Quellcodes) zurück.
     """
     n = int(np.iinfo(src_dtype).max) + 1
     dmax = int(np.iinfo(dst_dtype).max)
-    x = (np.arange(n, dtype=np.float64) - src_zp) * src_scale
-    q = np.rint(x / dst_scale + dst_zp)
+    if variant == 'f64':
+        x = (np.arange(n, dtype=np.float64) - src_zp) * src_scale
+        q = np.rint(x / dst_scale + dst_zp)
+    elif variant in LUT_VARIANTS:
+        f = np.float32
+        x = (np.arange(n, dtype=f) - f(src_zp)) * f(src_scale)
+        if variant.startswith('f32_inv'):
+            y = x * f(1.0 / dst_scale) + f(dst_zp)
+        else:
+            y = x / f(dst_scale) + f(dst_zp)
+        if variant.endswith('halfup'):
+            q = np.floor(y + f(0.5))
+        elif variant == 'f32_trunc':
+            q = np.trunc(np.clip(y, 0, dmax))
+        else:
+            q = np.rint(y)
+        q = q.astype(np.float64)
+    else:
+        raise ValueError(f"Unbekannte LUT-Variante: {variant}")
     clipped = int(np.count_nonzero((q < 0) | (q > dmax)))
     lut = np.clip(q, 0, dmax).astype(dst_dtype)
     identity = (src_dtype == dst_dtype) and np.array_equal(lut, np.arange(n, dtype=dst_dtype))
@@ -180,9 +223,10 @@ def vstream_params(cls, ng, infos, type_for):
 # PIPELINE
 # =====================================================================
 class Pipeline3HEF:
-    def __init__(self, vdevice, hefs, iface, mode, verbose=True):
+    def __init__(self, vdevice, hefs, iface, mode, verbose=True, lut_variant='f64'):
         assert iface in ('float', 'uint8') and mode in ('activate', 'scheduler')
         self.iface, self.mode = iface, mode
+        self.lut_variant = lut_variant
         self.hef = hefs
         self.ng = {}
         for k in ('backbone', 'geometry', 'detection'):
@@ -245,9 +289,14 @@ class Pipeline3HEF:
         s, z, _, _ = quant_of(info)
         return s, z, hw_dtype(info)
 
+    def set_lut_variant(self, variant):
+        """Tabellen mit anderer Rechenvariante neu bauen (für den Sweep). [V6.1]"""
+        self.lut_variant = variant
+        self._build_luts(verbose=False)
+
     def _build_luts(self, verbose):
         if verbose:
-            print("   🔢 Umrechnungstabellen (Quelle → Ziel):")
+            print(f"   🔢 Umrechnungstabellen (Quelle → Ziel), Variante {self.lut_variant}:")
         for stage, plan, infos in (('geo', self.geo_plan, self.geo_in),
                                    ('det', self.det_plan, self.det_in)):
             by_name = {i.name: i for i in infos}
@@ -257,7 +306,7 @@ class Pipeline3HEF:
                 d = by_name[dest]
                 ds, dz, dmin, dmax = quant_of(d)
                 ss, sz, sdt = self._src_quant(src, key)
-                lut, ident, clipped = make_lut(ss, sz, sdt, ds, dz, hw_dtype(d))
+                lut, ident, clipped = make_lut(ss, sz, sdt, ds, dz, hw_dtype(d), self.lut_variant)
                 self.luts[(stage, dest)] = (lut, ident)
                 if verbose:
                     smin = (0 - sz) * ss
@@ -395,13 +444,26 @@ def load_image(path):
     return a.astype(np.uint8).reshape((1,) + IMG_SHAPE)
 
 
+def find_pairs(folder):
+    """Alle Dateien *l.png/*l.jpg/*l.npy mit passendem *r.* im Ordner (z. B. l.png/r.png, 01_l.png/01_r.png). [V6.1]"""
+    pairs = []
+    for f in sorted(os.listdir(folder)):
+        stem, ext = os.path.splitext(f)
+        if ext.lower() not in ('.png', '.jpg', '.jpeg', '.npy') or not stem.endswith('l'):
+            continue
+        r = stem[:-1] + 'r' + ext
+        if os.path.exists(os.path.join(folder, r)):
+            pairs.append((stem[:-1].rstrip('_-') or stem, os.path.join(folder, f), os.path.join(folder, r)))
+    return pairs
+
+
 def stats(vals):
     v = np.asarray(vals)
     return np.median(v), np.mean(v), np.percentile(v, 95)
 
 
 def compare(ref, out, scales):
-    """Abweichung je Ausgabe in LSB."""
+    """Abweichung je Ausgabe in LSB: Liste (Name, max LSB, % verschiedener Werte)."""
     rows = []
     for k, r in ref.items():
         if k not in out:
@@ -413,18 +475,148 @@ def compare(ref, out, scales):
     return rows
 
 
+def compare_pairs(refs, outs, scales):
+    """compare() über mehrere Bildpaare: max über alle, Prozent gemittelt. [V6.1]"""
+    agg = {}
+    for ref, out in zip(refs, outs):
+        for name, mx, pct in compare(ref, out, scales):
+            a = agg.setdefault(name, [0.0, [], False])
+            if mx is None:
+                a[2] = True
+                continue
+            a[0] = max(a[0], mx)
+            a[1].append(pct)
+    return [(n, None if a[2] else a[0], None if a[2] else float(np.mean(a[1])))
+            for n, a in agg.items()]
+
+
+# =====================================================================
+# DETEKTIONEN: DEKODIEREN, NMS, VERGLEICHEN [V6.1]
+# =====================================================================
+def _sigmoid(x):
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+def iou_one(box, boxes):
+    x1 = np.maximum(box[0], boxes[:, 0]); y1 = np.maximum(box[1], boxes[:, 1])
+    x2 = np.minimum(box[2], boxes[:, 2]); y2 = np.minimum(box[3], boxes[:, 3])
+    inter = np.clip(x2 - x1, 0, None) * np.clip(y2 - y1, 0, None)
+    a = (box[2] - box[0]) * (box[3] - box[1])
+    b = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    return inter / np.maximum(a + b - inter, 1e-9)
+
+
+def nms(boxes, scores, iou_thr):
+    order = np.argsort(-scores)
+    keep = []
+    while order.size:
+        i = order[0]
+        keep.append(i)
+        if order.size == 1:
+            break
+        ious = iou_one(boxes[i], boxes[order[1:]])
+        order = order[1:][ious <= iou_thr]
+    return np.array(keep, dtype=int)
+
+
+def decode_dets(outputs, conf_thr=0.30, iou_thr=0.45):
+    """
+    Detection-Ausgänge (det/*, NHWC, Kanäle [reg 4 | obj 1 | cls n]) → (boxes xyxy px, scores, classes).
+    Formel wie die Visualisierung im Training (FusedHexapodModel_V5_0-Phase-1.py).
+    """
+    all_b, all_s, all_c = [], [], []
+    for k, a in outputs.items():
+        if not k.startswith('det/'):
+            continue
+        a = np.asarray(a, dtype=np.float64)
+        if a.ndim == 4:
+            a = a[0]
+        H, W, C = a.shape
+        if C < 6 or IMG_SHAPE[0] % H:
+            continue
+        stride = IMG_SHAPE[0] // H
+        obj = _sigmoid(a[..., 4])
+        cls_p = _sigmoid(a[..., 5:])
+        cls_id = cls_p.argmax(-1)
+        conf = obj * cls_p.max(-1)
+        ys, xs = np.nonzero(conf > conf_thr)
+        if ys.size == 0:
+            continue
+        t = a[ys, xs]
+        cx = (xs + _sigmoid(t[:, 0])) * stride
+        cy = (ys + _sigmoid(t[:, 1])) * stride
+        w = np.exp(np.minimum(t[:, 2], 5.0)) * stride
+        h = np.exp(np.minimum(t[:, 3], 5.0)) * stride
+        all_b.append(np.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], 1))
+        all_s.append(conf[ys, xs])
+        all_c.append(cls_id[ys, xs])
+    if not all_b:
+        return np.zeros((0, 4)), np.zeros(0), np.zeros(0, dtype=int)
+    b, s, c = np.concatenate(all_b), np.concatenate(all_s), np.concatenate(all_c)
+    keep = nms(b, s, iou_thr)
+    return b[keep], s[keep], c[keep]
+
+
+def match_dets(ref, test, iou_thr=0.5):
+    """Gierige Zuordnung gleicher Klasse. Gibt Kennzahlen zurück."""
+    rb, rs, rc = ref
+    tb, ts, tc = test
+    used = np.zeros(len(tb), dtype=bool)
+    ious, dscore = [], []
+    for i in np.argsort(-rs):
+        cand = np.nonzero((~used) & (tc == rc[i]))[0]
+        if cand.size == 0:
+            continue
+        io = iou_one(rb[i], tb[cand])
+        j = int(np.argmax(io))
+        if io[j] >= iou_thr:
+            used[cand[j]] = True
+            ious.append(float(io[j]))
+            dscore.append(abs(float(ts[cand[j]] - rs[i])))
+    m = len(ious)
+    return {'ref': len(rb), 'test': len(tb), 'matched': m,
+            'only_ref': len(rb) - m, 'only_test': len(tb) - m,
+            'min_iou': min(ious) if ious else None,
+            'max_dscore': max(dscore) if dscore else None}
+
+
+def print_det_compare(title, refs, outs, names, conf_thr):
+    print(f"   {title}")
+    tot = {'ref': 0, 'test': 0, 'matched': 0, 'only_ref': 0, 'only_test': 0}
+    worst_iou, worst_ds = 1.0, 0.0
+    for name, ref, out in zip(names, refs, outs):
+        r = match_dets(decode_dets(ref, conf_thr), decode_dets(out, conf_thr))
+        for k in tot:
+            tot[k] += r[k]
+        if r['min_iou'] is not None:
+            worst_iou = min(worst_iou, r['min_iou'])
+            worst_ds = max(worst_ds, r['max_dscore'])
+        flag = '' if r['only_ref'] == r['only_test'] == 0 else '  ⚠️'
+        print(f"      {name:<16} Ref {r['ref']:3d}  Test {r['test']:3d}  zugeordnet {r['matched']:3d}  "
+              f"nur Ref {r['only_ref']:2d}  nur Test {r['only_test']:2d}{flag}")
+    print(f"      Summe: {tot['matched']}/{tot['ref']} zugeordnet, nur Ref {tot['only_ref']}, "
+          f"nur Test {tot['only_test']}; kleinste IoU {worst_iou:.3f}, größte Score-Differenz {worst_ds:.4f}")
+
+
 # =====================================================================
 # MAIN
 # =====================================================================
 STEPS = ['backbone', 'feed_geo', 'geometry', 'feed_det', 'detection', 'post', 'total']
 
 
-def run_config(hefs, iface, mode, img_l, img_r, n_frames, warmup, verbose):
+def run_config(hefs, iface, mode, pairs, n_frames, warmup, verbose, lut_variant='f64',
+               ref_outputs=None, sweep=False):
+    """
+    Zeitmessung auf dem ersten Bildpaar, Ausgaben für alle Paare.
+    Bei uint8 und sweep=True zusätzlich alle LUT-Varianten gegen ref_outputs. [V6.1]
+    """
     print("\n" + "=" * 70)
-    print(f"🚀 {iface}:{mode}")
+    print(f"🚀 {iface}:{mode}" + (f"  (LUT {lut_variant})" if iface == 'uint8' else ''))
     print("=" * 70)
+    img_l, img_r = pairs[0][1], pairs[0][2]
+    sweep_res = {}
     with VDevice(make_vdevice_params(mode)) as vdevice:
-        pipe = Pipeline3HEF(vdevice, hefs, iface, mode, verbose=verbose)
+        pipe = Pipeline3HEF(vdevice, hefs, iface, mode, verbose=verbose, lut_variant=lut_variant)
         with pipe:
             for _ in range(warmup):
                 pipe.run(img_l, img_r)
@@ -435,9 +627,21 @@ def run_config(hefs, iface, mode, img_l, img_r, n_frames, warmup, verbose):
                 timings.append(t)
             # CPU-Last des ganzen Prozesses (inkl. HailoRT-Threads), in % eines Kerns
             cpu_pct = (time.process_time() - c0) / (time.perf_counter() - w0) * 100
-            outputs, _ = pipe.run(img_l, img_r)
-            outputs = {k: np.array(v, copy=True) for k, v in outputs.items()}
+
+            def all_outputs():
+                res = []
+                for _, l, r in pairs:
+                    o, _ = pipe.run(l, r)
+                    res.append({k: np.array(v, copy=True) for k, v in o.items()})
+                return res
+
+            outputs = all_outputs()
             scales = pipe.out_scales()
+            if sweep and iface == 'uint8' and ref_outputs is not None:
+                for v in LUT_VARIANTS:
+                    pipe.set_lut_variant(v)
+                    sweep_res[v] = all_outputs()
+                pipe.set_lut_variant(lut_variant)
 
     print(f"\n{'Schritt':12} | {'Median':>9} | {'Mittel':>9} | {'p95':>9}")
     print("-" * 50)
@@ -450,7 +654,7 @@ def run_config(hefs, iface, mode, img_l, img_r, n_frames, warmup, verbose):
         print(f"{s:12} | {m:7.2f}ms | {a:7.2f}ms | {p:7.2f}ms")
     med['cpu'] = cpu_pct
     print(f"\n🎯 {1000 / med['total']:.1f} FPS (Median), CPU {cpu_pct:.0f} % eines Kerns")
-    return med, outputs, scales
+    return med, outputs, scales, sweep_res
 
 
 def main():
@@ -462,6 +666,10 @@ def main():
     ap.add_argument('--warmup', type=int, default=10)
     ap.add_argument('--left', help='Linkes Bild (PNG/JPG grau oder .npy, 640×480)')
     ap.add_argument('--right', help='Rechtes Bild')
+    ap.add_argument('--pairs', help='Ordner mit Bildpaaren *l.png / *r.png (zusätzlich zu --left/--right)')
+    ap.add_argument('--lut', default='f64', choices=LUT_VARIANTS, help='LUT-Variante für die uint8-Läufe')
+    ap.add_argument('--no-sweep', action='store_true', help='LUT-Varianten nicht durchprobieren')
+    ap.add_argument('--conf', type=float, default=0.30, help='Score-Schwelle für den Detektionsvergleich')
     ap.add_argument('--seed', type=int, default=0)
     args = ap.parse_args()
 
@@ -470,22 +678,37 @@ def main():
         if len(c) != 2 or c[0] not in ('float', 'uint8') or c[1] not in ('activate', 'scheduler'):
             sys.exit(f"Ungültige Konfiguration: {':'.join(c)}")
 
+    pairs = []
     if args.left and args.right:
-        img_l, img_r = load_image(args.left), load_image(args.right)
-    else:
-        print("⚠️ Kein Bildpaar angegeben: Zufallsbilder. Für den Ergebnisvergleich besser ein echtes Paar.")
+        pairs.append((os.path.basename(args.left), load_image(args.left), load_image(args.right)))
+    if args.pairs:
+        for name, l, r in find_pairs(args.pairs):
+            pairs.append((name, load_image(l), load_image(r)))
+    if not pairs:
+        print("⚠️ Kein Bildpaar angegeben: Zufallsbilder. Für den Ergebnisvergleich besser echte Paare.")
         rng = np.random.default_rng(args.seed)
         img_l = rng.integers(0, 256, size=(1,) + IMG_SHAPE, dtype=np.uint8)
-        img_r = np.roll(img_l, -8, axis=2)  # 8 px Disparität, damit Stereo etwas zu tun hat
+        pairs.append(('zufall', img_l, np.roll(img_l, -8, axis=2)))  # 8 px Disparität
+    print(f"Bildpaare: {len(pairs)} ({', '.join(p[0] for p in pairs)}); Zeitmessung auf dem ersten")
 
     hefs = {k: HEF(os.path.join(args.hef_dir, n)) for k, n in HEF_NAMES.items()}
 
+    # Referenz zuerst, damit der Sweep im ersten uint8-Lauf gegen sie rechnen kann
+    ref_key = ('float', 'activate') if ('float', 'activate') in configs else configs[0]
+    configs = [ref_key] + [c for c in configs if c != ref_key]
+
     results = {}
     printed_luts = False
+    swept = None
     for iface, mode in configs:
         verbose = not (iface == 'uint8' and printed_luts)
-        results[(iface, mode)] = run_config(hefs, iface, mode, img_l, img_r,
-                                            args.frames, args.warmup, verbose)
+        ref_out = results[ref_key][1] if ref_key in results else None
+        do_sweep = (not args.no_sweep and iface == 'uint8' and swept is None
+                    and ref_key[0] == 'float' and ref_out is not None)
+        results[(iface, mode)] = run_config(hefs, iface, mode, pairs, args.frames, args.warmup,
+                                            verbose, args.lut, ref_out, do_sweep)
+        if do_sweep:
+            swept = (iface, mode)
         printed_luts |= iface == 'uint8'
 
     # ---------------------------------------------------------------
@@ -495,17 +718,17 @@ def main():
     head = f"{'Konfiguration':18}" + "".join(f"{s:>11}" for s in STEPS) + f"{'FPS':>8}{'CPU %':>8}"
     print(head)
     print("-" * len(head))
-    for (iface, mode), (med, _, _) in results.items():
+    for (iface, mode), (med, _, _, _) in results.items():
         print(f"{iface + ':' + mode:18}" + "".join(f"{med[s]:11.2f}" for s in STEPS)
               + f"{1000 / med['total']:8.1f}{med['cpu']:8.0f}")
 
-    ref_key = ('float', 'activate') if ('float', 'activate') in results else next(iter(results))
-    _, ref_out, ref_scales = results[ref_key]
-    print(f"\n🔍 Ergebnisvergleich gegen {ref_key[0]}:{ref_key[1]} (Abweichung in LSB der Ausgabe)")
-    for key, (_, out, _) in results.items():
+    _, ref_outs, ref_scales, _ = results[ref_key]
+    names = [p[0] for p in pairs]
+    print(f"\n🔍 Rohausgaben gegen {ref_key[0]}:{ref_key[1]} (Abweichung in LSB, {len(pairs)} Paar(e))")
+    for key, (_, outs, _, _) in results.items():
         if key == ref_key:
             continue
-        rows = compare(ref_out, out, ref_scales)
+        rows = compare_pairs(ref_outs, outs, ref_scales)
         worst = max((r[1] for r in rows if r[1] is not None), default=0.0)
         print(f"   {key[0]}:{key[1]}  max {worst:.2f} LSB")
         for name, mx, pct in rows:
@@ -513,7 +736,35 @@ def main():
                 print(f"      {name}: fehlt")
             elif mx > 0:
                 print(f"      {name}: max {mx:.2f} LSB, {pct:.3f} % der Werte verschieden")
-    print("\nErwartung: 0 LSB; vereinzelt 1 LSB an Zwischen-Eingängen durch Rundung ist unkritisch.")
+
+    best = None
+    if swept is not None:
+        sweep_res = results[swept][3]
+        print(f"\n🧪 LUT-Varianten gegen {ref_key[0]}:{ref_key[1]} (im Lauf {swept[0]}:{swept[1]})")
+        print(f"   {'Variante':16} {'max LSB':>8} {'% verschieden (Mittel über Ausgaben)':>38}")
+        scores = []
+        for v, outs in sweep_res.items():
+            rows = [r for r in compare_pairs(ref_outs, outs, ref_scales) if r[1] is not None]
+            mx = max((r[1] for r in rows), default=0.0)
+            pct = float(np.mean([r[2] for r in rows])) if rows else 0.0
+            scores.append((mx, pct, LUT_VARIANTS.index(v), v))  # bei Gleichstand Reihenfolge
+            print(f"   {v:16} {mx:8.2f} {pct:38.4f}")
+        best = min(scores)[3]
+        mx_best = min(scores)[0]
+        print(f"   → beste Variante: {best}" + (" (bitgleich mit HailoRT)" if mx_best == 0 else ""))
+
+    print(f"\n🎯 Detektionen nach Dekodierung + NMS gegen {ref_key[0]}:{ref_key[1]} "
+          f"(Score > {args.conf}, NMS 0,45, Zuordnung gleiche Klasse IoU ≥ 0,5)")
+    for key, (_, outs, _, _) in results.items():
+        if key == ref_key:
+            continue
+        lut = f", LUT {args.lut}" if key[0] == 'uint8' else ''
+        print_det_compare(f"{key[0]}:{key[1]}{lut}", ref_outs, outs, names, args.conf)
+    if best is not None and best != args.lut:
+        print_det_compare(f"{swept[0]}:{swept[1]}, LUT {best} (beste aus dem Sweep)",
+                          ref_outs, results[swept][3][best], names, args.conf)
+    print("\nErwartung: Geometry 0 LSB. Detection: gleiche Detektionen; Abweichungen nur bei "
+          "Kandidaten knapp an der Score-Schwelle.")
 
 
 if __name__ == "__main__":
