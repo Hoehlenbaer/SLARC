@@ -1,7 +1,10 @@
 """
 benchmark_hailo_V6.py — 3-HEF-Pipeline: Schnittstelle zwischen den HEFs als UINT8 statt FLOAT32
 
-Version 6.3 (06.12.2026)
+Version 6.4 (06.12.2026)
+    6.4: Dekodierung aus ../det_decode.py. Behebt: 6.1–6.3 dekodierten auch die Segmentierung
+         (120×160×6) als Detektion. --decode train|viz (default train = Codierung aus dem Loss),
+         --dump schreibt die Ausgaben der Referenz je Bild als .npz (für check_det_decode.py).
     6.3: Standard-LUT f32. Gemessen 06.12.2026 (Pi, 8 TartanAir-Paare + 8 COCO-Bilder): f32 ist
          bitgleich mit HailoRT (0 LSB, gleiche Detektionen); f64 wich um bis zu 3 LSB ab.
     6.2: Bildpaare auch als *_left/*_right (TartanAir), Einzelbilder mit --mono (COCO: links = rechts,
@@ -47,8 +50,7 @@ LUT-Varianten (6.1), Vermutung: HailoRT rechnet Dequant/Quant in float32, die LU
     Der Sweep rechnet jede Variante gegen float:activate. Trifft eine Variante 0 LSB, ist die
     Ursache geklärt; sie wird dann mit --lut für alle Läufe gewählt.
 
-Detektionen (6.1): Dekodierung wie in der Visualisierung von FusedHexapodModel_V5_0-Phase-1.py:
-    Kanäle [reg 4 | obj 1 | cls 41], cx = (gx + σ(t0))·stride, w = exp(min(t2, 5))·stride,
+Detektionen (6.1, ab 6.4 aus det_decode.py): nur Köpfe mit 46 Kanälen [reg 4 | obj 1 | cls 41],
     Score = σ(obj)·max σ(cls), Schwelle 0,30, NMS klassenunabhängig IoU 0,45.
     Vergleich je Bildpaar: Anzahl, zugeordnet (gleiche Klasse, IoU ≥ 0,5), nur in Referenz /
     nur im Test, Score-Differenz, kleinste IoU der Zuordnungen.
@@ -85,6 +87,9 @@ try:
     import cv2
 except ImportError:
     cv2 = None
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+import det_decode  # noqa: E402  [V6.4] gemeinsame Dekodierung (src_dev/ai/det_decode.py)
 
 # =====================================================================
 # KONFIGURATION
@@ -517,99 +522,27 @@ def compare_pairs(refs, outs, scales):
 # =====================================================================
 # DETEKTIONEN: DEKODIEREN, NMS, VERGLEICHEN [V6.1]
 # =====================================================================
-def _sigmoid(x):
-    return 1.0 / (1.0 + np.exp(-x))
-
-
-def iou_one(box, boxes):
-    x1 = np.maximum(box[0], boxes[:, 0]); y1 = np.maximum(box[1], boxes[:, 1])
-    x2 = np.minimum(box[2], boxes[:, 2]); y2 = np.minimum(box[3], boxes[:, 3])
-    inter = np.clip(x2 - x1, 0, None) * np.clip(y2 - y1, 0, None)
-    a = (box[2] - box[0]) * (box[3] - box[1])
-    b = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
-    return inter / np.maximum(a + b - inter, 1e-9)
-
-
-def nms(boxes, scores, iou_thr):
-    order = np.argsort(-scores)
-    keep = []
-    while order.size:
-        i = order[0]
-        keep.append(i)
-        if order.size == 1:
-            break
-        ious = iou_one(boxes[i], boxes[order[1:]])
-        order = order[1:][ious <= iou_thr]
-    return np.array(keep, dtype=int)
-
-
-def decode_dets(outputs, conf_thr=0.30, iou_thr=0.45):
-    """
-    Detection-Ausgänge (det/*, NHWC, Kanäle [reg 4 | obj 1 | cls n]) → (boxes xyxy px, scores, classes).
-    Formel wie die Visualisierung im Training (FusedHexapodModel_V5_0-Phase-1.py).
-    """
-    all_b, all_s, all_c = [], [], []
-    for k, a in outputs.items():
-        if not k.startswith('det/'):
-            continue
-        a = np.asarray(a, dtype=np.float64)
-        if a.ndim == 4:
-            a = a[0]
-        H, W, C = a.shape
-        if C < 6 or IMG_SHAPE[0] % H:
-            continue
-        stride = IMG_SHAPE[0] // H
-        obj = _sigmoid(a[..., 4])
-        cls_p = _sigmoid(a[..., 5:])
-        cls_id = cls_p.argmax(-1)
-        conf = obj * cls_p.max(-1)
-        ys, xs = np.nonzero(conf > conf_thr)
-        if ys.size == 0:
-            continue
-        t = a[ys, xs]
-        cx = (xs + _sigmoid(t[:, 0])) * stride
-        cy = (ys + _sigmoid(t[:, 1])) * stride
-        w = np.exp(np.minimum(t[:, 2], 5.0)) * stride
-        h = np.exp(np.minimum(t[:, 3], 5.0)) * stride
-        all_b.append(np.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], 1))
-        all_s.append(conf[ys, xs])
-        all_c.append(cls_id[ys, xs])
-    if not all_b:
-        return np.zeros((0, 4)), np.zeros(0), np.zeros(0, dtype=int)
-    b, s, c = np.concatenate(all_b), np.concatenate(all_s), np.concatenate(all_c)
-    keep = nms(b, s, iou_thr)
-    return b[keep], s[keep], c[keep]
+def decode_dets(outputs, conf_thr=0.30, iou_thr=0.45, variant='train'):
+    """[V6.4] Delegiert an det_decode (nur 46-Kanal-Köpfe, keine Segmentierung)."""
+    return det_decode.decode(outputs, variant=variant, conf_thr=conf_thr, iou_thr=iou_thr)
 
 
 def match_dets(ref, test, iou_thr=0.5):
-    """Gierige Zuordnung gleicher Klasse. Gibt Kennzahlen zurück."""
-    rb, rs, rc = ref
-    tb, ts, tc = test
-    used = np.zeros(len(tb), dtype=bool)
-    ious, dscore = [], []
-    for i in np.argsort(-rs):
-        cand = np.nonzero((~used) & (tc == rc[i]))[0]
-        if cand.size == 0:
-            continue
-        io = iou_one(rb[i], tb[cand])
-        j = int(np.argmax(io))
-        if io[j] >= iou_thr:
-            used[cand[j]] = True
-            ious.append(float(io[j]))
-            dscore.append(abs(float(ts[cand[j]] - rs[i])))
-    m = len(ious)
-    return {'ref': len(rb), 'test': len(tb), 'matched': m,
-            'only_ref': len(rb) - m, 'only_test': len(tb) - m,
-            'min_iou': min(ious) if ious else None,
-            'max_dscore': max(dscore) if dscore else None}
+    r = det_decode.match(ref, test, iou_thr)
+    ious = [p[2] for p in r['pairs']]
+    dscore = [abs(float(test[1][j] - ref[1][i])) for i, j, _ in r['pairs']]
+    r['min_iou'] = min(ious) if ious else None
+    r['max_dscore'] = max(dscore) if dscore else None
+    return r
 
 
-def print_det_compare(title, refs, outs, names, conf_thr):
+def print_det_compare(title, refs, outs, names, conf_thr, variant='train'):
     print(f"   {title}")
     tot = {'ref': 0, 'test': 0, 'matched': 0, 'only_ref': 0, 'only_test': 0}
     worst_iou, worst_ds = 1.0, 0.0
     for name, ref, out in zip(names, refs, outs):
-        r = match_dets(decode_dets(ref, conf_thr), decode_dets(out, conf_thr))
+        r = match_dets(decode_dets(ref, conf_thr, variant=variant),
+                       decode_dets(out, conf_thr, variant=variant))
         for k in tot:
             tot[k] += r[k]
         if r['min_iou'] is not None:
@@ -696,6 +629,9 @@ def main():
                     help='LUT-Variante für die uint8-Läufe (default f32 = wie HailoRT)')
     ap.add_argument('--no-sweep', action='store_true', help='LUT-Varianten nicht durchprobieren')
     ap.add_argument('--conf', type=float, default=0.30, help='Score-Schwelle für den Detektionsvergleich')
+    ap.add_argument('--decode', default='train', choices=det_decode.VARIANTS,
+                    help='Dekodierung: train (wie Loss) oder viz (wie Trainings-Visualisierung)')
+    ap.add_argument('--dump', help='Ordner: Ausgaben der Referenz je Bild als .npz (für check_det_decode.py)')
     ap.add_argument('--seed', type=int, default=0)
     args = ap.parse_args()
 
@@ -784,17 +720,26 @@ def main():
         print(f"   → beste Variante: {best}" + (" (bitgleich mit HailoRT)" if mx_best == 0 else ""))
 
     print(f"\n🎯 Detektionen nach Dekodierung + NMS gegen {ref_key[0]}:{ref_key[1]} "
-          f"(Score > {args.conf}, NMS 0,45, Zuordnung gleiche Klasse IoU ≥ 0,5)")
+          f"(Dekodierung {args.decode}, Score > {args.conf}, NMS 0,45, gleiche Klasse IoU ≥ 0,5)")
     for key, (_, outs, _, _) in results.items():
         if key == ref_key:
             continue
         lut = f", LUT {args.lut}" if key[0] == 'uint8' else ''
-        print_det_compare(f"{key[0]}:{key[1]}{lut}", ref_outs, outs, names, args.conf)
+        print_det_compare(f"{key[0]}:{key[1]}{lut}", ref_outs, outs, names, args.conf, args.decode)
     if best is not None and best != args.lut:
         print_det_compare(f"{swept[0]}:{swept[1]}, LUT {best} (beste aus dem Sweep)",
-                          ref_outs, results[swept][3][best], names, args.conf)
+                          ref_outs, results[swept][3][best], names, args.conf, args.decode)
     print("\nErwartung: Geometry 0 LSB. Detection: gleiche Detektionen; Abweichungen nur bei "
           "Kandidaten knapp an der Score-Schwelle.")
+
+    if args.dump:                                     # [V6.4]
+        os.makedirs(args.dump, exist_ok=True)
+        for (name, img_l, img_r), out in zip(pairs, ref_outs):
+            fname = name.replace(' (mono)', '').replace(os.sep, '_')
+            arrays = {k.replace('/', '__'): v for k, v in out.items()}
+            np.savez_compressed(os.path.join(args.dump, fname + '.npz'),
+                                img_l=img_l[0, ..., 0], img_r=img_r[0, ..., 0], **arrays)
+        print(f"\n💾 {len(pairs)} Dumps ({ref_key[0]}:{ref_key[1]}) in {args.dump}")
 
 
 if __name__ == "__main__":
