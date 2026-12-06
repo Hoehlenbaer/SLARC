@@ -12,6 +12,8 @@ entstehen große Disparitäten (SLARC-Nahbereich), die in TartanAir selten sind.
 Zwei Auswertungen der gleichen Verteilung prob_s8 (24 Stufen):
   voll  : Soft-Argmax über alle 24 Stufen (wie heute in der HEF)
   lokal : Soft-Argmax nur über ±R Stufen um das Maximum (--radius, Standard 2); danach dieselbe s4-Verfeinerung.
+  scharf: Softmax mit kleinerer Temperatur (--temp-sharp, heute 0,5) – exakt aus derselben Verteilung, weil
+          softmax(v/T1) ∝ prob^(T0/T1). Läuft vollständig auf dem Hailo (nur eine Konstante), keine CPU.
 Konfidenz: max. Wahrscheinlichkeit (heute) und Masse im Fenster ±R (lokal). Geprüft wird, ob die Konfidenz Fehler
 anzeigt: Anteil Fehler > 3 px in der unsicheren gegen die sichere Hälfte der Pixel.
 
@@ -48,6 +50,7 @@ import hef_layout as hl                 # noqa: E402
 H, W = 480, 640
 FB_TARTAN = 80.0                        # fx · Basis = 320 · 0,25
 FB_SLARC = 23.4                         # ≈ 360 · 0,065, nicht gemessen
+MODES = ('full', 'local', 'sharp')
 BINS = [(0, 8), (8, 16), (16, 32), (32, 64), (64, 128), (128, 192)]
 
 
@@ -113,7 +116,7 @@ def load_sample(lp, rp, dp, k):
 
 # ------------------------------------------------------------------ Modell
 class Chain:
-    def __init__(self, model, device, radius):
+    def __init__(self, model, device, radius, temp_sharp):
         self.dev = torch.device(device)
         model.to(self.dev)
         self.bb = s1.fh.BackboneWrapper(model).eval()
@@ -122,6 +125,7 @@ class Chain:
         self.head.gate_off = True
         self.D = self.head.max_disp_s8
         self.r = radius
+        self.gamma = float(self.head.temperature) / temp_sharp
         self.dreg = torch.arange(self.D, dtype=torch.float32, device=self.dev).view(1, -1, 1, 1)
 
     def x(self, img):
@@ -139,9 +143,13 @@ class Chain:
         mass = p.sum(dim=1, keepdim=True)
         d8_loc = (p * self.dreg).sum(dim=1, keepdim=True) / mass.clamp_min(1e-6)
         d4_loc = self.head.stereo_refine_s4(d8_loc, feat, max_disp=self.D * 2.0)
+        ps = prob.clamp_min(1e-12) ** self.gamma
+        ps = ps / ps.sum(dim=1, keepdim=True)
+        d8_sh = (ps * self.dreg).sum(dim=1, keepdim=True)
+        d4_sh = self.head.stereo_refine_s4(d8_sh, feat, max_disp=self.D * 2.0)
         conf_max = prob.max(dim=1, keepdim=True)[0]
         f = lambda t: t[0, 0].float().cpu().numpy()
-        return {'full': f(d4_full) * 4.0, 'local': f(d4_loc) * 4.0,
+        return {'full': f(d4_full) * 4.0, 'local': f(d4_loc) * 4.0, 'sharp': f(d4_sh) * 4.0,
                 'conf_max': f(conf_max), 'conf_win': f(mass)}
 
 
@@ -165,7 +173,7 @@ def metrics(err, gt):
 
 
 def evaluate(chain, samples, zooms, max_disp_px):
-    acc = {k: {m: [] for m in ('full', 'local')} for k in zooms}
+    acc = {k: {m: [] for m in MODES} for k in zooms}
     gts = {k: [] for k in zooms}
     confs = {k: {'conf_max': [], 'conf_win': []} for k in zooms}
     xs4 = (np.arange(W // 4) * 4 + 2)[None, :]
@@ -177,7 +185,7 @@ def evaluate(chain, samples, zooms, max_disp_px):
             g = s4_gt(gt)
             valid = (g > 0) & (g < max_disp_px) & (xs4 - g >= 0)
             gts[k].append(g[valid])
-            for m in ('full', 'local'):
+            for m in MODES:
                 acc[k][m].append((out[m] - g)[valid])
             for c in confs[k]:
                 confs[k][c].append(up2(out[c])[valid])
@@ -187,7 +195,7 @@ def evaluate(chain, samples, zooms, max_disp_px):
     for k in zooms:
         g = np.concatenate(gts[k])
         res[k] = {'all': {}, 'bins': {}, 'conf': {}}
-        for m in ('full', 'local'):
+        for m in MODES:
             e = np.concatenate(acc[k][m])
             res[k]['all'][m] = metrics(e, g)
             for lo, hi in BINS:
@@ -216,15 +224,16 @@ def report(res, zooms, tag, info):
     for k in zooms:
         print(f"\n-- Zoom {k:g}  (Disparität ×{k:g})")
         print(f"   {'Bereich px':12} {'≈ SLARC m':>10} | {'voll: n':>8} {'EPE':>6} {'bad1':>5} {'bad3':>5} {'Bias':>6}"
-              f" | {'lokal: EPE':>10} {'bad1':>5} {'bad3':>5} {'Bias':>6}")
+              f" | {'lokal: EPE':>10} {'bad1':>5} {'bad3':>5} {'Bias':>6} | {'scharf: EPE':>11} {'bad1':>5} {'bad3':>5} {'Bias':>6}")
         rows = [('alle', None)] + [(f'{lo}-{hi}', (lo, hi)) for lo, hi in BINS]
         for name, b in rows:
             mm = res[k]['all'] if b is None else res[k]['bins'][name]
             z = '' if b is None else f"{FB_SLARC / max(b[1], 1):.2f}–{FB_SLARC / max(b[0], 1e-3):.2f}" if b[0] > 0 \
                 else f"> {FB_SLARC / b[1]:.2f}"
-            f_, l_ = mm['full'], mm['local']
-            lt = '      –' if l_ is None else f"{l_['epe']:10.2f} {100 * l_['bad1']:5.1f} {100 * l_['bad3']:5.1f} {l_['bias']:+6.2f}"
-            print(f"   {name:12} {z:>10} | {fmt(f_)} | {lt}")
+            f_ = mm['full']
+            ex = lambda m, w: '      –' if m is None else \
+                f"{m['epe']:{w}.2f} {100 * m['bad1']:5.1f} {100 * m['bad3']:5.1f} {m['bias']:+6.2f}"
+            print(f"   {name:12} {z:>10} | {fmt(f_)} | {ex(mm['local'], 10)} | {ex(mm['sharp'], 11)}")
         c = res[k]['conf']
         print(f"   Konfidenz: bad3 unsicher/sicher – max. Wahrscheinlichkeit {100 * c['conf_max']['bad3_unsicher']:.1f}/"
               f"{100 * c['conf_max']['bad3_sicher']:.1f} %, Fenstermasse {100 * c['conf_win']['bad3_unsicher']:.1f}/"
@@ -242,6 +251,7 @@ def main():
     ap.add_argument('--per-seq', type=int, default=25)
     ap.add_argument('--zoom', default='1,1.5,2,2.5')
     ap.add_argument('--radius', type=int, default=2, help='Fenster lokales Soft-Argmax (±Stufen)')
+    ap.add_argument('--temp-sharp', type=float, default=0.2, help='Temperatur für "scharf" (heute 0,5)')
     ap.add_argument('--device', default='cpu')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--tag', default='run')
@@ -259,10 +269,10 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         model, info = s1.load_weights(argparse.Namespace(deploy_pth=args.deploy_pth, checkpoints=args.checkpoints, out=tmp))
-    chain = Chain(model, args.device, args.radius)
+    chain = Chain(model, args.device, args.radius, args.temp_sharp)
     res = evaluate(chain, samples, zooms, max_disp_px=8.0 * chain.D)
     report(res, zooms, args.tag, info)
-    out = {'tag': args.tag, 'weights': info, 'sequences': chosen, 'n_pairs': len(samples), 'radius': args.radius,
+    out = {'tag': args.tag, 'weights': info, 'sequences': chosen, 'n_pairs': len(samples), 'radius': args.radius, 'temp_sharp': args.temp_sharp,
            'results': {str(k): v for k, v in res.items()}}
     p = os.path.join(args.out, f'eval_gt_{args.tag}.json')
     with open(p, 'w') as f:
