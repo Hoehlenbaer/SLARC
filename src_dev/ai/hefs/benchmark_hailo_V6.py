@@ -1,7 +1,9 @@
 """
 benchmark_hailo_V6.py — 3-HEF-Pipeline: Schnittstelle zwischen den HEFs als UINT8 statt FLOAT32
 
-Version 6.5 (06.12.2026)
+Version 6.6 (06.12.2026)
+    6.6: --clip-stats: Anteil der echten Merkmalswerte, die an den HEF-Grenzen abgeschnitten werden
+         (Anlass: V5.2-Geometry ist auf etwa ±3 kalibriert, die Backbone-Ausgänge reichen bis ±30).
     6.5: Routing über die feste Zuordnung in ../hef_layout.py (input_layerN laut Compiler-HN) statt
          "erster passender Eingang = links". Behebt: bis 6.4 (und in V5) bekam Geometry auf s8
          links und rechts vertauscht (input_layer2 = f_s8_l bekam rechts, input_layer4 = f_s8_r
@@ -134,7 +136,7 @@ def format_of(dtype):
 LUT_VARIANTS = ('f64', 'f32', 'f32_halfup', 'f32_inv', 'f32_inv_halfup', 'f32_trunc')
 
 
-def make_lut(src_scale, src_zp, src_dtype, dst_scale, dst_zp, dst_dtype, variant='f32'):
+def make_lut(src_scale, src_zp, src_dtype, dst_scale, dst_zp, dst_dtype, variant='f32', return_masks=False):
     """
     Tabelle Quellcode -> Zielcode: q_dst = clip(round((q_src - zp_s) * s_s / s_d + zp_d)).
     variant legt Rechengenauigkeit und Rundung fest (siehe Kopf). [V6.1]
@@ -164,6 +166,8 @@ def make_lut(src_scale, src_zp, src_dtype, dst_scale, dst_zp, dst_dtype, variant
     clipped = int(np.count_nonzero((q < 0) | (q > dmax)))
     lut = np.clip(q, 0, dmax).astype(dst_dtype)
     identity = (src_dtype == dst_dtype) and np.array_equal(lut, np.arange(n, dtype=dst_dtype))
+    if return_masks:                                  # [V6.6] welche Quellcodes unten/oben abgeschnitten
+        return lut, identity, clipped, (q < 0), (q > dmax)
     return lut, identity, clipped
 
 
@@ -264,6 +268,8 @@ class Pipeline3HEF:
         self.geo_plan = build_plan('geo', self.geo_in, self.bb_out)
         self.det_plan = build_plan('det', self.det_in, self.bb_out)
         self.luts = {}
+        self.clip_info = {}        # [V6.6] (stage, dest) → Masken, LUT, Quelle, Bereiche
+        self.clip_hist = None      # [V6.6] None = aus; sonst (stage, dest) → Liste Histogramme je Aufruf
         if u8:
             self._build_luts(verbose)
         if verbose:
@@ -301,11 +307,13 @@ class Pipeline3HEF:
                 d = by_name[dest]
                 ds, dz, dmin, dmax = quant_of(d)
                 ss, sz, sdt = self._src_quant(src, key)
-                lut, ident, clipped = make_lut(ss, sz, sdt, ds, dz, hw_dtype(d), self.lut_variant)
+                lut, ident, clipped, low, high = make_lut(ss, sz, sdt, ds, dz, hw_dtype(d),
+                                                          self.lut_variant, return_masks=True)
                 self.luts[(stage, dest)] = (lut, ident)
+                smin = (0 - sz) * ss
+                smax = (np.iinfo(sdt).max - sz) * ss
+                self.clip_info[(stage, dest)] = (low, high, lut, src, key, (smin, smax), (dmin, dmax))
                 if verbose:
-                    smin = (0 - sz) * ss
-                    smax = (np.iinfo(sdt).max - sz) * ss
                     tag = 'identisch' if ident else f'LUT, {clipped} Codes abgeschnitten'
                     print(f"      {stage}:{dest:<45} ← {src:<7} {key or '':<40} "
                           f"[{smin:8.3f},{smax:8.3f}] → [{dmin:8.3f},{dmax:8.3f}]  {tag}")
@@ -361,10 +369,39 @@ class Pipeline3HEF:
                 feed[dest] = np.zeros(shape, dtype=hw_dtype(by_name[dest]) if u8 else np.float32)
                 continue
             if u8:
+                if self.clip_hist is not None:        # [V6.6] Quellcodes zählen (nur im Statistiklauf)
+                    n = int(np.iinfo(a.dtype).max) + 1
+                    self.clip_hist.setdefault((stage, dest), []).append(
+                        np.bincount(np.asarray(a).ravel(), minlength=n))
                 lut, ident = self.luts[(stage, dest)]
                 a = apply_lut(a, lut, ident)
             feed[dest] = a
         return feed
+
+    def print_clip_report(self):
+        """[V6.6] Anteil abgeschnittener Werte je Verbindung über alle gezählten Aufrufe."""
+        if not self.clip_hist:
+            return
+        n_img = len(next(iter(self.clip_hist.values())))
+        print(f"\n✂️  Abschneiden an den HEF-Grenzen ({n_img} Bilder, Anteil der echten Werte)")
+        print(f"   {'Verbindung':<36} {'Quelle':<14} {'Quellbereich':>17} {'Zielbereich':>17} "
+              f"{'unten %':>8} {'oben %':>8} {'gesamt %':>9} {'max Bild %':>10} {'Zielcodes':>9}")
+        for (stage, dest), hists in self.clip_hist.items():
+            low, high, lut, src, key, (smin, smax), (dmin, dmax) = self.clip_info[(stage, dest)]
+            tot = np.sum(hists, axis=0)
+            N = max(int(tot.sum()), 1)
+            lo = tot[low].sum() / N * 100
+            hi = tot[high].sum() / N * 100
+            per = [(h[low].sum() + h[high].sum()) / max(int(h.sum()), 1) * 100 for h in hists]
+            used = len(np.unique(lut[tot > 0]))
+            name = f"{stage}:{hef_layout.short(dest)}"
+            quelle = (hef_layout.role_by_shape(next(o.shape for o in self.bb_out if o.name == key),
+                                               hef_layout.BACKBONE_OUT_SHAPES) if key else src)
+            quelle = f"{quelle} {'L' if src == 'feat_l' else 'R' if src == 'feat_r' else ''}".strip()
+            flag = '  ⚠️' if lo + hi > 1.0 else ''
+            print(f"   {name:<36} {quelle:<14} [{smin:6.1f},{smax:6.1f}] [{dmin:6.2f},{dmax:6.2f}] "
+                  f"{lo:8.3f} {hi:8.3f} {lo + hi:9.3f} {max(per):10.3f} {used:9d}{flag}")
+        print("   Lesart: < 0,1 % unkritisch, 0,1–1 % beobachten, > 1 % (⚠️) verliert die Folge-HEF Information.")
 
     def run(self, img_l, img_r):
         """Ein Frame. Gibt (Ausgaben als float32, Zeiten in ms) zurück."""
@@ -547,7 +584,7 @@ STEPS = ['backbone', 'feed_geo', 'geometry', 'feed_det', 'detection', 'post', 't
 
 
 def run_config(hefs, iface, mode, pairs, n_frames, warmup, verbose, lut_variant='f32',
-               ref_outputs=None, sweep=False):
+               ref_outputs=None, sweep=False, clip_stats=False):
     """
     Zeitmessung auf dem ersten Bildpaar, Ausgaben für alle Paare.
     Bei uint8 und sweep=True zusätzlich alle LUT-Varianten gegen ref_outputs. [V6.1]
@@ -577,7 +614,11 @@ def run_config(hefs, iface, mode, pairs, n_frames, warmup, verbose, lut_variant=
                     res.append({k: np.array(v, copy=True) for k, v in o.items()})
                 return res
 
+            if clip_stats and iface == 'uint8':        # [V6.6] Zählen nur in diesem Durchlauf
+                pipe.clip_hist = {}
             outputs = all_outputs()
+            clip_pipe = pipe if pipe.clip_hist else None
+            pipe.clip_hist_done, pipe.clip_hist = pipe.clip_hist, None
             scales = pipe.out_scales()
             if sweep and iface == 'uint8' and ref_outputs is not None:
                 for v in LUT_VARIANTS:
@@ -596,6 +637,9 @@ def run_config(hefs, iface, mode, pairs, n_frames, warmup, verbose, lut_variant=
         print(f"{s:12} | {m:7.2f}ms | {a:7.2f}ms | {p:7.2f}ms")
     med['cpu'] = cpu_pct
     print(f"\n🎯 {1000 / med['total']:.1f} FPS (Median), CPU {cpu_pct:.0f} % eines Kerns")
+    if clip_pipe is not None:
+        clip_pipe.clip_hist = clip_pipe.clip_hist_done
+        clip_pipe.print_clip_report()
     return med, outputs, scales, sweep_res
 
 
@@ -616,6 +660,8 @@ def main():
     ap.add_argument('--conf', type=float, default=0.30, help='Score-Schwelle für den Detektionsvergleich')
     ap.add_argument('--decode', default='train', choices=det_decode.VARIANTS,
                     help='Dekodierung: train (wie Loss) oder viz (wie Trainings-Visualisierung)')
+    ap.add_argument('--clip-stats', action='store_true',
+                    help='Anteil abgeschnittener Merkmalswerte je HEF-Grenze (nur uint8-Läufe)')
     ap.add_argument('--dump', help='Ordner: Ausgaben der Referenz je Bild als .npz (für check_det_decode.py)')
     ap.add_argument('--seed', type=int, default=0)
     args = ap.parse_args()
@@ -657,7 +703,7 @@ def main():
         do_sweep = (not args.no_sweep and iface == 'uint8' and swept is None
                     and ref_key[0] == 'float' and ref_out is not None)
         results[(iface, mode)] = run_config(hefs, iface, mode, pairs, args.frames, args.warmup,
-                                            verbose, args.lut, ref_out, do_sweep)
+                                            verbose, args.lut, ref_out, do_sweep, args.clip_stats)
         if do_sweep:
             swept = (iface, mode)
         printed_luts |= iface == 'uint8'
