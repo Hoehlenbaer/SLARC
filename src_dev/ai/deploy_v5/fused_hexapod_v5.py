@@ -1,7 +1,7 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.2 (06.12.2026)
+Version 1.3 (06.12.2026)
     1.1: Variante "sliced" des Stereo-Heads aus FusedHexapodModel_V5_2-Phase-1.py (Trainingslauf B,
          22.–28.05.2026, bis step 145636): je Disparitätsstufe 1×1-Conv 32→4, dann 96→96→24, statt
          einer 1×1-Conv 768→96 (Lauf A = Deploy-Notebook V5.2). Wahl über V5_CONFIG['sliced_cost_volume'];
@@ -11,6 +11,8 @@ Version 1.2 (06.12.2026)
            grouped : ein Concat-Volumen 768 Kanäle + eine Conv 768→96 mit groups=24
            factored: 1×1-Conv und Verschiebung vertauscht (exakt, da bias=False und Null-Padding):
                      W_L·L einmal (16→96), W_R·R einmal (16→96), dann nur je 4 Kanäle um d verschieben
+    1.3: Stereo-Heads merken sich die Konfidenz (last_confidence); Attribut gate_off schaltet das
+         Konfidenz-Gate für Tests ab (stereo_shift_test.py). Standard und Export unverändert.
 
 Unverändert übernommen aus dem Deploy-Notebook V5.2
 (Archive/Models_bis_V5.2/deploy/V5.2_corr_stereo_focused_3hef_trained-deploy/FusedHexapodModel_V5_2_deploy.ipynb):
@@ -381,7 +383,9 @@ class HierarchicalStereoHead(nn.Module):
         disp_s8 = torch.sum(prob_s8 * self.disp_reg, dim=1, keepdim=True)
         if not self.training:
             confidence = prob_s8.max(dim=1, keepdim=True)[0]
-            disp_s8 = disp_s8 * torch.clamp((confidence - 0.10) / 0.10, 0.0, 1.0)
+            self.last_confidence = confidence                       # [1.3] für stereo_shift_test
+            if not getattr(self, 'gate_off', False):                # [1.3] nur Testzwecke, Export unverändert
+                disp_s8 = disp_s8 * torch.clamp((confidence - 0.10) / 0.10, 0.0, 1.0)
         disp_s4 = self.stereo_refine_s4(disp_s8, feat_l_s4, max_disp=self.max_disp_s8 * 2.0)
         return disp_s4, disp_s8
 
@@ -439,7 +443,9 @@ class CorrelationStereoHead(nn.Module):
         disp_s8 = torch.sum(prob_s8 * self.disp_reg, dim=1, keepdim=True)
         if not self.training:
             confidence = prob_s8.max(dim=1, keepdim=True)[0]
-            disp_s8 = disp_s8 * torch.clamp((confidence - 0.10) / 0.10, 0.0, 1.0)
+            self.last_confidence = confidence                       # [1.3] für stereo_shift_test
+            if not getattr(self, 'gate_off', False):                # [1.3] nur Testzwecke, Export unverändert
+                disp_s8 = disp_s8 * torch.clamp((confidence - 0.10) / 0.10, 0.0, 1.0)
         disp_s4 = self.stereo_refine_s4(disp_s8, feat_l_s4, max_disp=self.max_disp_s8 * 2.0)
         return disp_s4, disp_s8
 
@@ -586,8 +592,10 @@ class CorrelationStereoHeadSliced(nn.Module):
         # Confidence Gate (nur bei Inferenz)
         if not self.training:
             confidence = prob_s8.max(dim=1, keepdim=True)[0]
-            gate = torch.clamp((confidence - 0.10) / 0.10, 0.0, 1.0)
-            disp_s8 = disp_s8 * gate
+            self.last_confidence = confidence                       # [1.3] für stereo_shift_test
+            if not getattr(self, 'gate_off', False):                # [1.3] nur Testzwecke, Export unverändert
+                gate = torch.clamp((confidence - 0.10) / 0.10, 0.0, 1.0)
+                disp_s8 = disp_s8 * gate
 
         max_disp_s4 = self.max_disp_s8 * 2.0
         disp_s4 = self.stereo_refine_s4(disp_s8, feat_l_s4, max_disp=max_disp_s4)

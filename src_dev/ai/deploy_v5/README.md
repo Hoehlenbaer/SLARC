@@ -20,6 +20,7 @@ Stand 06.12.2026. Ersetzt den Weg über das Deploy-Notebook V5.2 und `quantizer_
 | `step2_calib_images.py` | `stereo_wsl` | Kalibrierbilder (TartanAir-Paare + COCO) als Rohbilder |
 | `step3_quantize_compile.py` | `hailo8_dfc` | ONNX → HAR → Quantisierung → HEF, Bericht mit Kalibrierbereichen |
 | `step5_publish.py` | beliebig | HEFs + Nachweise nach `src_dev/ai/models/<Version>/` |
+| `stereo_shift_test.py` | `stereo_wsl` | Funktionstest Stereo-Head (FP32): folgt die Disparität dem rechten Bild? Für A und B |
 | `analyze_stereo_slices.py` | `stereo_wsl` | Nur Lauf B: Gewichtsanalyse der Slice-Reduktion (Vergleich L/R, gleiche Funktion über d?) |
 
 Arbeitsordner außerhalb des Repos: `~/slarc_models/V5.3` (ONNX, HAR, Kalibrierbilder sind groß).
