@@ -1,7 +1,9 @@
 """
 benchmark_hailo_V6.py — 3-HEF-Pipeline: Schnittstelle zwischen den HEFs als UINT8 statt FLOAT32
 
-Version 6.2 (06.12.2026)
+Version 6.3 (06.12.2026)
+    6.3: Standard-LUT f32. Gemessen 06.12.2026 (Pi, 8 TartanAir-Paare + 8 COCO-Bilder): f32 ist
+         bitgleich mit HailoRT (0 LSB, gleiche Detektionen); f64 wich um bis zu 3 LSB ab.
     6.2: Bildpaare auch als *_left/*_right (TartanAir), Einzelbilder mit --mono (COCO: links = rechts,
          nur Detection aussagekräftig); Bilder wie im Training laden (Farbe → 640×480 → grau).
     6.1: Rechenvarianten der LUT (--lut, Sweep gegen die FLOAT32-Referenz), Vergleich auf Ebene
@@ -122,7 +124,7 @@ def format_of(dtype):
 LUT_VARIANTS = ('f64', 'f32', 'f32_halfup', 'f32_inv', 'f32_inv_halfup', 'f32_trunc')
 
 
-def make_lut(src_scale, src_zp, src_dtype, dst_scale, dst_zp, dst_dtype, variant='f64'):
+def make_lut(src_scale, src_zp, src_dtype, dst_scale, dst_zp, dst_dtype, variant='f32'):
     """
     Tabelle Quellcode -> Zielcode: q_dst = clip(round((q_src - zp_s) * s_s / s_d + zp_d)).
     variant legt Rechengenauigkeit und Rundung fest (siehe Kopf). [V6.1]
@@ -226,7 +228,7 @@ def vstream_params(cls, ng, infos, type_for):
 # PIPELINE
 # =====================================================================
 class Pipeline3HEF:
-    def __init__(self, vdevice, hefs, iface, mode, verbose=True, lut_variant='f64'):
+    def __init__(self, vdevice, hefs, iface, mode, verbose=True, lut_variant='f32'):
         assert iface in ('float', 'uint8') and mode in ('activate', 'scheduler')
         self.iface, self.mode = iface, mode
         self.lut_variant = lut_variant
@@ -626,7 +628,7 @@ def print_det_compare(title, refs, outs, names, conf_thr):
 STEPS = ['backbone', 'feed_geo', 'geometry', 'feed_det', 'detection', 'post', 'total']
 
 
-def run_config(hefs, iface, mode, pairs, n_frames, warmup, verbose, lut_variant='f64',
+def run_config(hefs, iface, mode, pairs, n_frames, warmup, verbose, lut_variant='f32',
                ref_outputs=None, sweep=False):
     """
     Zeitmessung auf dem ersten Bildpaar, Ausgaben für alle Paare.
@@ -690,7 +692,8 @@ def main():
     ap.add_argument('--right', help='Rechtes Bild')
     ap.add_argument('--pairs', help='Ordner mit Bildpaaren *left/*right oder *l/*r (zusätzlich zu --left/--right)')
     ap.add_argument('--mono', help='Ordner mit Einzelbildern (z. B. COCO), links = rechts; nur Detection aussagekräftig')
-    ap.add_argument('--lut', default='f64', choices=LUT_VARIANTS, help='LUT-Variante für die uint8-Läufe')
+    ap.add_argument('--lut', default='f32', choices=LUT_VARIANTS,
+                    help='LUT-Variante für die uint8-Läufe (default f32 = wie HailoRT)')
     ap.add_argument('--no-sweep', action='store_true', help='LUT-Varianten nicht durchprobieren')
     ap.add_argument('--conf', type=float, default=0.30, help='Score-Schwelle für den Detektionsvergleich')
     ap.add_argument('--seed', type=int, default=0)
