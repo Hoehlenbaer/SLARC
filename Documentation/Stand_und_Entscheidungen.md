@@ -220,7 +220,7 @@ Messung (offen): ~5 Gegenstände (darunter zwei ähnliche Tassen) und zwei Perso
 6. Echte Massen wiegen → URDF/Stückliste.
 7. Testdrucke: Kamerahalter V1.5.x, dann Bein und Panzer.
 8. Steckermaße und echte Akkulänge messen → `conn`/`lat`.
-9. PR #20 (Verkabelung) mergen.
+9. ~~PR #20 (Verkabelung) mergen.~~ Erledigt, gemergt am 25.10.2026.
 10. Sprache der Doku (notiert 01.11.2026): Im Moment sind Doku, Kommentare und Stückliste gemischt Deutsch/Englisch. In der finalen Version soll die ganze Doku auf Englisch sein (inkl. Stückliste und Code-Kommentare). Bis dahin gilt die Regel aus `CLAUDE.md` (Deutsch, `README.md` Englisch).
 11. Akku-Kabel zum Steckerhalter (linke Seite, x −140), gemessen 02.11.2026: Deans reicht, Balancer nur ~45 mm → Verlängerung JST-XH 4-pol. (3S) 1:1, bleibt am Akku. Mit Schrumpfschlauch oder Klebeband sichern.
 12. Brain/Perzeption (07.11.2026): Detektion V5.0 kennt keine Türen, Fenster und Dosen (nur Flasche/Tasse); Meilenstein Dose braucht eine neue Klasse. Idee zum Prüfen: Qwen3.5-4B mit Bildeingabe (mmproj) für seltene Fragen wie „Fenster offen?“. Gemessen 08.11.2026: auf dem Pi ~10 s je Frage bei 320 px (Q8-mmproj), F1 0,78; als seltene Rückfrage nutzbar. Details: `Brain_Konzept.md`, Abschnitt 13.
