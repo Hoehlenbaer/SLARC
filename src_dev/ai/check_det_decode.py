@@ -1,7 +1,8 @@
 """
 check_det_decode.py — Prüft die Dekodierung der YOLO-Köpfe gegen die FP32-Referenz (WSL)
 
-Version 1.1 (06.12.2026)
+Version 1.2 (06.12.2026)
+    1.2: Standard-HAR-Ordner im Archiv (Archive/Models_bis_V5.2/deploy/V5.2_…).
     1.1: FP32-Referenz standardmäßig aus den HAR-Dateien (Hailo-DFC, --ref har), weil die
          V5.2-ONNX nicht sicher vorliegen (die ONNX in V5.0_* haben 40 Klassen = 45 Kanäle).
          Zuordnung der HEF-Eingänge aus hef_layout.py (s8 links/rechts, siehe dort).
@@ -51,7 +52,9 @@ import det_decode as dd  # noqa: E402
 import hef_layout as hl  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_HAR_DIR = os.path.join(HERE, 'V5.2_corr_stereo_focused_3hef_trained-deploy')
+# [1.2] Modelldateien bis V5.2 liegen seit 06.12.2026 im Archiv
+DEFAULT_HAR_DIR = os.path.join(HERE, '..', '..', 'Archive', 'Models_bis_V5.2', 'deploy',
+                               'V5.2_corr_stereo_focused_3hef_trained-deploy')
 DEFAULT_ONNX_DIR = os.path.join(DEFAULT_HAR_DIR, 'onnx_split')
 NORM_MEAN, NORM_STD = hl.NORM_MEAN, hl.NORM_STD   # backbone_script.alls: normalization
 IMG_EXT = ('.png', '.jpg', '.jpeg')
