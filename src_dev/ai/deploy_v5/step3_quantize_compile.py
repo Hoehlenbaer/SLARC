@@ -14,8 +14,9 @@ Ersetzt quantizer_split_v5-1.py. Unterschiede, mit Grund:
     - Geometry kalibriert nur mit echten Stereo-Paaren; Detection mit allen Bildern, Normalen aus der
       FP32-Geometry.
 Unverändert: Normierung im Backbone-HEF (.alls), AvgPool-Reduktion, optimization_level 2,
-Compiler: Voreinstellung des DFC wie bei V5.1/V5.2 (kein performance_param; Geometry 3, Detection 2 Kontexte
-in Minuten). --compiler-level max sucht die Aufteilung erschöpfend und kann Stunden dauern (Compile-Test
+Compiler: Standard ist die Voreinstellung des DFC (kein performance_param), wie im V5.1-Log zu sehen (Geometry
+in Minuten auf 3 Kontexte). Die V5.0-Varianten nutzten max; welche Einstellung V5.2 hatte, ist aus dem Archiv nicht
+eindeutig (Logname complev_2). Kontexte je HEF mit hailortcli parse-hef prüfen. --compiler-level max sucht die Aufteilung erschöpfend und kann Stunden dauern (Compile-Test
 06.12.2026: Geometry nach > 1,5 h ohne Ergebnis). RepConv im YOLO-Head ungefaltet (Schritt 1).
     1.1: compiler_level Standard None (= DFC-Voreinstellung), Schalter --compiler-level.
 
@@ -50,14 +51,14 @@ PARTS = {
     'backbone': {
         'inputs': {'input_layer1': [1, 1, 480, 640]},
         'outputs': ['f_s4', 'f_s8', 'f_s16', 'f_s32'],
-        'compiler_level': None,                   # [1.1] DFC-Voreinstellung wie V5.1/V5.2
+        'compiler_level': None,                   # [1.1] DFC-Voreinstellung
         'normalize': True,
     },
     'geometry': {
         'inputs': {'f_s4_l': [1, 64, 120, 160], 'f_s8_l': [1, 128, 60, 80],
                    'f_s4_r': [1, 64, 120, 160], 'f_s8_r': [1, 128, 60, 80]},
         'outputs': ['disp_s4', 'normals_s4', 'disp_s8'],
-        'compiler_level': None,                   # [1.1] DFC-Voreinstellung wie V5.1/V5.2
+        'compiler_level': None,                   # [1.1] DFC-Voreinstellung
         'normalize': False,
     },
     'detection': {
@@ -65,7 +66,7 @@ PARTS = {
                    'f_s16_l': [1, 128, 30, 40], 'f_s32_l': [1, 256, 15, 20],
                    'normals_s4': [1, 3, 120, 160]},
         'outputs': ['seg', 'yolo_s8', 'yolo_s16', 'yolo_s32'],
-        'compiler_level': None,                   # [1.1] wie V5.1 (max → map::at, bekannt seit V5.0)
+        'compiler_level': None,                   # [1.1] DFC-Voreinstellung (max → map::at, bekannt seit V5.0)
         'normalize': False,
     },
 }
@@ -283,7 +284,7 @@ def main():
     ap.add_argument('--dir', default=os.path.expanduser('~/slarc_models/V5.3'))
     ap.add_argument('--opt', type=int, default=2, help='optimization_level (2 = final, 0 = Probelauf)')
     ap.add_argument('--compiler-level', default=None, choices=['0', '1', '2', 'max'],
-                    help='compiler_optimization_level; ohne Angabe DFC-Voreinstellung (wie V5.1/V5.2)')
+                    help='compiler_optimization_level; ohne Angabe DFC-Voreinstellung')
     ap.add_argument('--n-calib', type=int, default=512,
                     help='höchstens so viele Bilder je Teil (Speicher: Geometry ~7,5 GB bei 512)')
     ap.add_argument('--calibset-size', type=int, default=0,

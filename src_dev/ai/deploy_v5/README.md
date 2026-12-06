@@ -106,11 +106,12 @@ python step3_quantize_compile.py --dir ~/slarc_models/V5.3                      
 ```
 
 Prüfen in der Ausgabe ④: Die Bereiche der Geometry-Eingänge müssen zu den Backbone-Merkmalen passen
-(V5.2-Log: Ausgänge etwa ±30, die Zufallsdaten waren ±3). Kontexte im Compile-Log wie V5.1: Backbone 1, Geometry 3,
-Detection 2 (Archiv-Logs `quantizer_split_v5-1_*_compile_*.log`).
+(V5.2-Log: Ausgänge etwa ±30, die Zufallsdaten waren ±3). Kontexte: Geometry 3 wie bisher. Detection laut
+Doku V5.0 1 Kontext; die archivierten Compile-Logs enden für V5.1 mit 2 und für V5.2 (`quantizer_split_v5-2_de_compile_*.log`,
+nach einem gescheiterten 1-Kontext-Mapping) mit 3 – auf dem Pi mit `hailortcli parse-hef <hef>` prüfen, was die HEF wirklich hat.
 
-Compiler-Level: Standard ist die Voreinstellung des DFC, wie bei V5.1/V5.2 (kein `performance_param`). Damit fand der
-DFC die Aufteilung in Minuten. `--compiler-level max` sucht erschöpfend und kann Stunden dauern (Compile-Test
+Compiler-Level: Standard ist die Voreinstellung des DFC (kein `performance_param`). Damit fand der DFC bei V5.1 die
+Aufteilung der Geometry in Minuten. Die V5.0-Varianten nutzten `max`. `--compiler-level max` sucht erschöpfend und kann Stunden dauern (Compile-Test
 06.12.2026: Geometry nach über 1,5 h ohne Ergebnis) – nur gezielt einsetzen, wenn die Latenz zählt. Speicher: Geometry braucht bei `--n-calib 512` etwa 7,5 GB.
 
 ### 4. Prüfung
