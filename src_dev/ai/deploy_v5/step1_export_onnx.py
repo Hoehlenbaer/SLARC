@@ -1,12 +1,20 @@
 """
 step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
 
-Version 1.0 (06.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+Version 1.2 (06.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+    1.1: erkennt die Stereo-Head-Variante an den Gewichten (stereo_head.slice_reduce.* = "sliced",
+         Trainingslauf B / FusedHexapodModel_V5_2-Phase-1.py) und baut das Modell passend.
+    1.2: --stereo-impl slices|grouped|factored (nur Lauf B): anderer, mathematisch gleicher Rechenweg der
+         Slice-Reduktion für den Hailo-Compiler. Prüfung zusätzlich gegen den Trainings-Rechenweg 'slices'.
+         Dateinamen gleich; je Rechenweg einen eigenen --out-Ordner nehmen (Schritt 3 bleibt unverändert).
 
 Quelle der Gewichte (eine von beiden):
-    --deploy-pth  checkpoint_v5_0_deploy.pth   SWA-Mittel + Faltung, gespeichert vom V5.2-Notebook
-    --checkpoints a.pth b.pth ...              Trainings-Checkpoints, SWA wird hier neu gebildet
-                                               (V5.2: best + step_105228/104720/103488/102256/101024)
+    --deploy-pth  gefalteter Deploy-Stand, z. B.
+                  Lauf A: SLARC_resources/.../checkpoint_v5_0_deploy.pth (17.05., = V5.2)
+                  Lauf B: jupyter/checkpoints/checkpoint_v5_0_deploy_sliced.pth (28.05.)
+    --checkpoints Trainings-Checkpoints oder ein SWA-Stand vor dem Falten (SWA wird hier gebildet), z. B.
+                  Lauf A: best + step_105228/104720/103488/102256/101024
+                  Lauf B: jupyter/checkpoints/checkpoint_v5_0_swa_prefold.pth
 
 Ablauf (wie das V5.2-Notebook, Zellen 5/7/8):
     1. Modell in Trainingsstruktur bauen (deploy=False)
@@ -84,16 +92,32 @@ def quiet(fn, *a, **k):
     return res, buf.getvalue()
 
 
-def build_model():
+def state_dict_of(path):
+    sd = torch.load(path, map_location='cpu', weights_only=False)
+    if isinstance(sd, dict):
+        sd = sd.get('model_state_dict', sd.get('model_state', sd))
+    return sd
+
+
+def is_sliced(sd):
+    """[1.1] Lauf B (sliced) hat stereo_head.slice_reduce.<d>.weight"""
+    return any(k.startswith('stereo_head.slice_reduce.') for k in sd)
+
+
+def build_model(sliced=False):
     cfg = copy.deepcopy(fh.CONFIG)
     cfg['deploy'] = False
+    cfg['v5'] = dict(cfg.get('v5', fh.V5_CONFIG), sliced_cost_volume=sliced)
     model, _ = quiet(fh.FusedHexapodModel, cfg)
     return model.eval()
 
 
 def load_weights(args):
-    model = build_model()
-    info = {}
+    first = args.checkpoints[0] if args.checkpoints else args.deploy_pth
+    sliced = is_sliced(state_dict_of(first))
+    print(f"   Stereo-Head: {'sliced (Lauf B, Trainingsskript V5_2)' if sliced else 'ein 1×1-Conv 768→96 (Lauf A, Notebook V5.2)'}")
+    model = build_model(sliced)
+    info = {'stereo_head': 'sliced' if sliced else 'single_conv'}
     if args.checkpoints:
         print(f"② SWA über {len(args.checkpoints)} Checkpoint(s)")
         for p in args.checkpoints:
@@ -118,8 +142,7 @@ def load_weights(args):
         print(f"② Deploy-Stand laden: {p}  md5 {md5(p)}")
         n, _ = quiet(fh.fold_repconv, model)       # gleiche Struktur wie beim Speichern im Notebook
         quiet(fh.enable_deploy_flags, model)
-        sd = torch.load(p, map_location='cpu', weights_only=False)
-        sd = sd.get('model_state_dict', sd.get('model_state', sd)) if isinstance(sd, dict) else sd
+        sd = state_dict_of(p)
         missing, unexpected = model.load_state_dict(sd, strict=False)
         missing = [k for k in missing if 'y_coords' not in k and 'x_coords' not in k]
         if missing or unexpected:
@@ -128,6 +151,16 @@ def load_weights(args):
         print(f"   {len(sd)} Tensoren geladen, Struktur mit {n} gefalteten RepConv")
         info['source'] = {'type': 'deploy_pth', 'path': os.path.abspath(p), 'md5': md5(p)}
     return model.eval(), info
+
+
+def set_stereo_impl(model, impl):
+    """[1.2] Rechenweg der Slice-Reduktion (nur sliced-Head)."""
+    head = model.stereo_head
+    if not hasattr(head, 'slice_features'):
+        if impl != 'slices':
+            sys.exit(f"❌ --stereo-impl {impl} gibt es nur für den sliced-Head (Lauf B)")
+        return
+    head.impl = impl
 
 
 def export(model, out_dir, opset, simplify):
@@ -180,6 +213,14 @@ def validate(model, paths, image=None):
         with torch.no_grad():
             pt = wrapper(*x)
         pt = pt if isinstance(pt, (list, tuple)) else [pt]
+        ref = None
+        impl = getattr(model.stereo_head, 'impl', 'slices')
+        if part == 'geometry' and impl != 'slices':                   # [1.2] gegen Trainings-Rechenweg
+            model.stereo_head.impl = 'slices'
+            with torch.no_grad():
+                ref = wrapper(*x)
+            model.stereo_head.impl = impl
+            ref = ref if isinstance(ref, (list, tuple)) else [ref]
         sess = ort.InferenceSession(paths[part], providers=['CPUExecutionProvider'])
         ot = sess.run(None, {n: t.numpy() for (n, _), t in zip(spec['inputs'], x)})
         names = [o.name for o in sess.get_outputs()]
@@ -190,9 +231,16 @@ def validate(model, paths, image=None):
             want = EXPECT_OUT.get(name)
             shape_ok = want is None or tuple(want) == shape
             ok = diff < 1e-3 and shape_ok
-            ok_all &= ok
             report[part][name] = {'shape_hwc': shape, 'max_diff': diff}
-            print(f"   {'✅' if ok else '❌'} {part:9} {name:11} {str(shape):16} max_diff {diff:.2e}"
+            extra = ''
+            if ref is not None:
+                i = names.index(name)
+                d_ref = float(np.abs(ref[i].numpy() - b).max())
+                ok &= d_ref < 1e-3
+                report[part][name]['max_diff_vs_slices'] = d_ref
+                extra = f"  gegen 'slices' {d_ref:.2e}"
+            ok_all &= ok
+            print(f"   {'✅' if ok else '❌'} {part:9} {name:11} {str(shape):16} max_diff {diff:.2e}{extra}"
                   + ('' if shape_ok else f"  erwartet {want}"))
     if not ok_all:
         sys.exit("❌ Prüfung fehlgeschlagen")
@@ -207,6 +255,8 @@ def main():
     ap.add_argument('--out', default=os.path.expanduser('~/slarc_models/V5.3'))
     ap.add_argument('--opset', type=int, default=13)
     ap.add_argument('--no-simplify', action='store_true')
+    ap.add_argument('--stereo-impl', choices=['slices', 'grouped', 'factored'], default='slices',
+                    help="Nur Lauf B: Rechenweg der Slice-Reduktion im Export (mathematisch gleich)")
     ap.add_argument('--image', help='Optional: Testbild (grau 640×480) für die Backbone-Prüfung')
     args = ap.parse_args()
 
@@ -214,6 +264,10 @@ def main():
     t0 = time.time()
     print(f"① Modell bauen (Trainingsstruktur), torch {torch.__version__}")
     model, info = load_weights(args)
+    set_stereo_impl(model, args.stereo_impl)
+    info['stereo_impl'] = args.stereo_impl
+    if args.stereo_impl != 'slices':
+        print(f"   Rechenweg Slice-Reduktion: {args.stereo_impl}")
     paths = export(model, args.out, args.opset, not args.no_simplify)
     img = None
     if args.image:
@@ -235,9 +289,10 @@ def main():
         'onnx': {p: {'file': os.path.basename(f), 'md5': md5(f)} for p, f in paths.items()},
         'validation': report,
     }
-    with open(os.path.join(args.out, 'manifest_step1.json'), 'w') as f:
+    mname = 'manifest_step1.json'
+    with open(os.path.join(args.out, mname), 'w') as f:
         json.dump(manifest, f, indent=2)
-    print(f"⑥ manifest_step1.json geschrieben, {time.time() - t0:.0f} s. Weiter mit Schritt 2.")
+    print(f"⑥ {mname} geschrieben, {time.time() - t0:.0f} s. Weiter mit Schritt 2.")
 
 
 if __name__ == '__main__':
