@@ -16,7 +16,8 @@ Ersetzt quantizer_split_v5-1.py. Unterschiede, mit Grund:
 Unverändert: Normierung im Backbone-HEF (.alls), AvgPool-Reduktion, optimization_level 2,
 Compiler: Standard ist die Voreinstellung des DFC (kein performance_param), wie im V5.1-Log zu sehen (Geometry
 in Minuten auf 3 Kontexte). Die V5.0-Varianten nutzten max; welche Einstellung V5.2 hatte, ist aus dem Archiv nicht
-eindeutig (Logname complev_2). Kontexte je HEF mit hailortcli parse-hef prüfen. --compiler-level max sucht die Aufteilung erschöpfend und kann Stunden dauern (Compile-Test
+eindeutig (Logname complev_2). Kontexte V5.2 laut hailortcli parse-hef: Backbone 1, Geometry 3, Detection 1 –
+nur parse-hef zählt, die Log-Zeilen „partition to N contexts“ nicht. --compiler-level max sucht die Aufteilung erschöpfend und kann Stunden dauern (Compile-Test
 06.12.2026: Geometry nach > 1,5 h ohne Ergebnis). RepConv im YOLO-Head ungefaltet (Schritt 1).
     1.1: compiler_level Standard None (= DFC-Voreinstellung), Schalter --compiler-level.
 

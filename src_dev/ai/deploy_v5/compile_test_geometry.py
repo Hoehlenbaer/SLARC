@@ -3,7 +3,8 @@ compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Ha
 
 Version 1.1 (06.12.2026)
     1.1: Compiler-Level wie Schritt 3 1.1 (DFC-Voreinstellung), Schalter --compiler-level. Mit max hing die
-         Aufteilungssuche schon bei base_slices > 1,5 h.
+         Aufteilungssuche schon bei base_slices > 1,5 h. Kontexte aus dem Log nur als Hinweis („Log“), verbindlich
+         ist hailortcli parse-hef auf dem Pi (V5.2-Detection: Log 3, HEF 1).
 
 Baut die Geometry-HEF mit Zufallsgewichten in mehreren Varianten und vergleicht Kontexte, Größe und (auf dem Pi)
 Latenz. Gewichte und Kalibrierdaten sind Zufall – die Ausgaben sind wertlos, aber Struktur, Kontexte und
@@ -22,10 +23,10 @@ Compiler-Voreinstellung des DFC:
     python compile_test_geometry.py compile --out ~/slarc_models/compile_test
     → je Variante <var>/geometry.hef, <var>/compile.log; Tabelle mit Kontexten (aus dem Compile-Log gelesen)
 Teil 3, Latenz (Pi, venv ai):
-    for v in base_slices base_factored hg_slices hg_factored; do hailortcli benchmark --time-to-run 15 $v/geometry.hef; done
+    for v in base_slices base_factored hg_slices hg_factored; do echo "== $v"; hailortcli parse-hef $v/geometry.hef | grep "Network group"; hailortcli benchmark --time-to-run 15 $v/geometry.hef; done
 
-Hinweis: Die Kontextzahl liest das Skript aus dem DFC-Log (Muster „Context_N“ bzw. „N contexts“). Das Log-Format
-ist nicht für alle DFC-Versionen geprüft; das vollständige Log liegt neben der HEF.
+Hinweis: Die Kontextzahl aus dem DFC-Log (Muster „N contexts“) ist nur ein Hinweis – sie kann von der fertigen HEF
+abweichen. Verbindlich: hailortcli parse-hef (Teil 3). Das vollständige Log liegt neben der HEF.
 """
 
 import argparse
@@ -167,12 +168,12 @@ def compile_all(args):
         rows.append(row)
         print(f"   → {'✅' if ok else '❌'} Kontexte {ctx if ctx is not None else '? (siehe compile.log)'}, "
               f"HEF {row['hef_kb']} KB, {row['minutes']} min")
-    print("\nVariante        ok  Kontexte  HEF KB  min")
+    print("\nVariante        ok  Kontexte(Log)  HEF KB  min   – verbindlich: hailortcli parse-hef auf dem Pi")
     for r in rows:
-        print(f"{r['variant']:15} {'✅' if r['ok'] else '❌'}  {str(r['contexts']):>8}  {str(r['hef_kb']):>6}  {r['minutes']:>4}")
+        print(f"{r['variant']:15} {'✅' if r['ok'] else '❌'}  {str(r['contexts']):>13}  {str(r['hef_kb']):>6}  {r['minutes']:>4}")
     with open(os.path.join(args.out, 'compile_test.json'), 'w') as f:
         json.dump(rows, f, indent=2)
-    print(f"\nPi: je Variante  hailortcli benchmark --time-to-run 15 <variante>/geometry.hef")
+    print("\nPi: je Variante  hailortcli parse-hef <variante>/geometry.hef  und  hailortcli benchmark --time-to-run 15 <variante>/geometry.hef")
 
 
 def main():
