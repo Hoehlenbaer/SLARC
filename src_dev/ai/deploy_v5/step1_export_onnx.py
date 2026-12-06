@@ -1,12 +1,15 @@
 """
 step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
 
-Version 1.2 (06.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+Version 1.3 (06.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
     1.1: erkennt die Stereo-Head-Variante an den Gewichten (stereo_head.slice_reduce.* = "sliced",
          Trainingslauf B / FusedHexapodModel_V5_2-Phase-1.py) und baut das Modell passend.
     1.2: --stereo-impl slices|grouped|factored (nur Lauf B): anderer, mathematisch gleicher Rechenweg der
          Slice-Reduktion für den Hailo-Compiler. Prüfung zusätzlich gegen den Trainings-Rechenweg 'slices'.
          Dateinamen gleich; je Rechenweg einen eigenen --out-Ordner nehmen (Schritt 3 bleibt unverändert).
+    1.3: --deploy-pth mit gefaltetem YOLO-Head (Lauf A, checkpoint_v5_0_deploy.pth: yolo_head.*.rbr_reparam)
+         wird erkannt und die Struktur passend gefaltet; fehlende Alias-Schlüssel coord_conv_cls/reg (gleiches
+         Modul wie cls_convs.0/reg_convs.0) werden ignoriert, wenn der Alias geladen ist.
 
 Quelle der Gewichte (eine von beiden):
     --deploy-pth  gefalteter Deploy-Stand, z. B.
@@ -141,10 +144,20 @@ def load_weights(args):
         p = args.deploy_pth
         print(f"② Deploy-Stand laden: {p}  md5 {md5(p)}")
         n, _ = quiet(fh.fold_repconv, model)       # gleiche Struktur wie beim Speichern im Notebook
-        quiet(fh.enable_deploy_flags, model)
         sd = state_dict_of(p)
+        if any(k.startswith('yolo_head.') and '.rbr_reparam.' in k for k in sd):     # [1.3]
+            for name, m in model.named_modules():
+                if isinstance(m, fh.RepConv) and not m.deploy:
+                    m.switch_to_deploy()
+                    n += 1
+            info['yolo_folded'] = True
+            print("   ⚠️ YOLO-Head im Deploy-Stand gefaltet – für Tests ok; für den DFC-Export (map::at bei "
+                  "gefaltetem YOLO) besser --checkpoints")
+        quiet(fh.enable_deploy_flags, model)
         missing, unexpected = model.load_state_dict(sd, strict=False)
         missing = [k for k in missing if 'y_coords' not in k and 'x_coords' not in k]
+        alias = lambda k: k.replace('.coord_conv_cls.', '.cls_convs.0.').replace('.coord_conv_reg.', '.reg_convs.0.')
+        missing = [k for k in missing if alias(k) == k or alias(k) not in sd]                # [1.3] Aliasse
         if missing or unexpected:
             sys.exit(f"❌ Deploy-Stand passt nicht: fehlend {missing[:5]} (…{len(missing)}), "
                      f"unerwartet {unexpected[:5]} (…{len(unexpected)})")
