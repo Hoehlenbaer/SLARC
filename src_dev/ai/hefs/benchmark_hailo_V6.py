@@ -1,7 +1,9 @@
 """
 benchmark_hailo_V6.py — 3-HEF-Pipeline: Schnittstelle zwischen den HEFs als UINT8 statt FLOAT32
 
-Version 6.1 (06.12.2026)
+Version 6.2 (06.12.2026)
+    6.2: Bildpaare auch als *_left/*_right (TartanAir), Einzelbilder mit --mono (COCO: links = rechts,
+         nur Detection aussagekräftig); Bilder wie im Training laden (Farbe → 640×480 → grau).
     6.1: Rechenvarianten der LUT (--lut, Sweep gegen die FLOAT32-Referenz), Vergleich auf Ebene
          der Detektionen nach Dekodierung + NMS, mehrere Bildpaare (--pairs).
          Anlass: Messung 06.12.2026 – Detection-Ausgänge wichen um 1–2 LSB ab (0,7–2,6 % der Werte).
@@ -53,6 +55,7 @@ Usage (auf dem Pi, im Ordner mit den HEFs):
     python benchmark_hailo_V6.py
     python benchmark_hailo_V6.py --left l.png --right r.png      # echtes Paar für den Vergleich
     python benchmark_hailo_V6.py --pairs bilder/                 # alle *l.png mit passendem *r.png
+    python benchmark_hailo_V6.py --pairs ../test_images/tartan --mono ../test_images/coco
     python benchmark_hailo_V6.py --lut f32 --configs float:activate,uint8:scheduler
     python benchmark_hailo_V6.py --configs uint8:scheduler --frames 200
     python benchmark_hailo_V6.py --hef-dir ../V5.2_.../hefs
@@ -432,29 +435,48 @@ def load_image(path):
     else:
         if cv2 is None:
             sys.exit("cv2 fehlt: Bilder als .npy übergeben")
-        a = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+        # [V6.2] wie im Training (V27Dataset, COCO): Farbe lesen, ohne Rand auf 640×480, dann grau
+        a = cv2.imread(path, cv2.IMREAD_COLOR)
         if a is None:
             sys.exit(f"Bild nicht lesbar: {path}")
+        if a.shape[:2] != IMG_SHAPE[:2]:
+            a = cv2.resize(a, (IMG_SHAPE[1], IMG_SHAPE[0]))
+        a = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY)
     a = np.asarray(a)
     if a.ndim == 3 and a.shape[-1] == 1:
         a = a[..., 0]
     if a.shape != IMG_SHAPE[:2]:
-        print(f"   ⚠️ {path}: {a.shape} → auf 640×480 skaliert")
-        a = cv2.resize(a, (IMG_SHAPE[1], IMG_SHAPE[0]), interpolation=cv2.INTER_AREA)
+        a = cv2.resize(a, (IMG_SHAPE[1], IMG_SHAPE[0]))
     return a.astype(np.uint8).reshape((1,) + IMG_SHAPE)
 
 
+IMG_EXT = ('.png', '.jpg', '.jpeg', '.npy')
+
+
 def find_pairs(folder):
-    """Alle Dateien *l.png/*l.jpg/*l.npy mit passendem *r.* im Ordner (z. B. l.png/r.png, 01_l.png/01_r.png). [V6.1]"""
+    """
+    Bildpaare im Ordner: *left/*right (TartanAir, V6.2) oder *l/*r (l.png/r.png, 01_l.png/01_r.png).
+    """
     pairs = []
     for f in sorted(os.listdir(folder)):
         stem, ext = os.path.splitext(f)
-        if ext.lower() not in ('.png', '.jpg', '.jpeg', '.npy') or not stem.endswith('l'):
+        if ext.lower() not in IMG_EXT:
             continue
-        r = stem[:-1] + 'r' + ext
-        if os.path.exists(os.path.join(folder, r)):
-            pairs.append((stem[:-1].rstrip('_-') or stem, os.path.join(folder, f), os.path.join(folder, r)))
+        for lt, rt in (('left', 'right'), ('l', 'r')):   # [V6.2] 'left' zuerst prüfen
+            if stem.endswith(lt):
+                r = stem[:-len(lt)] + rt + ext
+                if os.path.exists(os.path.join(folder, r)):
+                    name = stem[:-len(lt)].rstrip('_-') or stem
+                    pairs.append((name, os.path.join(folder, f), os.path.join(folder, r)))
+                break
     return pairs
+
+
+def find_mono(folder):
+    """Einzelbilder (z. B. COCO); ohne Dateien, die schon zu einem Paar gehören. [V6.2]"""
+    paired = {p for _, l, r in find_pairs(folder) for p in (l, r)}
+    return [(os.path.splitext(f)[0], os.path.join(folder, f)) for f in sorted(os.listdir(folder))
+            if os.path.splitext(f)[1].lower() in IMG_EXT and os.path.join(folder, f) not in paired]
 
 
 def stats(vals):
@@ -592,7 +614,7 @@ def print_det_compare(title, refs, outs, names, conf_thr):
             worst_iou = min(worst_iou, r['min_iou'])
             worst_ds = max(worst_ds, r['max_dscore'])
         flag = '' if r['only_ref'] == r['only_test'] == 0 else '  ⚠️'
-        print(f"      {name:<16} Ref {r['ref']:3d}  Test {r['test']:3d}  zugeordnet {r['matched']:3d}  "
+        print(f"      {name:<28} Ref {r['ref']:3d}  Test {r['test']:3d}  zugeordnet {r['matched']:3d}  "
               f"nur Ref {r['only_ref']:2d}  nur Test {r['only_test']:2d}{flag}")
     print(f"      Summe: {tot['matched']}/{tot['ref']} zugeordnet, nur Ref {tot['only_ref']}, "
           f"nur Test {tot['only_test']}; kleinste IoU {worst_iou:.3f}, größte Score-Differenz {worst_ds:.4f}")
@@ -666,7 +688,8 @@ def main():
     ap.add_argument('--warmup', type=int, default=10)
     ap.add_argument('--left', help='Linkes Bild (PNG/JPG grau oder .npy, 640×480)')
     ap.add_argument('--right', help='Rechtes Bild')
-    ap.add_argument('--pairs', help='Ordner mit Bildpaaren *l.png / *r.png (zusätzlich zu --left/--right)')
+    ap.add_argument('--pairs', help='Ordner mit Bildpaaren *left/*right oder *l/*r (zusätzlich zu --left/--right)')
+    ap.add_argument('--mono', help='Ordner mit Einzelbildern (z. B. COCO), links = rechts; nur Detection aussagekräftig')
     ap.add_argument('--lut', default='f64', choices=LUT_VARIANTS, help='LUT-Variante für die uint8-Läufe')
     ap.add_argument('--no-sweep', action='store_true', help='LUT-Varianten nicht durchprobieren')
     ap.add_argument('--conf', type=float, default=0.30, help='Score-Schwelle für den Detektionsvergleich')
@@ -684,6 +707,10 @@ def main():
     if args.pairs:
         for name, l, r in find_pairs(args.pairs):
             pairs.append((name, load_image(l), load_image(r)))
+    if args.mono:
+        for name, f in find_mono(args.mono):
+            img = load_image(f)
+            pairs.append((name + ' (mono)', img, img))
     if not pairs:
         print("⚠️ Kein Bildpaar angegeben: Zufallsbilder. Für den Ergebnisvergleich besser echte Paare.")
         rng = np.random.default_rng(args.seed)
