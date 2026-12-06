@@ -1,7 +1,9 @@
 """
 step2_calib_images.py — Schritt 2: Kalibrierbilder zusammenstellen
 
-Version 1.0 (06.12.2026)          Environment: stereo_wsl (numpy, opencv)
+Version 1.1 (06.12.2026)          Environment: stereo_wsl (numpy, opencv)
+    1.1: --calib-npy prüft Wertebereich und Typ; normiert gespeicherte Sätze ((x−114,495)/57,63) oder 0…1
+         werden zurückgerechnet statt still per astype(uint8) zerstört.
 
 Sammelt Bilder für die Quantisierung und speichert sie als Rohbilder (grau, 640×480, uint8).
 Die Merkmale für Geometry/Detection rechnet erst Schritt 3 – mit der FP32-ONNX-Kette, nicht mit dem
@@ -84,6 +86,27 @@ def find_stereo(root):
     return pairs
 
 
+def npy_to_u8(cl, cr, mean=114.495, std=57.63):
+    """[1.1] Wertebereich des alten Satzes erkennen (Stichprobe) und passende Umrechnung nach uint8 liefern."""
+    k = min(len(cl), 16)
+    smp = np.concatenate([np.asarray(cl[:k], dtype=np.float32).ravel(), np.asarray(cr[:k], dtype=np.float32).ravel()])
+    lo, hi, mu = float(smp.min()), float(smp.max()), float(smp.mean())
+    print(f"   Typ {cl.dtype}, Form {cl.shape}, Stichprobe min {lo:.3f} max {hi:.3f} Mittel {mu:.3f}")
+    if np.issubdtype(cl.dtype, np.integer) or (lo >= 0 and hi > 2.0):
+        if hi <= 1.0 + 1e-6 and lo >= 0:
+            pass
+        else:
+            print("   → Rohbild 0…255")
+            return lambda a: np.clip(np.rint(a), 0, 255).astype(np.uint8)
+    if lo >= 0 and hi <= 1.0 + 1e-6:
+        print("   → skaliert 0…1, ×255")
+        return lambda a: np.clip(np.rint(a.astype(np.float32) * 255), 0, 255).astype(np.uint8)
+    if lo < 0 and hi < 10:
+        print(f"   → normiert (x−{mean})/{std}, wird zurückgerechnet")
+        return lambda a: np.clip(np.rint(a.astype(np.float32) * std + mean), 0, 255).astype(np.uint8)
+    sys.exit(f"❌ Wertebereich {lo:.2f}…{hi:.2f} nicht eindeutig – bitte melden")
+
+
 def find_mono(folder):
     return [p for p in sorted(glob.glob(os.path.join(folder, '**', '*'), recursive=True))
             if os.path.splitext(p)[1].lower() in EXT]
@@ -118,9 +141,10 @@ def main():
         cr = np.load(args.calib_npy[1], mmap_mode='r')
         n = min(len(cl), len(cr))
         print(f"Alter Satz: {n} Paare aus {args.calib_npy[0]}")
+        to_u8 = npy_to_u8(cl, cr)                                                    # [1.1]
         for i in range(n):
-            L.append(np.asarray(cl[i]).reshape(H, W).astype(np.uint8))
-            R.append(np.asarray(cr[i]).reshape(H, W).astype(np.uint8))
+            L.append(to_u8(np.asarray(cl[i]).reshape(H, W)))
+            R.append(to_u8(np.asarray(cr[i]).reshape(H, W)))
             S.append(True)
             src.append(f"calib_npy[{i}]")
 
