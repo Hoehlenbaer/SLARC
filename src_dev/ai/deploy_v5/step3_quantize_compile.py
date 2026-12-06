@@ -1,0 +1,303 @@
+"""
+step3_quantize_compile.py — Schritt 3: ONNX → HAR → Quantisierung → HEF (Hailo-8)
+
+Version 1.0 (06.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
+
+Ersetzt quantizer_split_v5-1.py. Unterschiede, mit Grund:
+    - Kalibrierdaten für Geometry/Detection rechnet die FP32-ONNX-Kette aus Schritt 1 (onnxruntime),
+      Eingang (grau − 114,495) / 57,63 wie im Training. V5.1/V5.2 rechneten sie mit dem DFC im Modus
+      SDK_NATIVE ohne Normierung, und die Geometry fiel still auf Zufallsdaten zurück (DFC liefert
+      eine Liste, der Code erwartete ein Dict).
+    - Kein stiller Rückfall: fehlt etwas oder passt eine Form nicht, bricht das Skript ab.
+    - Zuordnung ONNX-Eingang → HAR-Schicht über original_names im HN, geprüft gegen ../hef_layout.py.
+    - Bereiche der Kalibrierdaten werden je Eingang ausgegeben und im Bericht gespeichert.
+    - Geometry kalibriert nur mit echten Stereo-Paaren; Detection mit allen Bildern, Normalen aus der
+      FP32-Geometry.
+Unverändert: Normierung im Backbone-HEF (.alls), AvgPool-Reduktion, optimization_level 2,
+compiler_optimization_level max (Detection 2 wegen map::at), RepConv im YOLO-Head ungefaltet (Schritt 1).
+
+Eingaben in --dir (aus Schritt 1 und 2):
+    hexapod_v5_{backbone,geometry,detection}[_simplified].onnx, calib_left/right/stereo.npy
+Ausgaben in --dir:
+    hexapod_v5_<teil>_parsed.har   nach dem Parsen (FP32)
+    hexapod_v5_<teil>.har          nach Quantisierung + Compile (für check_det_decode.py)
+    hexapod_v5_<teil>.hef          für den Pi
+    <teil>_script.alls, report_step3_<teil>.json
+
+Usage:
+    python step3_quantize_compile.py --dir ~/slarc_models/V5.3                 # alle drei
+    python step3_quantize_compile.py --dir ~/slarc_models/V5.3 geometry        # nur Geometry
+    python step3_quantize_compile.py --dir ... --opt 0 --n-calib 64            # schneller Probelauf
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import time
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, '..'))
+import hef_layout as hl  # noqa: E402
+
+PARTS = {
+    'backbone': {
+        'inputs': {'input_layer1': [1, 1, 480, 640]},
+        'outputs': ['f_s4', 'f_s8', 'f_s16', 'f_s32'],
+        'compiler_level': 'max',
+        'normalize': True,
+    },
+    'geometry': {
+        'inputs': {'f_s4_l': [1, 64, 120, 160], 'f_s8_l': [1, 128, 60, 80],
+                   'f_s4_r': [1, 64, 120, 160], 'f_s8_r': [1, 128, 60, 80]},
+        'outputs': ['disp_s4', 'normals_s4', 'disp_s8'],
+        'compiler_level': 'max',
+        'normalize': False,
+    },
+    'detection': {
+        'inputs': {'f_s4_l': [1, 64, 120, 160], 'f_s8_l': [1, 128, 60, 80],
+                   'f_s16_l': [1, 128, 30, 40], 'f_s32_l': [1, 256, 15, 20],
+                   'normals_s4': [1, 3, 120, 160]},
+        'outputs': ['seg', 'yolo_s8', 'yolo_s16', 'yolo_s32'],
+        'compiler_level': 2,                      # max → map::at im DFC (bekannt seit V5.0)
+        'normalize': False,
+    },
+}
+# ONNX-Eingangsname → (Quelle, Merkmal) wie in hef_layout
+ONNX_INPUTS = {
+    'geometry': {'f_s4_l': ('feat_l', 'f_s4'), 'f_s8_l': ('feat_l', 'f_s8'),
+                 'f_s4_r': ('feat_r', 'f_s4'), 'f_s8_r': ('feat_r', 'f_s8')},
+    'detection': {'f_s4_l': ('feat_l', 'f_s4'), 'f_s8_l': ('feat_l', 'f_s8'),
+                  'f_s16_l': ('feat_l', 'f_s16'), 'f_s32_l': ('feat_l', 'f_s32'),
+                  'normals_s4': ('normals', 'normals_s4')},
+}
+
+
+def md5(path):
+    h = hashlib.md5()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def onnx_path(d, part):
+    for n in (f'hexapod_v5_{part}_simplified.onnx', f'hexapod_v5_{part}.onnx'):
+        if os.path.exists(os.path.join(d, n)):
+            return os.path.join(d, n)
+    sys.exit(f"ONNX für {part} fehlt in {d} – erst Schritt 1")
+
+
+# =====================================================================
+# FP32-MERKMALE MIT ONNX RUNTIME
+# =====================================================================
+class OnnxFeatures:
+    def __init__(self, d):
+        import onnxruntime as ort
+        self.s = {p: ort.InferenceSession(onnx_path(d, p), providers=['CPUExecutionProvider'])
+                  for p in ('backbone', 'geometry')}
+
+    def _run(self, part, feeds, n):
+        """Bild für Bild (Batchgröße 1 im Export), Ergebnis je Ausgang als NHWC-Batch."""
+        sess = self.s[part]
+        names = [o.name for o in sess.get_outputs()]
+        acc = {k: [] for k in names}
+        for i in range(n):
+            out = sess.run(None, {k: v[i:i + 1] for k, v in feeds.items()})
+            for k, a in zip(names, out):
+                acc[k].append(np.transpose(a, (0, 2, 3, 1)))
+            if (i + 1) % 64 == 0 or i + 1 == n:
+                print(f"\r      {part}: {i + 1}/{n}", end='', flush=True)
+        print()
+        return {k: np.concatenate(v) for k, v in acc.items()}
+
+    def backbone(self, gray):
+        x = ((gray.astype(np.float32) - hl.NORM_MEAN) / hl.NORM_STD)[:, None]
+        out = self._run('backbone', {'input_layer1': x}, len(gray))
+        for k, shape in hl.BACKBONE_OUT_SHAPES.items():
+            if k not in out or tuple(out[k].shape[1:]) != shape:
+                sys.exit(f"Backbone-ONNX: Ausgang {k} fehlt oder hat falsche Form")
+        return out
+
+    def normals(self, fl, fr):
+        nchw = lambda a: np.ascontiguousarray(np.transpose(a, (0, 3, 1, 2)))
+        feeds = {'f_s4_l': nchw(fl['f_s4']), 'f_s8_l': nchw(fl['f_s8']),
+                 'f_s4_r': nchw(fr['f_s4']), 'f_s8_r': nchw(fr['f_s8'])}
+        return self._run('geometry', feeds, len(fl['f_s4']))['normals_s4']
+
+
+# =====================================================================
+# DFC
+# =====================================================================
+def input_map(runner, part):
+    """ONNX-Eingangsname → HAR-Schicht (über original_names), geprüft gegen hef_layout."""
+    hn = runner.get_hn_dict()
+    m = {}
+    for name, layer in hn['layers'].items():
+        if layer.get('type') == 'input_layer':
+            for o in layer.get('original_names') or []:
+                m[o] = name
+    want = list(PARTS[part]['inputs'])
+    missing = [w for w in want if w not in m]
+    if missing:
+        sys.exit(f"{part}: HN kennt die Eingänge {missing} nicht (original_names: {m})")
+    if part in ONNX_INPUTS:
+        table = hl.GEOMETRY_INPUTS if part == 'geometry' else hl.DETECTION_INPUTS
+        for onnx_name, har_name in m.items():
+            if onnx_name in ONNX_INPUTS[part] and table[hl.short(har_name)] != ONNX_INPUTS[part][onnx_name]:
+                sys.exit(f"{part}: {har_name} = {onnx_name}, hef_layout erwartet "
+                         f"{table[hl.short(har_name)]} – Zuordnung prüfen, bevor kalibriert wird")
+    return {w: m[w] for w in want}, hn
+
+
+def write_alls(path, part, hn, har_inputs, opt, calibset_size):
+    cfg = PARTS[part]
+    pools = {}
+    for name, layer in hn['layers'].items():
+        t = str(layer.get('type', '')).lower()
+        if 'pool' in t and 'avg' in t:
+            k = layer.get('params', {}).get('kernel_shape', [0, 0])[1]
+            pools.setdefault(k, []).append(name)
+    lines = [f"model_optimization_flavor(optimization_level={opt}, compression_level=0, batch_size=4)",
+             f"performance_param(compiler_optimization_level={cfg['compiler_level']})"]
+    if calibset_size:
+        lines.append(f"model_optimization_config(calibration, batch_size=4, calibset_size={calibset_size})")
+    if cfg['normalize']:
+        lines.append(f"norm_0 = normalization([{hl.NORM_MEAN:.3f}], [{hl.NORM_STD:.3f}], "
+                     f"{har_inputs['input_layer1']})")
+    for k, factors in ((60, '[6,8]'), (30, '[6,8]'), (15, '[3,4]')):
+        if pools.get(k):
+            lines.append(f"pre_quantization_optimization(global_avgpool_reduction, "
+                         f"layers=[{','.join(sorted(pools[k]))}], division_factors={factors})")
+    with open(path, 'w') as f:
+        f.write("\n".join(lines) + "\n")
+    return lines
+
+
+def stats(a):
+    a = a.astype(np.float32)
+    flat = a.ravel()
+    sample = flat[np.random.default_rng(0).integers(0, flat.size, size=min(flat.size, 2_000_000))]
+    p = np.percentile(sample, [0.01, 1, 99, 99.99])
+    return {'shape': list(a.shape), 'min': float(flat.min()), 'max': float(flat.max()),
+            'p0.01': float(p[0]), 'p1': float(p[1]), 'p99': float(p[2]), 'p99.99': float(p[3]),
+            'mean': float(flat.mean()), 'std': float(flat.std())}
+
+
+def calib_feed(part, d, feats, n_calib):
+    L = np.load(os.path.join(d, 'calib_left.npy'), mmap_mode='r')
+    R = np.load(os.path.join(d, 'calib_right.npy'), mmap_mode='r')
+    S = np.load(os.path.join(d, 'calib_stereo.npy'))
+    if part == 'geometry':
+        idx = np.nonzero(S)[0]
+        if len(idx) < 64:
+            sys.exit(f"Nur {len(idx)} Stereo-Paare – Geometry braucht echte Paare (Schritt 2)")
+    else:
+        idx = np.arange(len(L))
+    idx = idx[:n_calib] if n_calib else idx
+    n = len(idx)
+    gl = np.asarray(L[idx]); gr = np.asarray(R[idx])
+    if part == 'backbone':
+        return {'input_layer1': gl.astype(np.float32)[..., None]}, n   # Rohbild, Normierung im HEF
+    print(f"   FP32-Merkmale für {n} Bilder (onnxruntime)...")
+    fl = feats.backbone(gl)
+    if part == 'geometry':
+        fr = feats.backbone(gr)
+        return {'f_s4_l': fl['f_s4'], 'f_s8_l': fl['f_s8'], 'f_s4_r': fr['f_s4'], 'f_s8_r': fr['f_s8']}, n
+    fr = feats.backbone(gr) if S[idx].any() else fl
+    nrm = feats.normals(fl, fr)
+    return {'f_s4_l': fl['f_s4'], 'f_s8_l': fl['f_s8'], 'f_s16_l': fl['f_s16'], 'f_s32_l': fl['f_s32'],
+            'normals_s4': nrm}, n
+
+
+def process(part, args, feats):
+    from hailo_sdk_client import ClientRunner
+    d = args.dir
+    cfg = PARTS[part]
+    t0 = time.time()
+    print("\n" + "=" * 70 + f"\n🚀 {part}\n" + "=" * 70)
+    name = f'hexapod_v5_{part}_simplified'           # Netzname wie V5.2 → gleiche Schichtnamen
+    src = onnx_path(d, part)
+    parsed_har = os.path.join(d, f'hexapod_v5_{part}_parsed.har')
+    print(f"① Parsen {os.path.basename(src)} → {os.path.basename(parsed_har)}")
+    runner = ClientRunner(hw_arch='hailo8')
+    runner.translate_onnx_model(src, name, start_node_names=list(cfg['inputs']),
+                                end_node_names=cfg['outputs'], net_input_shapes=cfg['inputs'])
+    runner.save_har(parsed_har)
+
+    har_inputs, hn = input_map(runner, part)
+    print(f"② Eingänge: {', '.join(f'{k} → {hl.short(v)}' for k, v in har_inputs.items())}")
+    alls = os.path.join(d, f'{part}_script.alls')
+    lines = write_alls(alls, part, hn, har_inputs, args.opt, args.calibset_size)
+    print("③ Model-Script:\n      " + "\n      ".join(lines))
+
+    print(f"④ Kalibrierdaten")
+    feed_by_onnx, n = calib_feed(part, d, feats, args.n_calib)
+    calib, st = {}, {}
+    for onnx_name, arr in feed_by_onnx.items():
+        layer = har_inputs[onnx_name]
+        want = tuple(cfg['inputs'][onnx_name][i] for i in (2, 3, 1))
+        if tuple(arr.shape[1:]) != want:
+            sys.exit(f"Kalibrierdaten {onnx_name}: Form {arr.shape[1:]}, erwartet {want}")
+        calib[layer] = np.ascontiguousarray(arr, dtype=np.float32)
+        st[onnx_name] = stats(arr)
+        s = st[onnx_name]
+        print(f"      {onnx_name:11} → {hl.short(layer):13} n={n:4d}  min {s['min']:8.3f}  "
+              f"p0.01 {s['p0.01']:8.3f}  p99.99 {s['p99.99']:8.3f}  max {s['max']:8.3f}  std {s['std']:.3f}")
+    gb = sum(a.nbytes for a in calib.values()) / 1e9
+    print(f"      Speicher Kalibrierdaten: {gb:.1f} GB")
+
+    print(f"⑤ Quantisieren (optimization_level={args.opt})...")
+    runner = ClientRunner(har=parsed_har, hw_arch='hailo8')
+    runner.load_model_script(alls)
+    runner.optimize(calib)
+    print("⑥ Kompilieren...")
+    hef_bytes = runner.compile()
+    hef = os.path.join(d, f'hexapod_v5_{part}.hef')
+    with open(hef, 'wb') as f:
+        f.write(hef_bytes)
+    har = os.path.join(d, f'hexapod_v5_{part}.har')
+    runner.save_har(har)
+    print(f"🎉 {os.path.basename(hef)} ({os.path.getsize(hef) / 1024:.0f} KB), md5 {md5(hef)}, "
+          f"{(time.time() - t0) / 60:.1f} min")
+    report = {'part': part, 'created': time.strftime('%Y-%m-%d %H:%M:%S'), 'onnx': os.path.basename(src),
+              'onnx_md5': md5(src), 'alls': lines, 'n_calib': n, 'calib_stats': st,
+              'har_inputs': har_inputs, 'hef': os.path.basename(hef), 'hef_md5': md5(hef),
+              'minutes': round((time.time() - t0) / 60, 1)}
+    with open(os.path.join(d, f'report_step3_{part}.json'), 'w') as f:
+        json.dump(report, f, indent=2)
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Schritt 3: Quantisierung und Compile für Hailo-8')
+    ap.add_argument('parts', nargs='*', default=list(PARTS), help='backbone geometry detection (default alle)')
+    ap.add_argument('--dir', default=os.path.expanduser('~/slarc_models/V5.3'))
+    ap.add_argument('--opt', type=int, default=2, help='optimization_level (2 = final, 0 = Probelauf)')
+    ap.add_argument('--n-calib', type=int, default=512,
+                    help='höchstens so viele Bilder je Teil (Speicher: Geometry ~7,5 GB bei 512)')
+    ap.add_argument('--calibset-size', type=int, default=0,
+                    help='Bilder für die Kalibrierung im DFC (0 = DFC-Standard 64)')
+    args = ap.parse_args()
+    for p in args.parts:
+        if p not in PARTS:
+            sys.exit(f"Unbekannter Teil {p}")
+    try:
+        import hailo_sdk_client  # noqa: F401
+    except ImportError:
+        sys.exit("hailo_sdk_client fehlt – conda activate hailo8_dfc")
+    feats = OnnxFeatures(args.dir) if set(args.parts) - {'backbone'} else None
+    ok = {}
+    for p in [q for q in PARTS if q in args.parts]:
+        ok[p] = process(p, args, feats)
+    print("\n" + "=" * 70)
+    for p, r in ok.items():
+        print(f"   {p:10} {'✅' if r else '❌'}")
+    print("Weiter mit Schritt 4 (Prüfung): siehe README.md")
+
+
+if __name__ == '__main__':
+    main()
