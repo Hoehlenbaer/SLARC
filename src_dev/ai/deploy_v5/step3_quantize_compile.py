@@ -1,7 +1,7 @@
 """
 step3_quantize_compile.py — Schritt 3: ONNX → HAR → Quantisierung → HEF (Hailo-8)
 
-Version 1.0 (06.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
+Version 1.1 (06.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
 
 Ersetzt quantizer_split_v5-1.py. Unterschiede, mit Grund:
     - Kalibrierdaten für Geometry/Detection rechnet die FP32-ONNX-Kette aus Schritt 1 (onnxruntime),
@@ -14,7 +14,10 @@ Ersetzt quantizer_split_v5-1.py. Unterschiede, mit Grund:
     - Geometry kalibriert nur mit echten Stereo-Paaren; Detection mit allen Bildern, Normalen aus der
       FP32-Geometry.
 Unverändert: Normierung im Backbone-HEF (.alls), AvgPool-Reduktion, optimization_level 2,
-compiler_optimization_level max (Detection 2 wegen map::at), RepConv im YOLO-Head ungefaltet (Schritt 1).
+Compiler: Voreinstellung des DFC wie bei V5.1/V5.2 (kein performance_param; Geometry 3, Detection 2 Kontexte
+in Minuten). --compiler-level max sucht die Aufteilung erschöpfend und kann Stunden dauern (Compile-Test
+06.12.2026: Geometry nach > 1,5 h ohne Ergebnis). RepConv im YOLO-Head ungefaltet (Schritt 1).
+    1.1: compiler_level Standard None (= DFC-Voreinstellung), Schalter --compiler-level.
 
 Eingaben in --dir (aus Schritt 1 und 2):
     hexapod_v5_{backbone,geometry,detection}[_simplified].onnx, calib_left/right/stereo.npy
@@ -47,14 +50,14 @@ PARTS = {
     'backbone': {
         'inputs': {'input_layer1': [1, 1, 480, 640]},
         'outputs': ['f_s4', 'f_s8', 'f_s16', 'f_s32'],
-        'compiler_level': 'max',
+        'compiler_level': None,                   # [1.1] DFC-Voreinstellung wie V5.1/V5.2
         'normalize': True,
     },
     'geometry': {
         'inputs': {'f_s4_l': [1, 64, 120, 160], 'f_s8_l': [1, 128, 60, 80],
                    'f_s4_r': [1, 64, 120, 160], 'f_s8_r': [1, 128, 60, 80]},
         'outputs': ['disp_s4', 'normals_s4', 'disp_s8'],
-        'compiler_level': 'max',
+        'compiler_level': None,                   # [1.1] DFC-Voreinstellung wie V5.1/V5.2
         'normalize': False,
     },
     'detection': {
@@ -62,7 +65,7 @@ PARTS = {
                    'f_s16_l': [1, 128, 30, 40], 'f_s32_l': [1, 256, 15, 20],
                    'normals_s4': [1, 3, 120, 160]},
         'outputs': ['seg', 'yolo_s8', 'yolo_s16', 'yolo_s32'],
-        'compiler_level': 2,                      # max → map::at im DFC (bekannt seit V5.0)
+        'compiler_level': None,                   # [1.1] wie V5.1 (max → map::at, bekannt seit V5.0)
         'normalize': False,
     },
 }
@@ -153,16 +156,18 @@ def input_map(runner, part):
     return {w: m[w] for w in want}, hn
 
 
-def write_alls(path, part, hn, har_inputs, opt, calibset_size):
+def write_alls(path, part, hn, har_inputs, opt, calibset_size, compiler_level=None):
     cfg = PARTS[part]
+    level = compiler_level if compiler_level is not None else cfg['compiler_level']   # [1.1]
     pools = {}
     for name, layer in hn['layers'].items():
         t = str(layer.get('type', '')).lower()
         if 'pool' in t and 'avg' in t:
             k = layer.get('params', {}).get('kernel_shape', [0, 0])[1]
             pools.setdefault(k, []).append(name)
-    lines = [f"model_optimization_flavor(optimization_level={opt}, compression_level=0, batch_size=4)",
-             f"performance_param(compiler_optimization_level={cfg['compiler_level']})"]
+    lines = [f"model_optimization_flavor(optimization_level={opt}, compression_level=0, batch_size=4)"]
+    if level is not None:
+        lines.append(f"performance_param(compiler_optimization_level={level})")
     if calibset_size:
         lines.append(f"model_optimization_config(calibration, batch_size=4, calibset_size={calibset_size})")
     if cfg['normalize']:
@@ -231,7 +236,7 @@ def process(part, args, feats):
     har_inputs, hn = input_map(runner, part)
     print(f"② Eingänge: {', '.join(f'{k} → {hl.short(v)}' for k, v in har_inputs.items())}")
     alls = os.path.join(d, f'{part}_script.alls')
-    lines = write_alls(alls, part, hn, har_inputs, args.opt, args.calibset_size)
+    lines = write_alls(alls, part, hn, har_inputs, args.opt, args.calibset_size, args.compiler_level)
     print("③ Model-Script:\n      " + "\n      ".join(lines))
 
     print(f"④ Kalibrierdaten")
@@ -277,6 +282,8 @@ def main():
     ap.add_argument('parts', nargs='*', default=list(PARTS), help='backbone geometry detection (default alle)')
     ap.add_argument('--dir', default=os.path.expanduser('~/slarc_models/V5.3'))
     ap.add_argument('--opt', type=int, default=2, help='optimization_level (2 = final, 0 = Probelauf)')
+    ap.add_argument('--compiler-level', default=None, choices=['0', '1', '2', 'max'],
+                    help='compiler_optimization_level; ohne Angabe DFC-Voreinstellung (wie V5.1/V5.2)')
     ap.add_argument('--n-calib', type=int, default=512,
                     help='höchstens so viele Bilder je Teil (Speicher: Geometry ~7,5 GB bei 512)')
     ap.add_argument('--calibset-size', type=int, default=0,

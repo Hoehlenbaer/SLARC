@@ -1,7 +1,9 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.0 (06.12.2026)
+Version 1.1 (06.12.2026)
+    1.1: Compiler-Level wie Schritt 3 1.1 (DFC-Voreinstellung), Schalter --compiler-level. Mit max hing die
+         Aufteilungssuche schon bei base_slices > 1,5 h.
 
 Baut die Geometry-HEF mit Zufallsgewichten in mehreren Varianten und vergleicht Kontexte, Größe und (auf dem Pi)
 Latenz. Gewichte und Kalibrierdaten sind Zufall – die Ausgaben sind wertlos, aber Struktur, Kontexte und
@@ -15,7 +17,8 @@ Varianten (Stereo-Head sliced = Lauf B):
 
 Teil 1, Export (WSL, conda activate stereo_wsl):
     python compile_test_geometry.py export --out ~/slarc_models/compile_test
-Teil 2, Compile (WSL, conda activate hailo8_dfc) – gleiche .alls wie Schritt 3, optimization_level 0:
+Teil 2, Compile (WSL, conda activate hailo8_dfc) – gleiche .alls wie Schritt 3, optimization_level 0,
+Compiler-Voreinstellung des DFC:
     python compile_test_geometry.py compile --out ~/slarc_models/compile_test
     → je Variante <var>/geometry.hef, <var>/compile.log; Tabelle mit Kontexten (aus dem Compile-Log gelesen)
 Teil 3, Latenz (Pi, venv ai):
@@ -135,7 +138,7 @@ def compile_all(args):
                                         end_node_names=GEO_OUTPUTS, net_input_shapes=GEO_INPUTS)
             har_inputs, hn = s3.input_map(runner, 'geometry')
             alls = os.path.join(d, 'geometry_script.alls')
-            s3.write_alls(alls, 'geometry', hn, har_inputs, args.opt, args.n_calib)
+            s3.write_alls(alls, 'geometry', hn, har_inputs, args.opt, args.n_calib, args.compiler_level)
             calib = {}
             for onnx_name, layer in har_inputs.items():
                 n, c, h, w = GEO_INPUTS[onnx_name]
@@ -178,6 +181,8 @@ def main():
     ap.add_argument('--out', default=os.path.expanduser('~/slarc_models/compile_test'))
     ap.add_argument('--variants', nargs='+', default=list(VARIANTS), choices=list(VARIANTS))
     ap.add_argument('--opt', type=int, default=0, help='optimization_level (0 reicht für Struktur/Kontexte)')
+    ap.add_argument('--compiler-level', default=None, choices=['0', '1', '2', 'max'],
+                    help='compiler_optimization_level; ohne Angabe DFC-Voreinstellung')
     ap.add_argument('--n-calib', type=int, default=64, help='Zufalls-Kalibrierbilder (≈ 15 MB je Bild)')
     ap.add_argument('--seed', type=int, default=0)
     args = ap.parse_args()

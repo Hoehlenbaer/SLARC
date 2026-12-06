@@ -106,8 +106,12 @@ python step3_quantize_compile.py --dir ~/slarc_models/V5.3                      
 ```
 
 Prüfen in der Ausgabe ④: Die Bereiche der Geometry-Eingänge müssen zu den Backbone-Merkmalen passen
-(V5.2-Log: Ausgänge etwa ±30, die Zufallsdaten waren ±3). Kontexte im Compile-Log: Backbone 1, Geometry 3, Detection 1
-wie bisher. Speicher: Geometry braucht bei `--n-calib 512` etwa 7,5 GB.
+(V5.2-Log: Ausgänge etwa ±30, die Zufallsdaten waren ±3). Kontexte im Compile-Log wie V5.1: Backbone 1, Geometry 3,
+Detection 2 (Archiv-Logs `quantizer_split_v5-1_*_compile_*.log`).
+
+Compiler-Level: Standard ist die Voreinstellung des DFC, wie bei V5.1/V5.2 (kein `performance_param`). Damit fand der
+DFC die Aufteilung in Minuten. `--compiler-level max` sucht erschöpfend und kann Stunden dauern (Compile-Test
+06.12.2026: Geometry nach über 1,5 h ohne Ergebnis) – nur gezielt einsetzen, wenn die Latenz zählt. Speicher: Geometry braucht bei `--n-calib 512` etwa 7,5 GB.
 
 ### 4. Prüfung
 
