@@ -1,0 +1,189 @@
+"""
+compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
+
+Version 1.0 (06.12.2026)
+
+Baut die Geometry-HEF mit Zufallsgewichten in mehreren Varianten und vergleicht Kontexte, Größe und (auf dem Pi)
+Latenz. Gewichte und Kalibrierdaten sind Zufall – die Ausgaben sind wertlos, aber Struktur, Kontexte und
+Laufzeit hängen nur vom Graphen ab.
+
+Varianten (Stereo-Head sliced = Lauf B):
+    base_slices     wie heute (Rechenweg des Trainings)
+    base_factored   gleiche Rechnung, kleinerer Graph (step1 --stereo-impl factored)
+    hg_slices       + Hourglass (cost_hourglass.py)
+    hg_factored     + Hourglass, factored
+
+Teil 1, Export (WSL, conda activate stereo_wsl):
+    python compile_test_geometry.py export --out ~/slarc_models/compile_test
+Teil 2, Compile (WSL, conda activate hailo8_dfc) – gleiche .alls wie Schritt 3, optimization_level 0:
+    python compile_test_geometry.py compile --out ~/slarc_models/compile_test
+    → je Variante <var>/geometry.hef, <var>/compile.log; Tabelle mit Kontexten (aus dem Compile-Log gelesen)
+Teil 3, Latenz (Pi, venv ai):
+    for v in base_slices base_factored hg_slices hg_factored; do hailortcli benchmark --time-to-run 15 $v/geometry.hef; done
+
+Hinweis: Die Kontextzahl liest das Skript aus dem DFC-Log (Muster „Context_N“ bzw. „N contexts“). Das Log-Format
+ist nicht für alle DFC-Versionen geprüft; das vollständige Log liegt neben der HEF.
+"""
+
+import argparse
+import contextlib
+import io
+import json
+import logging
+import os
+import re
+import sys
+import time
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, '..'))
+
+VARIANTS = {
+    'base_slices':   dict(hourglass=False, impl='slices'),
+    'base_factored': dict(hourglass=False, impl='factored'),
+    'hg_slices':     dict(hourglass=True, impl='slices'),
+    'hg_factored':   dict(hourglass=True, impl='factored'),
+}
+GEO_INPUTS = {'f_s4_l': [1, 64, 120, 160], 'f_s8_l': [1, 128, 60, 80],
+              'f_s4_r': [1, 64, 120, 160], 'f_s8_r': [1, 128, 60, 80]}
+GEO_OUTPUTS = ['disp_s4', 'normals_s4', 'disp_s8']
+
+
+# ------------------------------------------------------------------ Teil 1
+def export(args):
+    import torch
+    with contextlib.redirect_stdout(io.StringIO()):
+        import step1_export_onnx as s1
+    torch.manual_seed(args.seed)
+    for name in args.variants:
+        v = VARIANTS[name]
+        model = s1.build_model(sliced=True, hourglass=v['hourglass'])
+        if v['hourglass']:                       # Zufallswerte statt Null-Start, damit nichts wegoptimiert wird
+            hg = model.stereo_head.cost_hourglass
+            for p in hg.parameters():
+                torch.nn.init.normal_(p, std=0.05)
+        s1.quiet(s1.fh.fold_repconv, model)
+        s1.quiet(s1.fh.enable_deploy_flags, model)
+        model.eval()
+        model.stereo_head.impl = v['impl']
+        d = os.path.join(args.out, name)
+        os.makedirs(d, exist_ok=True)
+        wrapper = s1.fh.GeometryWrapper(model).eval()
+        dummy = tuple(torch.randn(*s) for s in GEO_INPUTS.values())
+        raw = os.path.join(d, 'geometry.onnx')
+        kw = {'dynamo': False} if 'dynamo' in s1.inspect.signature(torch.onnx.export).parameters else {}
+        with torch.no_grad():
+            torch.onnx.export(wrapper, dummy, raw, input_names=list(GEO_INPUTS), output_names=GEO_OUTPUTS,
+                              opset_version=13, do_constant_folding=True, **kw)
+        import onnx
+        from onnxsim import simplify
+        m, ok = simplify(onnx.load(raw))
+        if not ok:
+            sys.exit(f"onnxsim: Prüfung fehlgeschlagen ({name})")
+        onnx.save(m, os.path.join(d, 'geometry_simplified.onnx'))
+        n_conv = sum(1 for n in m.graph.node if n.op_type == 'Conv')
+        print(f"   {name:14} → {d}/geometry_simplified.onnx  ({len(m.graph.node)} Knoten, {n_conv} Conv)")
+    print("Weiter: conda activate hailo8_dfc; python compile_test_geometry.py compile --out ...")
+
+
+# ------------------------------------------------------------------ Teil 2
+class LogCapture(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.lines = []
+
+    def emit(self, record):
+        try:
+            self.lines.append(self.format(record))
+        except Exception:
+            pass
+
+
+def contexts_from_log(text):
+    m = re.findall(r'(\d+)\s+contexts?', text, flags=re.I)
+    if m:
+        return int(m[-1])
+    idx = [int(x) for x in re.findall(r'Context_(\d+)', text)]
+    return max(idx) + 1 if idx else None
+
+
+def compile_all(args):
+    from hailo_sdk_client import ClientRunner
+    import step3_quantize_compile as s3
+    rng = np.random.default_rng(args.seed)
+    rows = []
+    for name in args.variants:
+        d = os.path.join(args.out, name)
+        src = os.path.join(d, 'geometry_simplified.onnx')
+        if not os.path.exists(src):
+            print(f"   {name}: {src} fehlt – erst Teil 1")
+            continue
+        print("\n" + "=" * 70 + f"\n{name}\n" + "=" * 70)
+        cap = LogCapture()
+        cap.setFormatter(logging.Formatter('%(name)s %(levelname)s %(message)s'))
+        roots = [logging.getLogger()] + [logging.getLogger(n) for n in list(logging.root.manager.loggerDict)
+                                          if n.startswith('hailo')]
+        for lg in roots:
+            lg.addHandler(cap)
+        t0 = time.time()
+        try:
+            runner = ClientRunner(hw_arch='hailo8')
+            runner.translate_onnx_model(src, 'hexapod_v5_geometry_simplified', start_node_names=list(GEO_INPUTS),
+                                        end_node_names=GEO_OUTPUTS, net_input_shapes=GEO_INPUTS)
+            har_inputs, hn = s3.input_map(runner, 'geometry')
+            alls = os.path.join(d, 'geometry_script.alls')
+            s3.write_alls(alls, 'geometry', hn, har_inputs, args.opt, args.n_calib)
+            calib = {}
+            for onnx_name, layer in har_inputs.items():
+                n, c, h, w = GEO_INPUTS[onnx_name]
+                calib[layer] = (rng.standard_normal((args.n_calib, h, w, c)) * 5.0).astype(np.float32)
+            runner.load_model_script(alls)
+            runner.optimize(calib)
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                hef_bytes = runner.compile()
+            hef = os.path.join(d, 'geometry.hef')
+            with open(hef, 'wb') as f:
+                f.write(hef_bytes)
+            log = "\n".join(cap.lines) + "\n" + stdout.getvalue()
+            ok = True
+        except Exception as e:                       # Variante scheitert → weiter mit der nächsten
+            log = "\n".join(cap.lines) + f"\nFEHLER: {e!r}"
+            hef, ok = None, False
+        finally:
+            for lg in roots:
+                lg.removeHandler(cap)
+        with open(os.path.join(d, 'compile.log'), 'w') as f:
+            f.write(log)
+        ctx = contexts_from_log(log)
+        row = {'variant': name, 'ok': ok, 'contexts': ctx, 'minutes': round((time.time() - t0) / 60, 1),
+               'hef_kb': round(os.path.getsize(hef) / 1024) if hef else None}
+        rows.append(row)
+        print(f"   → {'✅' if ok else '❌'} Kontexte {ctx if ctx is not None else '? (siehe compile.log)'}, "
+              f"HEF {row['hef_kb']} KB, {row['minutes']} min")
+    print("\nVariante        ok  Kontexte  HEF KB  min")
+    for r in rows:
+        print(f"{r['variant']:15} {'✅' if r['ok'] else '❌'}  {str(r['contexts']):>8}  {str(r['hef_kb']):>6}  {r['minutes']:>4}")
+    with open(os.path.join(args.out, 'compile_test.json'), 'w') as f:
+        json.dump(rows, f, indent=2)
+    print(f"\nPi: je Variante  hailortcli benchmark --time-to-run 15 <variante>/geometry.hef")
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Compile-Test Geometry-HEF mit Zufallsgewichten')
+    ap.add_argument('step', choices=['export', 'compile'])
+    ap.add_argument('--out', default=os.path.expanduser('~/slarc_models/compile_test'))
+    ap.add_argument('--variants', nargs='+', default=list(VARIANTS), choices=list(VARIANTS))
+    ap.add_argument('--opt', type=int, default=0, help='optimization_level (0 reicht für Struktur/Kontexte)')
+    ap.add_argument('--n-calib', type=int, default=64, help='Zufalls-Kalibrierbilder (≈ 15 MB je Bild)')
+    ap.add_argument('--seed', type=int, default=0)
+    args = ap.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+    export(args) if args.step == 'export' else compile_all(args)
+
+
+if __name__ == '__main__':
+    main()
