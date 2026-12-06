@@ -20,6 +20,8 @@ Stand 06.12.2026. Ersetzt den Weg über das Deploy-Notebook V5.2 und `quantizer_
 | `step2_calib_images.py` | `stereo_wsl` | Kalibrierbilder (TartanAir-Paare + COCO) als Rohbilder |
 | `step3_quantize_compile.py` | `hailo8_dfc` | ONNX → HAR → Quantisierung → HEF, Bericht mit Kalibrierbereichen |
 | `step5_publish.py` | beliebig | HEFs + Nachweise nach `src_dev/ai/models/<Version>/` |
+| `cost_hourglass.py` | – | Hourglass für das Stereo-Kostenvolumen, gemeinsam für Training und Deploy |
+| `compile_test_geometry.py` | `stereo_wsl` + `hailo8_dfc` | Geometry-HEF mit Zufallsgewichten je Variante (mit/ohne Hourglass, slices/factored): Kontexte, Größe, Latenz |
 | `stereo_eval_gt.py` | `stereo_wsl` | Genauigkeit gegen TartanAir-Tiefe je Disparitätsbereich, Zoom für den Nahbereich, Soft-Argmax voll/lokal, Konfidenz |
 | `stereo_shift_test.py` | `stereo_wsl` | Funktionstest Stereo-Head (FP32): folgt die Disparität dem rechten Bild? Für A und B |
 | `analyze_stereo_slices.py` | `stereo_wsl` | Nur Lauf B: Gewichtsanalyse der Slice-Reduktion (Vergleich L/R, gleiche Funktion über d?) |
@@ -139,3 +141,39 @@ git checkout -b model/v5.3 && git add ../models/V5.3 && git commit -m "Modell V5
 ```
 
 Dann PR; Marco merged. Ergebnisse der Prüfung in `Documentation/Stand_und_Entscheidungen.md` (Punkt 15) eintragen.
+
+## Hourglass im Stereo-Head (06.12.2026)
+
+`cost_hourglass.py` aggregiert das 24-Kanal-Kostenvolumen auf s8 über s16/s32 (großes Sichtfeld für texturarme
+Flächen), geführt von den Merkmalen des linken Bildes. Die letzte Conv startet mit Null, ein Stand von Lauf B
+bleibt beim Einbau exakt gleich.
+
+Zuerst klären, was es auf dem Hailo kostet (Zufallsgewichte, kein Training nötig):
+
+```
+conda activate stereo_wsl
+python compile_test_geometry.py export --out ~/slarc_models/compile_test
+conda activate hailo8_dfc
+python compile_test_geometry.py compile --out ~/slarc_models/compile_test
+# Pi (venv ai), Ordner kopieren:
+for v in base_slices base_factored hg_slices hg_factored; do hailortcli benchmark --time-to-run 15 $v/geometry.hef; done
+```
+
+Einbau ins Trainingsskript (`FusedHexapodModel_V5_2-Phase-1.py`), dieselbe Datei importieren statt kopieren:
+
+```python
+sys.path.insert(0, os.path.expanduser('~/SLARC/src_dev/ai/deploy_v5'))
+from cost_hourglass import CostHourglass
+
+# CorrelationStereoHeadSliced.__init__(..., use_hourglass=False):
+self.cost_hourglass = CostHourglass(max_disp_s8, guide_ch=16) if use_hourglass else None
+# forward, direkt nach  corr = self.cv_reduction(reduced):
+if self.cost_hourglass is not None:
+    corr = self.cost_hourglass(corr, feat_l_s8)       # feat_l_s8 vor der L2-Normierung
+# Modellbau: use_hourglass=V5_CONFIG.get('cost_hourglass', False); V5_CONFIG['cost_hourglass'] = True
+```
+
+Start aus Lauf B: Checkpoint mit `strict=False` laden, fehlen dürfen nur `stereo_head.cost_hourglass.*`.
+Danach liefert das Modell exakt dasselbe wie B. Vorschlag: erst Backbone einfrieren und Stereo-Head + Hourglass
+trainieren, dann gemeinsam mit kleiner Lernrate – zusammen mit Zoom-Augmentierung und Verteilungs-Loss
+(Stand_und_Entscheidungen Punkt 18). Schritt 1 erkennt das Hourglass an den Gewichten.

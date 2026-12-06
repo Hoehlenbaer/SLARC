@@ -1,7 +1,7 @@
 """
 step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
 
-Version 1.3 (06.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+Version 1.4 (06.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
     1.1: erkennt die Stereo-Head-Variante an den Gewichten (stereo_head.slice_reduce.* = "sliced",
          Trainingslauf B / FusedHexapodModel_V5_2-Phase-1.py) und baut das Modell passend.
     1.2: --stereo-impl slices|grouped|factored (nur Lauf B): anderer, mathematisch gleicher Rechenweg der
@@ -10,6 +10,7 @@ Version 1.3 (06.12.2026)          Environment: stereo_wsl (torch, timm, onnx, on
     1.3: --deploy-pth mit gefaltetem YOLO-Head (Lauf A, checkpoint_v5_0_deploy.pth: yolo_head.*.rbr_reparam)
          wird erkannt und die Struktur passend gefaltet; fehlende Alias-Schlüssel coord_conv_cls/reg (gleiches
          Modul wie cls_convs.0/reg_convs.0) werden ignoriert, wenn der Alias geladen ist.
+    1.4: Hourglass im Stereo-Head (stereo_head.cost_hourglass.*) wird erkannt; build_model(sliced, hourglass).
 
 Quelle der Gewichte (eine von beiden):
     --deploy-pth  gefalteter Deploy-Stand, z. B.
@@ -107,20 +108,28 @@ def is_sliced(sd):
     return any(k.startswith('stereo_head.slice_reduce.') for k in sd)
 
 
-def build_model(sliced=False):
+def has_hourglass(sd):
+    """[1.4] Stereo-Head mit Hourglass (cost_hourglass.py)"""
+    return any(k.startswith('stereo_head.cost_hourglass.') for k in sd)
+
+
+def build_model(sliced=False, hourglass=False):
     cfg = copy.deepcopy(fh.CONFIG)
     cfg['deploy'] = False
-    cfg['v5'] = dict(cfg.get('v5', fh.V5_CONFIG), sliced_cost_volume=sliced)
+    cfg['v5'] = dict(cfg.get('v5', fh.V5_CONFIG), sliced_cost_volume=sliced, cost_hourglass=hourglass)
     model, _ = quiet(fh.FusedHexapodModel, cfg)
     return model.eval()
 
 
 def load_weights(args):
     first = args.checkpoints[0] if args.checkpoints else args.deploy_pth
-    sliced = is_sliced(state_dict_of(first))
-    print(f"   Stereo-Head: {'sliced (Lauf B, Trainingsskript V5_2)' if sliced else 'ein 1×1-Conv 768→96 (Lauf A, Notebook V5.2)'}")
-    model = build_model(sliced)
-    info = {'stereo_head': 'sliced' if sliced else 'single_conv'}
+    sd0 = state_dict_of(first)
+    sliced, hourglass = is_sliced(sd0), has_hourglass(sd0)
+    del sd0
+    print(f"   Stereo-Head: {'sliced (Lauf B, Trainingsskript V5_2)' if sliced else 'ein 1×1-Conv 768→96 (Lauf A, Notebook V5.2)'}"
+          + (" + Hourglass" if hourglass else ""))
+    model = build_model(sliced, hourglass)
+    info = {'stereo_head': 'sliced' if sliced else 'single_conv', 'hourglass': hourglass}
     if args.checkpoints:
         print(f"② SWA über {len(args.checkpoints)} Checkpoint(s)")
         for p in args.checkpoints:

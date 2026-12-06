@@ -1,7 +1,7 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.4 (06.12.2026)
+Version 1.5 (06.12.2026)
     1.1: Variante "sliced" des Stereo-Heads aus FusedHexapodModel_V5_2-Phase-1.py (Trainingslauf B,
          22.–28.05.2026, bis step 145636): je Disparitätsstufe 1×1-Conv 32→4, dann 96→96→24, statt
          einer 1×1-Conv 768→96 (Lauf A = Deploy-Notebook V5.2). Wahl über V5_CONFIG['sliced_cost_volume'];
@@ -15,6 +15,8 @@ Version 1.4 (06.12.2026)
          Konfidenz-Gate für Tests ab (stereo_shift_test.py). Standard und Export unverändert.
     1.4: Stereo-Heads merken sich zusätzlich prob_s8 und feat_l_s4 (last_prob, last_feat_l_s4) für
          stereo_eval_gt.py. Export unverändert.
+    1.5: optionales Hourglass im sliced-Head (cost_hourglass.py, V5_CONFIG['cost_hourglass']) zwischen
+         cv_reduction und post_corr; step1 erkennt es an stereo_head.cost_hourglass.*.
 
 Unverändert übernommen aus dem Deploy-Notebook V5.2
 (Archive/Models_bis_V5.2/deploy/V5.2_corr_stereo_focused_3hef_trained-deploy/FusedHexapodModel_V5_2_deploy.ipynb):
@@ -34,6 +36,8 @@ import timm
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from cost_hourglass import CostHourglass    # [1.5] gemeinsam mit dem Trainingsskript
 
 
 # =====================================================================
@@ -480,11 +484,13 @@ class HailoCostVolumeSliced(nn.Module):
 
 class CorrelationStereoHeadSliced(nn.Module):
     """V5.0 Stereo Head: Hailo-optimiertes flaches CostVolume + 1x1 Reduktion."""
-    def __init__(self, ch_s8, ch_s4, max_disp_s8, use_normals=True, deploy=False):
+    def __init__(self, ch_s8, ch_s4, max_disp_s8, use_normals=True, deploy=False, use_hourglass=False):
         super().__init__()
         self.max_disp_s8 = max_disp_s8
         self.use_normals = use_normals
         self.deploy = deploy
+        # [1.5] Aggregation über große Bereiche, startet neutral (letzte Conv = 0)
+        self.cost_hourglass = CostHourglass(max_disp_s8, guide_ch=16) if use_hourglass else None
 
         # reduce_s8 komprimiert auf 16 Kanäle (C=16)
         self.reduce_s8 = CoordConv2d(ch_s8 + 32, 16, h=60, w=80, deploy=deploy, kernel_size=1, padding=0, bias=False)
@@ -579,6 +585,8 @@ class CorrelationStereoHeadSliced(nn.Module):
 
         reduced = self.slice_features(feat_l_norm, feat_r_norm)   # [B, 96, 60, 80]  [1.2]
         corr = self.cv_reduction(reduced)
+        if self.cost_hourglass is not None:                                 # [1.5]
+            corr = self.cost_hourglass(corr, feat_l_s8)
 
         corr_refined = self.post_corr(corr)
         vol_s8 = self.context_weight * corr_refined + (1.0 - self.context_weight) * corr
@@ -768,7 +776,8 @@ class FusedHexapodModel(nn.Module):
         disp_steps = config.get('internal_disp_steps', 24)
         if v5.get('use_correlation_stereo', False) and v5.get('sliced_cost_volume', False):   # [1.1]
             self.stereo_head = CorrelationStereoHeadSliced(ch_s8, ch_s4, max_disp_s8=disp_steps,
-                                                            deploy=self.deploy_mode)
+                                                            deploy=self.deploy_mode,
+                                                            use_hourglass=v5.get('cost_hourglass', False))
         elif v5.get('use_correlation_stereo', False):
             self.stereo_head = CorrelationStereoHead(ch_s8, ch_s4, max_disp_s8=disp_steps,
                                                       deploy=self.deploy_mode)
