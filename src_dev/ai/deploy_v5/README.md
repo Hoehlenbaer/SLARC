@@ -106,8 +106,13 @@ python step3_quantize_compile.py --dir ~/slarc_models/V5.3                      
 ```
 
 Prüfen in der Ausgabe ④: Die Bereiche der Geometry-Eingänge müssen zu den Backbone-Merkmalen passen
-(V5.2-Log: Ausgänge etwa ±30, die Zufallsdaten waren ±3). Kontexte im Compile-Log: Backbone 1, Geometry 3, Detection 1
-wie bisher. Speicher: Geometry braucht bei `--n-calib 512` etwa 7,5 GB.
+(V5.2-Log: Ausgänge etwa ±30, die Zufallsdaten waren ±3). Kontexte (V5.2 und alte `hefs/`, `hailortcli parse-hef`, 06.12.2026): Backbone 1, Geometry 3,
+Detection 1. Die Zeilen „partition to N contexts“ im DFC-Log zeigen nicht die Zahl der fertigen HEF (V5.2-Detection-Log
+endet mit 3, die HEF hat 1) – Kontexte immer mit `hailortcli parse-hef <hef>` prüfen.
+
+Compiler-Level: Standard ist die Voreinstellung des DFC (kein `performance_param`). Damit fand der DFC bei V5.1 die
+Aufteilung der Geometry in Minuten. Die V5.0-Varianten nutzten `max`. `--compiler-level max` sucht erschöpfend und kann Stunden dauern (Compile-Test
+06.12.2026: Geometry nach über 1,5 h ohne Ergebnis) – nur gezielt einsetzen, wenn die Latenz zählt. Speicher: Geometry braucht bei `--n-calib 512` etwa 7,5 GB.
 
 ### 4. Prüfung
 
@@ -156,7 +161,7 @@ python compile_test_geometry.py export --out ~/slarc_models/compile_test
 conda activate hailo8_dfc
 python compile_test_geometry.py compile --out ~/slarc_models/compile_test
 # Pi (venv ai), Ordner kopieren:
-for v in base_slices base_factored hg_slices hg_factored; do hailortcli benchmark --time-to-run 15 $v/geometry.hef; done
+for v in base_slices base_factored hg_slices hg_factored; do echo "== $v"; hailortcli parse-hef $v/geometry.hef | grep "Network group"; hailortcli benchmark --time-to-run 15 $v/geometry.hef; done
 ```
 
 Einbau ins Trainingsskript (`FusedHexapodModel_V5_2-Phase-1.py`), dieselbe Datei importieren statt kopieren:
