@@ -20,6 +20,7 @@ Stand 06.12.2026. Ersetzt den Weg über das Deploy-Notebook V5.2 und `quantizer_
 | `step2_calib_images.py` | `stereo_wsl` | Kalibrierbilder (TartanAir-Paare + COCO) als Rohbilder |
 | `step3_quantize_compile.py` | `hailo8_dfc` | ONNX → HAR → Quantisierung → HEF, Bericht mit Kalibrierbereichen |
 | `step5_publish.py` | beliebig | HEFs + Nachweise nach `src_dev/ai/models/<Version>/` |
+| `analyze_stereo_slices.py` | `stereo_wsl` | Nur Lauf B: Gewichtsanalyse der Slice-Reduktion (Vergleich L/R, gleiche Funktion über d?) |
 
 Arbeitsordner außerhalb des Repos: `~/slarc_models/V5.3` (ONNX, HAR, Kalibrierbilder sind groß).
 
@@ -51,6 +52,35 @@ python step1_export_onnx.py --checkpoints ~/jupyter/checkpoints/checkpoint_v5_0_
 
 Prüfen: Zeile „Stereo-Head“ zeigt die erwartete Variante, alle Zeilen ✅, `max_diff` < 1e-3, YOLO-Köpfe `(…, 46)`.
 Größen etwa 14,5 / 1,6 (Lauf A) bzw. 1,4 (Lauf B) / 8,1 MB.
+
+**Nur Lauf B: Rechenweg der Slice-Reduktion** (`--stereo-impl`, Gewichte und Ergebnis gleich, nur der Graph ändert sich):
+
+| impl | Graph | ONNX-Knoten Geometry (Test 06.12.) |
+|---|---|---|
+| `slices` (Standard) | wie im Training: 24 Concats [L, R_d] + 24 Convs 32→4 | 210 (45 Conv, 30 Concat) |
+| `grouped` | ein Volumen 768 Kanäle + eine Conv 768→96, `groups=24` | 140 |
+| `factored` | W_L·L und W_R·R je einmal (16→96), dann nur 4 Kanäle je Stufe um d verschieben | 166, aber nur 96 statt 768 Kanäle im Volumen |
+
+`factored` ist exakt, weil die 1×1-Conv ohne Bias mit der Verschiebung (Null-Padding) vertauscht. Schritt 1 vergleicht
+zusätzlich mit `slices` (Spalte „gegen 'slices'“). Ob der Hailo-Compiler daraus weniger Kontexte oder weniger Latenz macht,
+ist offen: je Variante eigener Ordner, nur die Geometry kompilieren und vergleichen.
+
+```
+python step1_export_onnx.py --checkpoints <wie oben> --out ~/slarc_models/V5.3_factored --stereo-impl factored
+ln -s ~/slarc_models/V5.3/calib_*.npy ~/slarc_models/V5.3_factored/      # Kalibrierbilder aus Schritt 2 mitnutzen
+conda activate hailo8_dfc
+python step3_quantize_compile.py geometry --dir ~/slarc_models/V5.3_factored
+```
+
+Gewichtsanalyse Lauf B (ohne Daten, Sekunden):
+
+```
+python analyze_stereo_slices.py ~/jupyter/checkpoints/checkpoint_v5_0_swa_prefold.pth --png slices_B.png --json slices_B.json
+```
+A) vergleicht jede Stufe L mit R (W_R ≈ −W_L, gelernter SAD) oder mischt sie nur? B) lernen alle Stufen dieselbe
+Funktion (dann wären geteilte Gewichte möglich) oder je d etwas anderes (Vorwissen über die Disparitätsverteilung,
+überträgt sich schlecht auf andere Basislinie/Brennweite)? C) Nutzung der Stufen in `cv_reduction[0]`.
+Mehrere Checkpoints nacheinander zeigen den Verlauf über das Training.
 
 ### 2. Kalibrierbilder (WSL, `stereo_wsl`)
 

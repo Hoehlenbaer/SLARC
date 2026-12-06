@@ -1,9 +1,12 @@
 """
 step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
 
-Version 1.1 (06.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+Version 1.2 (06.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
     1.1: erkennt die Stereo-Head-Variante an den Gewichten (stereo_head.slice_reduce.* = "sliced",
          Trainingslauf B / FusedHexapodModel_V5_2-Phase-1.py) und baut das Modell passend.
+    1.2: --stereo-impl slices|grouped|factored (nur Lauf B): anderer, mathematisch gleicher Rechenweg der
+         Slice-Reduktion für den Hailo-Compiler. Prüfung zusätzlich gegen den Trainings-Rechenweg 'slices'.
+         Dateinamen gleich; je Rechenweg einen eigenen --out-Ordner nehmen (Schritt 3 bleibt unverändert).
 
 Quelle der Gewichte (eine von beiden):
     --deploy-pth  gefalteter Deploy-Stand, z. B.
@@ -150,6 +153,16 @@ def load_weights(args):
     return model.eval(), info
 
 
+def set_stereo_impl(model, impl):
+    """[1.2] Rechenweg der Slice-Reduktion (nur sliced-Head)."""
+    head = model.stereo_head
+    if not hasattr(head, 'slice_features'):
+        if impl != 'slices':
+            sys.exit(f"❌ --stereo-impl {impl} gibt es nur für den sliced-Head (Lauf B)")
+        return
+    head.impl = impl
+
+
 def export(model, out_dir, opset, simplify):
     try:
         import onnx
@@ -200,6 +213,14 @@ def validate(model, paths, image=None):
         with torch.no_grad():
             pt = wrapper(*x)
         pt = pt if isinstance(pt, (list, tuple)) else [pt]
+        ref = None
+        impl = getattr(model.stereo_head, 'impl', 'slices')
+        if part == 'geometry' and impl != 'slices':                   # [1.2] gegen Trainings-Rechenweg
+            model.stereo_head.impl = 'slices'
+            with torch.no_grad():
+                ref = wrapper(*x)
+            model.stereo_head.impl = impl
+            ref = ref if isinstance(ref, (list, tuple)) else [ref]
         sess = ort.InferenceSession(paths[part], providers=['CPUExecutionProvider'])
         ot = sess.run(None, {n: t.numpy() for (n, _), t in zip(spec['inputs'], x)})
         names = [o.name for o in sess.get_outputs()]
@@ -210,9 +231,16 @@ def validate(model, paths, image=None):
             want = EXPECT_OUT.get(name)
             shape_ok = want is None or tuple(want) == shape
             ok = diff < 1e-3 and shape_ok
-            ok_all &= ok
             report[part][name] = {'shape_hwc': shape, 'max_diff': diff}
-            print(f"   {'✅' if ok else '❌'} {part:9} {name:11} {str(shape):16} max_diff {diff:.2e}"
+            extra = ''
+            if ref is not None:
+                i = names.index(name)
+                d_ref = float(np.abs(ref[i].numpy() - b).max())
+                ok &= d_ref < 1e-3
+                report[part][name]['max_diff_vs_slices'] = d_ref
+                extra = f"  gegen 'slices' {d_ref:.2e}"
+            ok_all &= ok
+            print(f"   {'✅' if ok else '❌'} {part:9} {name:11} {str(shape):16} max_diff {diff:.2e}{extra}"
                   + ('' if shape_ok else f"  erwartet {want}"))
     if not ok_all:
         sys.exit("❌ Prüfung fehlgeschlagen")
@@ -227,6 +255,8 @@ def main():
     ap.add_argument('--out', default=os.path.expanduser('~/slarc_models/V5.3'))
     ap.add_argument('--opset', type=int, default=13)
     ap.add_argument('--no-simplify', action='store_true')
+    ap.add_argument('--stereo-impl', choices=['slices', 'grouped', 'factored'], default='slices',
+                    help="Nur Lauf B: Rechenweg der Slice-Reduktion im Export (mathematisch gleich)")
     ap.add_argument('--image', help='Optional: Testbild (grau 640×480) für die Backbone-Prüfung')
     args = ap.parse_args()
 
@@ -234,6 +264,10 @@ def main():
     t0 = time.time()
     print(f"① Modell bauen (Trainingsstruktur), torch {torch.__version__}")
     model, info = load_weights(args)
+    set_stereo_impl(model, args.stereo_impl)
+    info['stereo_impl'] = args.stereo_impl
+    if args.stereo_impl != 'slices':
+        print(f"   Rechenweg Slice-Reduktion: {args.stereo_impl}")
     paths = export(model, args.out, args.opset, not args.no_simplify)
     img = None
     if args.image:
@@ -255,9 +289,10 @@ def main():
         'onnx': {p: {'file': os.path.basename(f), 'md5': md5(f)} for p, f in paths.items()},
         'validation': report,
     }
-    with open(os.path.join(args.out, 'manifest_step1.json'), 'w') as f:
+    mname = 'manifest_step1.json'
+    with open(os.path.join(args.out, mname), 'w') as f:
         json.dump(manifest, f, indent=2)
-    print(f"⑥ manifest_step1.json geschrieben, {time.time() - t0:.0f} s. Weiter mit Schritt 2.")
+    print(f"⑥ {mname} geschrieben, {time.time() - t0:.0f} s. Weiter mit Schritt 2.")
 
 
 if __name__ == '__main__':

@@ -1,11 +1,16 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.1 (06.12.2026)
+Version 1.2 (06.12.2026)
     1.1: Variante "sliced" des Stereo-Heads aus FusedHexapodModel_V5_2-Phase-1.py (Trainingslauf B,
          22.–28.05.2026, bis step 145636): je Disparitätsstufe 1×1-Conv 32→4, dann 96→96→24, statt
          einer 1×1-Conv 768→96 (Lauf A = Deploy-Notebook V5.2). Wahl über V5_CONFIG['sliced_cost_volume'];
          step1 erkennt sie an den Gewichten (stereo_head.slice_reduce.*).
+    1.2: CorrelationStereoHeadSliced.impl = 'slices' | 'grouped' | 'factored' – nur andere Rechenwege für den
+         Export (Hailo), mathematisch identisch zu 'slices', gleiche Gewichte/state_dict:
+           grouped : ein Concat-Volumen 768 Kanäle + eine Conv 768→96 mit groups=24
+           factored: 1×1-Conv und Verschiebung vertauscht (exakt, da bias=False und Null-Padding):
+                     W_L·L einmal (16→96), W_R·R einmal (16→96), dann nur je 4 Kanäle um d verschieben
 
 Unverändert übernommen aus dem Deploy-Notebook V5.2
 (Archive/Models_bis_V5.2/deploy/V5.2_corr_stereo_focused_3hef_trained-deploy/FusedHexapodModel_V5_2_deploy.ipynb):
@@ -476,6 +481,7 @@ class CorrelationStereoHeadSliced(nn.Module):
 
         # 1. Das neue "dumme" CostVolume instanziieren
         self.cost_volume = HailoCostVolumeSliced(max_disp=max_disp_s8, deploy=deploy)
+        self.impl = 'slices'        # [1.2] Rechenweg für den Export, siehe slice_features()
         
         # 2. Die Brücke: Lernt die Korrelation (ersetzt das alte Dot-Product)
         # In-Channels = 32 (16 Kanäle links + 16 Kanäle rechts) * max_disp
@@ -509,6 +515,31 @@ class CorrelationStereoHeadSliced(nn.Module):
         self.temperature = 0.5 #reduce from 0.7 to sharpen Soft-Argmax
         self.geo_downsample = nn.Conv2d(32, 32, kernel_size=3, stride=2, padding=1, bias=False)
 
+    def slice_features(self, feat_l, feat_r):
+        """[1.2] ReLU6(slice_reduce[d](cat[L, shift_d(R)])) für alle d, verkettet → [B, 4·D, H, W].
+        Drei gleichwertige Rechenwege (self.impl), Gewichte immer aus slice_reduce:
+          slices   : wie im Training (D Concats + D Convs 32→4)
+          grouped  : ein Volumen [B, 32·D, H, W] + eine Conv mit groups=D
+          factored : W_L·L und W_R·R je einmal, danach nur die 4 Kanäle der Stufe d um d verschieben.
+                     Exakt, weil die 1×1-Conv ohne Bias mit der Verschiebung (Null-Padding) vertauscht.
+        """
+        D, C = self.max_disp_s8, feat_l.shape[1]
+        if self.impl == 'slices':
+            slices = self.cost_volume(feat_l, feat_r)
+            return torch.cat([F.relu6(self.slice_reduce[d](slices[d])) for d in range(D)], dim=1)
+        w = torch.cat([m.weight for m in self.slice_reduce], dim=0)          # [4·D, 2C, 1, 1]
+        if self.impl == 'grouped':
+            vol = torch.cat(self.cost_volume(feat_l, feat_r), dim=1)         # [B, 2C·D, H, W]
+            return F.relu6(F.conv2d(vol, w, groups=D))
+        if self.impl == 'factored':
+            q = F.conv2d(feat_l, w[:, :C])                                   # [B, 4·D, H, W]
+            p = F.conv2d(feat_r, w[:, C:])
+            k = w.shape[0] // D
+            parts = [p[:, :k]] + [F.pad(p[:, d * k:(d + 1) * k], (d, 0, 0, 0))[:, :, :, :-d]
+                                  for d in range(1, D)]
+            return F.relu6(q + torch.cat(parts, dim=1))
+        raise ValueError(f"unbekannte impl {self.impl!r}")
+
     def forward(self, l_s8, r_s8, l_s4, l_img_raw, normals_s4=None, geo_features_l=None, geo_features_r=None):
         if geo_features_l is None:
             B, _, H, W = l_s4.shape
@@ -534,11 +565,7 @@ class CorrelationStereoHeadSliced(nn.Module):
         feat_l_norm = F.normalize(feat_l_s8, p=2, dim=1, eps=1e-4)
         feat_r_norm = F.normalize(feat_r_s8, p=2, dim=1, eps=1e-4)
 
-        slices = self.cost_volume(feat_l_norm, feat_r_norm)
-        reduced = torch.cat(
-            [F.relu6(self.slice_reduce[d](slices[d])) for d in range(self.max_disp_s8)],
-            dim=1
-        )  # [B, 96, 60, 80]
+        reduced = self.slice_features(feat_l_norm, feat_r_norm)   # [B, 96, 60, 80]  [1.2]
         corr = self.cv_reduction(reduced)
 
         corr_refined = self.post_corr(corr)
