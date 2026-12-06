@@ -25,28 +25,32 @@ Arbeitsordner außerhalb des Repos: `~/slarc_models/V5.3` (ONNX, HAR, Kalibrierb
 
 ## Ablauf
 
-### 0. Gewichte finden
+### 0. Gewichte wählen
 
-Das V5.2-Notebook hat gemittelt (SWA) über `checkpoint_v5_0_best.pth` und `checkpoint_v5_0_step_105228/104720/103488/102256/101024.pth`,
-gefaltet und als `checkpoints/checkpoint_v5_0_deploy.pth` gespeichert.
+Es gibt zwei Trainingsläufe (Stand 06.12.2026, `find ~ -name "checkpoint_v5_0_*.pth"`):
 
-```
-find ~ -name "checkpoint_v5_0_*.pth" -printf '%TY-%Tm-%Td %TH:%TM  %s  %p\n' 2>/dev/null | sort
-```
+| Lauf | Ordner | Zeitraum | Stereo-Head | Deploy-Stände |
+|---|---|---|---|---|
+| A | `~/SLARC_resources/FusedHexapodModel_V5/checkpoints/` (Kopie in `~/jupyter/checkpoints/`) | 03.–09.05.2026, bis step 105228 | ein 1×1-Conv 768→96 | `checkpoint_v5_0_deploy.pth` (17.05.) = **V5.2** |
+| B | `~/jupyter/checkpoints/` | 22.–28.05.2026, bis step 145636 | „sliced“: je Disparität 32→4, dann 96→96→24 (`FusedHexapodModel_V5_2-Phase-1.py`) | `checkpoint_v5_0_swa_prefold.pth`, `checkpoint_v5_0_deploy_sliced.pth` (28.05.) |
 
-`checkpoint_v5_0_deploy.pth` vom Tag des V5.2-Exports (um den 20.05.2026) ist die richtige Datei. Fehlt sie,
-die sechs Checkpoints oben nehmen (Schritt 1 bildet das SWA neu).
+Sonst sind die Architekturen gleich. Schritt 1 erkennt die Variante an den Gewichten (`stereo_head.slice_reduce.*`).
+Die HEFs, die bis 06.12.2026 in `src_dev/ai/hefs/` lagen, stammen vermutlich aus Lauf B (Ausgangsnamen `conv45` …,
+HailoRT-Log vom 29.05.).
 
 ### 1. Export (WSL, `conda activate stereo_wsl`)
 
 ```
 cd ~/SLARC/src_dev/ai/deploy_v5
-python step1_export_onnx.py --deploy-pth <pfad>/checkpoint_v5_0_deploy.pth --out ~/slarc_models/V5.3 \
-    --image ../test_images/coco/000000001584.jpg
-# oder: --checkpoints <best.pth> <step_105228.pth> ... (sechs Dateien)
+# Lauf B (neuestes Training):
+python step1_export_onnx.py --checkpoints ~/jupyter/checkpoints/checkpoint_v5_0_swa_prefold.pth \
+    --out ~/slarc_models/V5.3 --image ../test_images/coco/000000001584.jpg
+# oder gefaltet: --deploy-pth ~/jupyter/checkpoints/checkpoint_v5_0_deploy_sliced.pth
+# Lauf A (= V5.2): --deploy-pth ~/SLARC_resources/FusedHexapodModel_V5/checkpoints/checkpoint_v5_0_deploy.pth
 ```
 
-Prüfen: alle Zeilen ✅, `max_diff` < 1e-3, YOLO-Köpfe `(…, 46)`. Größen etwa 14,5 / 1,6 / 8,1 MB wie V5.2.
+Prüfen: Zeile „Stereo-Head“ zeigt die erwartete Variante, alle Zeilen ✅, `max_diff` < 1e-3, YOLO-Köpfe `(…, 46)`.
+Größen etwa 14,5 / 1,6 (Lauf A) bzw. 1,4 (Lauf B) / 8,1 MB.
 
 ### 2. Kalibrierbilder (WSL, `stereo_wsl`)
 

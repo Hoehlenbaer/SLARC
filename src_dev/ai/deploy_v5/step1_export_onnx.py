@@ -1,12 +1,17 @@
 """
 step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
 
-Version 1.0 (06.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+Version 1.1 (06.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+    1.1: erkennt die Stereo-Head-Variante an den Gewichten (stereo_head.slice_reduce.* = "sliced",
+         Trainingslauf B / FusedHexapodModel_V5_2-Phase-1.py) und baut das Modell passend.
 
 Quelle der Gewichte (eine von beiden):
-    --deploy-pth  checkpoint_v5_0_deploy.pth   SWA-Mittel + Faltung, gespeichert vom V5.2-Notebook
-    --checkpoints a.pth b.pth ...              Trainings-Checkpoints, SWA wird hier neu gebildet
-                                               (V5.2: best + step_105228/104720/103488/102256/101024)
+    --deploy-pth  gefalteter Deploy-Stand, z. B.
+                  Lauf A: SLARC_resources/.../checkpoint_v5_0_deploy.pth (17.05., = V5.2)
+                  Lauf B: jupyter/checkpoints/checkpoint_v5_0_deploy_sliced.pth (28.05.)
+    --checkpoints Trainings-Checkpoints oder ein SWA-Stand vor dem Falten (SWA wird hier gebildet), z. B.
+                  Lauf A: best + step_105228/104720/103488/102256/101024
+                  Lauf B: jupyter/checkpoints/checkpoint_v5_0_swa_prefold.pth
 
 Ablauf (wie das V5.2-Notebook, Zellen 5/7/8):
     1. Modell in Trainingsstruktur bauen (deploy=False)
@@ -84,16 +89,32 @@ def quiet(fn, *a, **k):
     return res, buf.getvalue()
 
 
-def build_model():
+def state_dict_of(path):
+    sd = torch.load(path, map_location='cpu', weights_only=False)
+    if isinstance(sd, dict):
+        sd = sd.get('model_state_dict', sd.get('model_state', sd))
+    return sd
+
+
+def is_sliced(sd):
+    """[1.1] Lauf B (sliced) hat stereo_head.slice_reduce.<d>.weight"""
+    return any(k.startswith('stereo_head.slice_reduce.') for k in sd)
+
+
+def build_model(sliced=False):
     cfg = copy.deepcopy(fh.CONFIG)
     cfg['deploy'] = False
+    cfg['v5'] = dict(cfg.get('v5', fh.V5_CONFIG), sliced_cost_volume=sliced)
     model, _ = quiet(fh.FusedHexapodModel, cfg)
     return model.eval()
 
 
 def load_weights(args):
-    model = build_model()
-    info = {}
+    first = args.checkpoints[0] if args.checkpoints else args.deploy_pth
+    sliced = is_sliced(state_dict_of(first))
+    print(f"   Stereo-Head: {'sliced (Lauf B, Trainingsskript V5_2)' if sliced else 'ein 1×1-Conv 768→96 (Lauf A, Notebook V5.2)'}")
+    model = build_model(sliced)
+    info = {'stereo_head': 'sliced' if sliced else 'single_conv'}
     if args.checkpoints:
         print(f"② SWA über {len(args.checkpoints)} Checkpoint(s)")
         for p in args.checkpoints:
@@ -118,8 +139,7 @@ def load_weights(args):
         print(f"② Deploy-Stand laden: {p}  md5 {md5(p)}")
         n, _ = quiet(fh.fold_repconv, model)       # gleiche Struktur wie beim Speichern im Notebook
         quiet(fh.enable_deploy_flags, model)
-        sd = torch.load(p, map_location='cpu', weights_only=False)
-        sd = sd.get('model_state_dict', sd.get('model_state', sd)) if isinstance(sd, dict) else sd
+        sd = state_dict_of(p)
         missing, unexpected = model.load_state_dict(sd, strict=False)
         missing = [k for k in missing if 'y_coords' not in k and 'x_coords' not in k]
         if missing or unexpected:
