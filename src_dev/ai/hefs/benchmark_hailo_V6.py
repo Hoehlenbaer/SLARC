@@ -1,7 +1,11 @@
 """
 benchmark_hailo_V6.py — 3-HEF-Pipeline: Schnittstelle zwischen den HEFs als UINT8 statt FLOAT32
 
-Version 6.4 (06.12.2026)
+Version 6.5 (06.12.2026)
+    6.5: Routing über die feste Zuordnung in ../hef_layout.py (input_layerN laut Compiler-HN) statt
+         "erster passender Eingang = links". Behebt: bis 6.4 (und in V5) bekam Geometry auf s8
+         links und rechts vertauscht (input_layer2 = f_s8_l bekam rechts, input_layer4 = f_s8_r
+         links). Zeiten und float/uint8-Vergleich bleiben gültig, Disparität/Normalen/Dumps nicht.
     6.4: Dekodierung aus ../det_decode.py. Behebt: 6.1–6.3 dekodierten auch die Segmentierung
          (120×160×6) als Detektion. --decode train|viz (default train = Codierung aus dem Loss),
          --dump schreibt die Ausgaben der Referenz je Bild als .npz (für check_det_decode.py).
@@ -90,6 +94,7 @@ except ImportError:
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 import det_decode  # noqa: E402  [V6.4] gemeinsame Dekodierung (src_dev/ai/det_decode.py)
+import hef_layout  # noqa: E402  [V6.5] feste Zuordnung der HEF-Ein-/Ausgänge
 
 # =====================================================================
 # KONFIGURATION
@@ -175,44 +180,24 @@ def apply_lut(arr, lut, identity):
 # =====================================================================
 # ROUTING (gleiche Regeln wie V5, aber aus den Vstream-Infos statt aus einem Probelauf)
 # =====================================================================
-def build_plan(dest_infos, bb_out_infos):
+def build_plan(stage, dest_infos, bb_out_infos):
     """
-    Liste (Ziel-Eingang, Quelle, Backbone-Ausgang oder None).
-    Quelle: 'img' | 'normals' | 'feat_l' | 'feat_r' | 'zeros'
+    [V6.5] Liste (Ziel-Eingang, Quelle, Backbone-Ausgang oder None) nach hef_layout.
+    Quelle: 'feat_l' | 'feat_r' | 'normals'. Bricht ab, wenn Namen/Formen nicht passen.
     """
-    plan = []
-    used_l = set()
-    for info in dest_infos:
-        shape = tuple(info.shape)
-        if shape == IMG_SHAPE:
-            plan.append((info.name, 'img', None))
-            continue
-        if shape[-1] == 3 and shape[0] == 120:
-            plan.append((info.name, 'normals', None))
-            continue
-        hit = None
-        for o in bb_out_infos:
-            if tuple(o.shape) == shape and o.name not in used_l:
-                used_l.add(o.name)
-                hit = ('feat_l', o.name)
-                break
-        if hit is None:
-            for o in bb_out_infos:
-                if tuple(o.shape) == shape:
-                    hit = ('feat_r', o.name)
-                    break
-        if hit is None:
-            print(f"   ⚠️ Kein Match für {info.name} {shape} → Nullen")
-            plan.append((info.name, 'zeros', None))
-        else:
-            plan.append((info.name,) + hit)
-    return plan
+    bb_role_to_name = {}
+    for o in bb_out_infos:
+        role = hef_layout.role_by_shape(o.shape, hef_layout.BACKBONE_OUT_SHAPES)
+        if role is None:
+            raise ValueError(f"Backbone-Ausgang {o.name} {tuple(o.shape)} unbekannt")
+        bb_role_to_name[role] = o.name
+    table = hef_layout.GEOMETRY_INPUTS if stage == 'geo' else hef_layout.DETECTION_INPUTS
+    return hef_layout.plan_inputs([(i.name, i.shape) for i in dest_infos], table, bb_role_to_name)
 
 
 def find_normals_info(geo_out_infos):
     for info in geo_out_infos:
-        s = tuple(info.shape)
-        if s[-1] == 3 and s[-2] == 160:
+        if hef_layout.role_by_shape(info.shape, hef_layout.GEOMETRY_OUT_SHAPES) == 'normals_s4':
             return info
     return None
 
@@ -276,8 +261,8 @@ class Pipeline3HEF:
                                    lambda i: F32)),
         }
 
-        self.geo_plan = build_plan(self.geo_in, self.bb_out)
-        self.det_plan = build_plan(self.det_in, self.bb_out)
+        self.geo_plan = build_plan('geo', self.geo_in, self.bb_out)
+        self.det_plan = build_plan('det', self.det_in, self.bb_out)
         self.luts = {}
         if u8:
             self._build_luts(verbose)
