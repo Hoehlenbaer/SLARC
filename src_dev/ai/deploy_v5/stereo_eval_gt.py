@@ -1,10 +1,12 @@
 """
 stereo_eval_gt.py — Genauigkeit des Stereo-Heads gegen TartanAir-Tiefe, aufgeschlüsselt nach Disparität
 
-Version 1.1 (07.12.2026)          Environment: stereo_wsl (torch, numpy, opencv); GPU optional (--device cuda)
+Version 1.2 (07.12.2026)          Environment: stereo_wsl (torch, numpy, opencv); GPU optional (--device cuda)
     1.1: „Ruhe in Flächen“ (für das Hourglass): Fehler nach Textur des linken Bildes (lokale Streuung 9×9 in
          Grauwerten: texturarm < 4, mittel 4–12, stark ≥ 12) und Rauigkeit auf laut GT ebenen Flächen
          (|d − Mittel der 4 Nachbarn| auf dem s4-Raster, nur wo die GT selbst < 0,25 px rau ist), je Textur.
+    1.2: --gate on: Konfidenz-Gate wie in Export und HEF (vorher immer aus). Wirkt nur auf den Modus „voll“;
+         „lokal“ und „scharf“ rechnen die Verfeinerung ohne Gate neu.
 
 FP32 in PyTorch, Gewichte wie in Schritt 1 (Lauf A oder B). Ausgewertet wird disp_s4 (das, was die HEF liefert),
 umgerechnet in Vollbild-Pixel (640 breit), gegen die Ground Truth disp = 80 / Tiefe (TartanAir: fx 320, Basis 0,25 m).
@@ -120,13 +122,13 @@ def load_sample(lp, rp, dp, k):
 
 # ------------------------------------------------------------------ Modell
 class Chain:
-    def __init__(self, model, device, radius, temp_sharp):
+    def __init__(self, model, device, radius, temp_sharp, gate=False):
         self.dev = torch.device(device)
         model.to(self.dev)
         self.bb = s1.fh.BackboneWrapper(model).eval()
         self.geo = s1.fh.GeometryWrapper(model).eval()
         self.head = model.stereo_head
-        self.head.gate_off = True
+        self.head.gate_off = not gate                                   # [1.2] Standard wie bisher: aus
         self.D = self.head.max_disp_s8
         self.r = radius
         self.gamma = float(self.head.temperature) / temp_sharp
@@ -302,6 +304,8 @@ def main():
     ap.add_argument('--device', default='cpu')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--tag', default='run')
+    ap.add_argument('--gate', choices=['on', 'off'], default='off',
+                    help='[1.2] Konfidenz-Gate im Modus "voll" (on = wie HEF)')
     ap.add_argument('--out', default='.')
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -316,10 +320,11 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         model, info = s1.load_weights(argparse.Namespace(deploy_pth=args.deploy_pth, checkpoints=args.checkpoints, out=tmp))
-    chain = Chain(model, args.device, args.radius, args.temp_sharp)
+    chain = Chain(model, args.device, args.radius, args.temp_sharp, gate=args.gate == 'on')
+    print(f"   Konfidenz-Gate (Modus voll): {args.gate}")
     res = evaluate(chain, samples, zooms, max_disp_px=8.0 * chain.D)
     report(res, zooms, args.tag, info)
-    out = {'tag': args.tag, 'weights': info, 'sequences': chosen, 'n_pairs': len(samples), 'radius': args.radius, 'temp_sharp': args.temp_sharp,
+    out = {'tag': args.tag, 'gate': args.gate, 'weights': info, 'sequences': chosen, 'n_pairs': len(samples), 'radius': args.radius, 'temp_sharp': args.temp_sharp,
            'results': {str(k): v for k, v in res.items()}}
     p = os.path.join(args.out, f'eval_gt_{args.tag}.json')
     with open(p, 'w') as f:
