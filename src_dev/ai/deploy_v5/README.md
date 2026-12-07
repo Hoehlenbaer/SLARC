@@ -151,6 +151,17 @@ python compare_hef_fp32.py --dump dump --onnx-dir ~/slarc_models/V5.3B --har-dir
 
 Ohne `--har-dir` reicht ein Environment mit onnxruntime (nur HEF gegen FP32).
 
+Versuche zur Quantisierung ohne Pi und ohne Compile (Emulation im DFC trifft die HEF, gemessen 07.12.2026):
+
+```
+cd ~/SLARC/src_dev/ai/deploy_v5
+python step3_quantize_compile.py --dir ~/slarc_models/V5.3B backbone --quantize-only \
+    --out-dir ~/slarc_models/V5.3B_q/clip9999 --calibset-size 512 --clip 99.99
+cd .. && python compare_hef_fp32.py --onnx-dir ~/slarc_models/V5.3B --har-dir ~/slarc_models/V5.3B \
+    --har backbone=~/slarc_models/V5.3B_q/clip9999/hexapod_v5_backbone.har --tag clip9999 \
+    --tartan ~/datasets/TartanAir --holdout-file deploy_v5/holdout_sequences.txt --n-tartan 64 --mono test_images/coco
+```
+
 Abnahme (Vorschlag):
 - `--clip-stats`: keine Verbindung über 1 %
 - Hailo gegen HAR: Normalen und Disparität r > 0,9 (V5.2: 0,51 / 0,31), YOLO/Seg mindestens wie V5.2 (0,85–0,94)

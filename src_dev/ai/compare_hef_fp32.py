@@ -1,7 +1,11 @@
 """
 compare_hef_fp32.py — Quantisierungsverlust der HEFs gegenüber FP32 (WSL)
 
-Version 1.0 (07.12.2026)
+Version 1.1 (07.12.2026)
+    1.1: ohne Pi: Bilder statt Dump (--pairs/--mono wie benchmark_hailo_V6.py, --tartan mit --holdout-file
+         und --n-tartan für Paare mit Ground Truth); --har TEIL=PFAD ersetzt einzelne HAR (z. B. eine neu
+         quantisierte Backbone aus step3 --quantize-only), --tag für den Vergleich mehrerer Versuche.
+         Die GT-Suche der Dump-Namen findet nur Sequenzen, die lokal vorliegen (amusement/oldtown fehlen).
     1.0: erste Fassung. Anlass: SNR laut DFC bei V5.3B deutlich unter den Werten im README (V5.0),
          unklar, ob die Werte vergleichbar sind (andere Kalibrierdaten). Hier zählt der Fehler in
          Pixeln Disparität, Grad Normalen und gleichen Detektionen.
@@ -35,6 +39,11 @@ Nur Stereo-Paare gehen in Disparität und Normalen ein; Einzelbilder (COCO, link
 die Detection.
 
 Usage (WSL, in src_dev/ai):
+    # [1.1] Versuch Quantisierung ohne Pi: 64 Holdout-Paare mit GT + COCO, Backbone aus dem Versuch
+    python compare_hef_fp32.py --onnx-dir ~/slarc_models/V5.3B --har-dir ~/slarc_models/V5.3B \
+        --har backbone=~/slarc_models/V5.3B_q/clip9999/hexapod_v5_backbone.har --tag clip9999 \
+        --tartan ~/datasets/TartanAir --holdout-file deploy_v5/holdout_sequences.txt --n-tartan 64 \
+        --mono test_images/coco
     # nur HEF gegen FP32 (Environment mit onnxruntime, z. B. stereo_wsl)
     python compare_hef_fp32.py --dump hefs/dump_v53b --onnx-dir ~/slarc_models/V5.3B
     # mit Aufteilung je Teil (Environment mit DFC und onnxruntime, z. B. hailo8_dfc)
@@ -90,7 +99,19 @@ class OnnxRef(OnnxChain):
 class HarQuant(HarChain):
     """Quantisierte Emulation der HAR-Dateien (SDK_QUANTIZED, normalization im Modell → Rohbild)."""
 
-    def __init__(self, har_dir):
+    def __init__(self, har_dir, overrides=None):
+        if overrides:                                                    # [1.1] einzelne Teile ersetzen
+            import tempfile
+            tmp = tempfile.mkdtemp(prefix='har_mix_')
+            for part in ('backbone', 'geometry', 'detection'):
+                src = overrides.get(part, os.path.join(har_dir, f'hexapod_v5_{part}.har'))
+                src = os.path.abspath(os.path.expanduser(src))
+                if not os.path.exists(src):
+                    sys.exit(f"HAR fehlt: {src}")
+                os.symlink(src, os.path.join(tmp, f'hexapod_v5_{part}.har'))
+                if part in overrides:
+                    print(f"   HAR {part} ersetzt: {src}")
+            har_dir = tmp
         super().__init__(har_dir, context='fp_optimized')
         from hailo_sdk_client import InferenceContext
         self.ctx = InferenceContext.SDK_QUANTIZED
@@ -133,6 +154,68 @@ def hef_roles(path):
     if missing:
         sys.exit(f"{path}: Ausgänge fehlen: {sorted(missing)}")
     return d
+
+
+# =====================================================================
+# BILDQUELLEN [1.1]
+# =====================================================================
+def load_gray(path):
+    import cv2
+    a = cv2.imread(path, cv2.IMREAD_COLOR)            # wie im Training: Farbe → 640×480 → grau
+    if a is None:
+        sys.exit(f"Bild nicht lesbar: {path}")
+    if a.shape[:2] != (480, 640):
+        a = cv2.resize(a, (640, 480))
+    return cv2.cvtColor(a, cv2.COLOR_BGR2GRAY)
+
+
+def image_items(args):
+    """Liste (Name, links, rechts, GT oder None, Dump-Pfad oder None)."""
+    items = []
+    if args.dump:
+        for f in sorted(glob.glob(os.path.join(args.dump, '*.npz'))):
+            d = np.load(f)
+            items.append((os.path.splitext(os.path.basename(f))[0], d['img_l'], d['img_r'], None, f))
+    if args.pairs:
+        for f in sorted(os.listdir(args.pairs)):
+            stem, ext = os.path.splitext(f)
+            if ext.lower() in ('.png', '.jpg', '.jpeg') and stem.endswith('_left'):
+                r = os.path.join(args.pairs, stem[:-5] + '_right' + ext)
+                if os.path.exists(r):
+                    items.append((stem[:-5], load_gray(os.path.join(args.pairs, f)), load_gray(r), None, None))
+    if args.mono:
+        for f in sorted(os.listdir(args.mono)):
+            if os.path.splitext(f)[1].lower() in ('.png', '.jpg', '.jpeg'):
+                g = load_gray(os.path.join(args.mono, f))
+                items.append((os.path.splitext(f)[0], g, g, None, None))
+    if args.tartan and args.n_tartan:
+        seqs = []
+        for lf in sorted(glob.glob(os.path.join(args.tartan, '**', 'image_left'), recursive=True)):
+            seqs.append(os.path.relpath(os.path.dirname(lf), args.tartan))
+        if args.holdout_file:
+            want = [l.strip() for l in open(args.holdout_file) if l.strip()]
+            seqs = [q for q in want if q in seqs]
+            if not seqs:
+                sys.exit(f"Keine Sequenz aus {args.holdout_file} unter {args.tartan}")
+        per = max(1, int(np.ceil(args.n_tartan / len(seqs))))
+        for q in seqs:
+            base = os.path.join(args.tartan, q)
+            ls = sorted(f for f in os.listdir(os.path.join(base, 'image_left'))
+                        if f.endswith('.png') and 'Zone.Identifier' not in f)
+            for i in np.linspace(0, len(ls) - 1, min(per, len(ls))).astype(int):
+                f = ls[i]
+                r = os.path.join(base, 'image_right', f.replace('_left', '_right'))
+                dp = os.path.join(base, 'depth_left', f.replace('.png', '_depth.npy'))
+                if not (os.path.exists(r) and os.path.exists(dp)):
+                    continue
+                z = np.load(dp).astype(np.float32)
+                gt = np.zeros_like(z)
+                v = z > 1e-4
+                gt[v] = FB_TARTAN / z[v]
+                name = q.replace(os.sep, '_') + '_' + f.split('_')[0]
+                items.append((name, load_gray(os.path.join(base, 'image_left', f)), load_gray(r), gt, None))
+        print(f"   TartanAir: {sum(1 for it in items if it[3] is not None)} Paare mit GT aus {len(seqs)} Sequenzen")
+    return items
 
 
 # =====================================================================
@@ -305,35 +388,50 @@ def report(acc, variants, has_gt):
 # =====================================================================
 def main():
     ap = argparse.ArgumentParser(description='Quantisierungsverlust HEF gegen FP32')
-    ap.add_argument('--dump', required=True, help='Ordner mit .npz aus benchmark_hailo_V6.py --dump')
+    ap.add_argument('--dump', help='Ordner mit .npz aus benchmark_hailo_V6.py --dump (Pi)')
+    ap.add_argument('--pairs', help='[1.1] Ordner mit *_left/*_right-Bildern')
+    ap.add_argument('--mono', help='[1.1] Ordner mit Einzelbildern (nur Detection)')
     ap.add_argument('--onnx-dir', required=True, help='Ordner mit hexapod_v5_*_simplified.onnx (Schritt 1)')
     ap.add_argument('--har-dir', help='Ordner mit hexapod_v5_*.har (Schritt 3) für die Aufteilung je Teil')
-    ap.add_argument('--tartan', help='TartanAir-Wurzel für Ground Truth der Testpaare')
+    ap.add_argument('--har', action='append', default=[], metavar='TEIL=PFAD',
+                    help='[1.1] einzelne HAR ersetzen, z. B. backbone=…/hexapod_v5_backbone.har (mehrfach)')
+    ap.add_argument('--tartan', help='TartanAir-Wurzel: GT zu Dump-Namen bzw. Quelle für --n-tartan')
+    ap.add_argument('--holdout-file', help='[1.1] Sequenzliste (stereo_eval_gt.py) für --n-tartan')
+    ap.add_argument('--n-tartan', type=int, default=0, help='[1.1] so viele TartanAir-Paare mit GT')
+    ap.add_argument('--tag', default='', help='[1.1] Name des Versuchs (in JSON und Ausgabe)')
     ap.add_argument('--conf', type=float, default=0.30)
-    ap.add_argument('--json', default='compare_hef_fp32.json')
+    ap.add_argument('--json', default=None, help='Standard: compare_hef_fp32[_TAG].json')
     args = ap.parse_args()
+    if args.tartan:
+        args.tartan = os.path.expanduser(args.tartan)
+    overrides = {}
+    for h in args.har:
+        part, _, path = h.partition('=')
+        if part not in ('backbone', 'geometry', 'detection') or not path:
+            sys.exit(f"--har {h}: erwartet backbone|geometry|detection=PFAD")
+        overrides[part] = path
+    if overrides and not args.har_dir:
+        sys.exit("--har braucht --har-dir für die übrigen Teile")
 
-    files = sorted(glob.glob(os.path.join(args.dump, '*.npz')))
-    if not files:
-        sys.exit(f"Keine .npz in {args.dump}")
-    print(f"{len(files)} Dumps aus {args.dump}")
+    items = image_items(args)
+    if not items:
+        sys.exit("Keine Bilder: --dump, --pairs, --mono oder --tartan mit --n-tartan angeben")
+    print(f"{len(items)} Bilder{' – Versuch ' + args.tag if args.tag else ''}")
     onnx = OnnxRef(args.onnx_dir)
-    har = HarQuant(args.har_dir) if args.har_dir else None
-    idx = tartan_index(args.tartan) if args.tartan else None
-    if idx is not None:
-        print(f"   TartanAir: {len(idx)} Sequenzen mit depth_left")
+    har = HarQuant(args.har_dir, overrides) if args.har_dir else None
+    idx = tartan_index(args.tartan) if (args.tartan and args.dump) else None
 
     acc = Acc()
-    variants = ['hef'] + (['chain_q', 'geo_q', 'det_q'] if har else [])
+    variants = (['hef'] if args.dump else []) + (['chain_q', 'geo_q', 'det_q'] if har else [])
+    if not variants:
+        sys.exit("Nichts zu vergleichen: --dump (HEF) und/oder --har-dir (Emulation)")
     n_gt = 0
-    for i, f in enumerate(files):
-        name = os.path.splitext(os.path.basename(f))[0]
-        d = np.load(f)
-        gl, gr = d['img_l'], d['img_r']
+    for i, (name, gl, gr, gt, dump) in enumerate(items):
         stereo = not np.array_equal(gl, gr)
         bl, br, geo, det = onnx.run(gl, gr)
         ref = roles(geo, det)
-        gt = gt_for(name, idx) if (idx is not None and stereo) else None
+        if gt is None and idx is not None and stereo:
+            gt = gt_for(name, idx)
         n_gt += gt is not None
         if gt is not None:                                       # FP32 selbst gegen GT
             g = gt[2::4, 2::4]
@@ -343,7 +441,8 @@ def main():
             acc.add('fp32', 'rough', lap4(ref['disp'][..., 0] * 4.0)[lap4(g) < 0.25])
         elif stereo:
             acc.add('fp32', 'rough', lap4(ref['disp'][..., 0] * 4.0))
-        compare(acc, 'hef', ref, hef_roles(f), stereo, gt, args)
+        if dump:
+            compare(acc, 'hef', ref, hef_roles(dump), stereo, gt, args)
         if har:
             ql, qr = har.backbone(gl), har.backbone(gr)
             qgeo = har.geometry(ql, qr)
@@ -353,20 +452,22 @@ def main():
             compare(acc, 'geo_q', ref, roles(ggeo, det), stereo, gt, args)
             gdet = har.detection(bl, geo['normals_s4'])                  # nur Detection quantisiert
             compare(acc, 'det_q', ref, roles(geo, gdet), False, None, args)
-        print(f"   [{i + 1}/{len(files)}] {name}{'' if stereo else ' (mono)'}"
+        print(f"   [{i + 1}/{len(items)}] {name}{'' if stereo else ' (mono)'}"
               f"{'  GT' if gt is not None else ''}", flush=True)
-    if idx is not None and n_gt == 0:
-        print("   ⚠️ keine GT gefunden (Namen env_Pxxx_nnnnnn erwartet)")
+    if args.tartan and n_gt == 0:
+        print("   ⚠️ keine GT gefunden (Sequenzen der Testbilder liegen lokal nicht vor?)")
 
     res = report(acc, variants, n_gt > 0)
     if har:
         print("\nLesart: hef ≈ chain_q bestätigt die Emulation. geo_q = Anteil Geometry, det_q = Anteil Detection;"
               "\n        Abstand hef/chain_q zu geo_q ≈ Anteil der quantisierten Backbone-Merkmale (nicht exakt additiv).")
-    with open(args.json, 'w') as fh:
-        json.dump({'dump': os.path.abspath(args.dump), 'onnx_dir': os.path.abspath(args.onnx_dir),
-                   'har_dir': args.har_dir and os.path.abspath(args.har_dir), 'n_images': len(files),
-                   'n_gt': n_gt, 'results': res}, fh, indent=2)
-    print(f"\nJSON: {args.json}")
+    out = args.json or f"compare_hef_fp32{'_' + args.tag if args.tag else ''}.json"
+    with open(out, 'w') as fh:
+        json.dump({'tag': args.tag, 'dump': args.dump and os.path.abspath(args.dump),
+                   'onnx_dir': os.path.abspath(args.onnx_dir),
+                   'har_dir': args.har_dir and os.path.abspath(args.har_dir), 'har_overrides': overrides,
+                   'n_images': len(items), 'n_gt': n_gt, 'results': res}, fh, indent=2)
+    print(f"\nJSON: {out}")
 
 
 if __name__ == '__main__':

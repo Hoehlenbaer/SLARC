@@ -1,7 +1,7 @@
 """
 step3_quantize_compile.py — Schritt 3: ONNX → HAR → Quantisierung → HEF (Hailo-8)
 
-Version 1.3 (07.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
+Version 1.5 (07.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
 
 Ersetzt quantizer_split_v5-1.py. Unterschiede, mit Grund:
     - Kalibrierdaten für Geometry/Detection rechnet die FP32-ONNX-Kette aus Schritt 1 (onnxruntime),
@@ -21,6 +21,10 @@ Kontexte nur mit hailortcli parse-hef prüfen, die Log-Zeilen „partition to N 
     1.1: Schalter --compiler-level (überschreibt den Wert je Teil, ohne Angabe gilt die Tabelle PARTS).
     1.2: Tabelle PARTS wieder wie V5.2 (max/max/2); 1.1 hatte fälschlich die DFC-Voreinstellung als Standard.
     1.4: input_map(strict=False) für den Compile-Test.
+    1.5: Versuche zur Quantisierung ohne Compile (Anlass: compare_hef_fp32.py, 07.12.2026 – die quantisierten
+         Backbone-Merkmale kosten den größten Teil der Genauigkeit, Detektionen wie FP32 nur 130/236):
+         --out-dir (Ausgaben getrennt von den Eingaben in --dir), --quantize-only (quantisierte HAR, kein HEF),
+         --clip P (activation_clipping auf ein Perzentil, z. B. 99.99; --clip-layers outputs|all).
     1.3: Einstellungen aus quantizer_split_v5-2.py (Marcos letztes Skript, 07.12.2026 hochgeladen):
          Geometry Level 1 + context_switch_param(mode=enabled) + resources_param(0.7/0.7) als map::at-Workaround,
          Detection max + context_switch_param, Backbone max. resources_param nur bei Level 0/1 (laut Skript nicht
@@ -36,6 +40,8 @@ Ausgaben in --dir:
 
 Usage:
     python step3_quantize_compile.py --dir ~/slarc_models/V5.3                 # alle drei
+    python step3_quantize_compile.py --dir ~/slarc_models/V5.3B backbone --quantize-only \
+        --out-dir ~/slarc_models/V5.3B_q/clip9999 --clip 99.99                 # Versuch, ~10 min, dann compare_hef_fp32.py
     python step3_quantize_compile.py --dir ~/slarc_models/V5.3 geometry        # nur Geometry
     python step3_quantize_compile.py --dir ... --opt 0 --n-calib 64            # schneller Probelauf
 """
@@ -172,7 +178,17 @@ def input_map(runner, part, strict=True):
     return {w: m[w] for w in want}, hn
 
 
-def write_alls(path, part, hn, har_inputs, opt, calibset_size, compiler_level=None):
+def output_feeders(hn):
+    """[1.5] Schichten, die direkt in eine Ausgangsschicht münden (Backbone: die vier Aligner-Convs)."""
+    res = []
+    for name, layer in hn['layers'].items():
+        if str(layer.get('type', '')).lower() == 'output_layer':
+            res += list(layer.get('input', []))
+    return sorted(set(res))
+
+
+def write_alls(path, part, hn, har_inputs, opt, calibset_size, compiler_level=None, clip=None,
+               clip_layers='outputs'):
     cfg = PARTS[part]
     level = compiler_level if compiler_level is not None else cfg['compiler_level']   # [1.1]
     pools = {}
@@ -193,6 +209,17 @@ def write_alls(path, part, hn, har_inputs, opt, calibset_size, compiler_level=No
     if cfg['normalize']:
         lines.append(f"norm_0 = normalization([{hl.NORM_MEAN:.3f}], [{hl.NORM_STD:.3f}], "
                      f"{har_inputs['input_layer1']})")
+    if clip:                                                                            # [1.5]
+        lo = round(100.0 - clip, 6)
+        if clip_layers == 'all':
+            sel = '{*}'
+        else:
+            feeders = output_feeders(hn)
+            if not feeders:
+                sys.exit(f"{part}: keine Schichten vor den Ausgängen im HN gefunden – --clip-layers all?")
+            sel = '[' + ','.join(feeders) + ']'
+        lines.append(f"pre_quantization_optimization(activation_clipping, layers={sel}, mode=percentile, "
+                     f"clipping_values=[{lo}, {clip}])")
     for k, factors in ((60, '[6,8]'), (30, '[6,8]'), (15, '[3,4]')):
         if pools.get(k):
             lines.append(f"pre_quantization_optimization(global_avgpool_reduction, "
@@ -241,12 +268,14 @@ def calib_feed(part, d, feats, n_calib):
 def process(part, args, feats):
     from hailo_sdk_client import ClientRunner
     d = args.dir
+    out = args.out_dir or d                                                             # [1.5]
+    os.makedirs(out, exist_ok=True)
     cfg = PARTS[part]
     t0 = time.time()
     print("\n" + "=" * 70 + f"\n🚀 {part}\n" + "=" * 70)
     name = f'hexapod_v5_{part}_simplified'           # Netzname wie V5.2 → gleiche Schichtnamen
     src = onnx_path(d, part)
-    parsed_har = os.path.join(d, f'hexapod_v5_{part}_parsed.har')
+    parsed_har = os.path.join(out, f'hexapod_v5_{part}_parsed.har')
     print(f"① Parsen {os.path.basename(src)} → {os.path.basename(parsed_har)}")
     runner = ClientRunner(hw_arch='hailo8')
     runner.translate_onnx_model(src, name, start_node_names=list(cfg['inputs']),
@@ -255,8 +284,9 @@ def process(part, args, feats):
 
     har_inputs, hn = input_map(runner, part)
     print(f"② Eingänge: {', '.join(f'{k} → {hl.short(v)}' for k, v in har_inputs.items())}")
-    alls = os.path.join(d, f'{part}_script.alls')
-    lines = write_alls(alls, part, hn, har_inputs, args.opt, args.calibset_size, args.compiler_level)
+    alls = os.path.join(out, f'{part}_script.alls')
+    lines = write_alls(alls, part, hn, har_inputs, args.opt, args.calibset_size, args.compiler_level,
+                       args.clip, args.clip_layers)
     print("③ Model-Script:\n      " + "\n      ".join(lines))
 
     print(f"④ Kalibrierdaten")
@@ -279,12 +309,22 @@ def process(part, args, feats):
     runner = ClientRunner(har=parsed_har, hw_arch='hailo8')
     runner.load_model_script(alls)
     runner.optimize(calib)
+    if args.quantize_only:                                                              # [1.5]
+        har = os.path.join(out, f'hexapod_v5_{part}.har')
+        runner.save_har(har)
+        print(f"🎉 quantisierte HAR {har}, {(time.time() - t0) / 60:.1f} min (kein HEF, --quantize-only)")
+        report = {'part': part, 'created': time.strftime('%Y-%m-%d %H:%M:%S'), 'onnx': os.path.basename(src),
+                  'onnx_md5': md5(src), 'alls': lines, 'n_calib': n, 'calib_stats': st,
+                  'har_inputs': har_inputs, 'quantize_only': True, 'minutes': round((time.time() - t0) / 60, 1)}
+        with open(os.path.join(out, f'report_step3_{part}.json'), 'w') as f:
+            json.dump(report, f, indent=2)
+        return True
     print("⑥ Kompilieren...")
     hef_bytes = runner.compile()
-    hef = os.path.join(d, f'hexapod_v5_{part}.hef')
+    hef = os.path.join(out, f'hexapod_v5_{part}.hef')
     with open(hef, 'wb') as f:
         f.write(hef_bytes)
-    har = os.path.join(d, f'hexapod_v5_{part}.har')
+    har = os.path.join(out, f'hexapod_v5_{part}.har')
     runner.save_har(har)
     print(f"🎉 {os.path.basename(hef)} ({os.path.getsize(hef) / 1024:.0f} KB), md5 {md5(hef)}, "
           f"{(time.time() - t0) / 60:.1f} min")
@@ -292,7 +332,7 @@ def process(part, args, feats):
               'onnx_md5': md5(src), 'alls': lines, 'n_calib': n, 'calib_stats': st,
               'har_inputs': har_inputs, 'hef': os.path.basename(hef), 'hef_md5': md5(hef),
               'minutes': round((time.time() - t0) / 60, 1)}
-    with open(os.path.join(d, f'report_step3_{part}.json'), 'w') as f:
+    with open(os.path.join(out, f'report_step3_{part}.json'), 'w') as f:
         json.dump(report, f, indent=2)
     return True
 
@@ -308,6 +348,11 @@ def main():
                     help='höchstens so viele Bilder je Teil (Speicher: Geometry ~7,5 GB bei 512)')
     ap.add_argument('--calibset-size', type=int, default=0,
                     help='Bilder für die Kalibrierung im DFC (0 = DFC-Standard 64)')
+    ap.add_argument('--out-dir', help='[1.5] Ausgaben hierhin statt nach --dir (Eingaben bleiben in --dir)')
+    ap.add_argument('--quantize-only', action='store_true', help='[1.5] nur quantisieren, HAR speichern, kein Compile')
+    ap.add_argument('--clip', type=float, help='[1.5] activation_clipping, oberes Perzentil (z. B. 99.99)')
+    ap.add_argument('--clip-layers', choices=['outputs', 'all'], default='outputs',
+                    help='[1.5] outputs = nur Schichten vor den Ausgängen (Standard), all = alle Schichten')
     args = ap.parse_args()
     for p in args.parts:
         if p not in PARTS:
