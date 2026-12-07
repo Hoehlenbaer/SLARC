@@ -110,18 +110,19 @@ Prüfen in der Ausgabe ④: Die Bereiche der Geometry-Eingänge müssen zu den B
 Detection 1. Die Zeilen „partition to N contexts“ im DFC-Log zeigen nicht die Zahl der fertigen HEF (V5.2-Detection-Log
 endet mit 3, die HEF hat 1) – Kontexte immer mit `hailortcli parse-hef <hef>` prüfen.
 
-Compiler-Level wie in der V5.2-Produktion (Marcos Verlauf, 07.12.2026):
+Compiler-Einstellungen wie in Marcos letztem Skript `quantizer_split_v5-2.py` (07.12.2026); Faltung wie das
+V5.2-Deploy-Notebook, Latenzen und Kontexte V5.2 laut Pi (Benchmark bzw. `hailortcli parse-hef`):
 
-| HEF | RepConv | Compiler | Latenz | Kontexte |
+| HEF | RepConv | .alls | Latenz | Kontexte |
 |---|---|---|---|---|
-| Backbone | DFC faltet | max | 14 ms | 1 |
-| Geometry | GeoStem gefaltet | max | 27 ms | 3 |
-| Detection | FPN gefaltet, YOLO ungefaltet | 2 (max → `map::at`) | 10 ms | 1 |
+| Backbone | – | Level max | 14 ms | 1 |
+| Geometry | GeoStem gefaltet | Level 1 + `context_switch_param(mode=enabled)` + `resources_param(max_control_utilization=0.7, max_compute_utilization=0.7)` (map::at-Workaround) | 27 ms | 3 |
+| Detection | FPN gefaltet, YOLO ungefaltet | Level max + `context_switch_param(mode=enabled)` | 10 ms | 1 |
 
-V5.1 (FPN ungefaltet) brauchte für die Detection Level 1 → 2 Kontexte, 19,9 ms. `--compiler-level` überschreibt den
-Wert für alle Teile, nur für Tests. Beobachtung Compile-Test 06./07.12.2026 (Graph Lauf B, Zufallsgewichte): mit max
+V5.1 (FPN ungefaltet) brauchte für die Detection 2 Kontexte, 19,9 ms. `--compiler-level` überschreibt den Level für
+alle Teile, nur für Tests; `resources_param` wird dann nur bei Level 0/1 geschrieben. Beobachtung Compile-Test 06./07.12.2026 (Graph Lauf B, Zufallsgewichte): mit max
 hing die Geometry `base_slices` > 1,5 h; mit der DFC-Voreinstellung wurde `hg_factored` auf 4 Kontexte verteilt und
-scheiterte beim Erzeugen der HEF an `map::at`. Speicher: Geometry braucht bei `--n-calib 512` etwa 7,5 GB.
+scheiterte beim Erzeugen der HEF an `map::at` – beide Läufe noch ohne den Workaround aus `quantizer_split_v5-2.py`. Speicher: Geometry braucht bei `--n-calib 512` etwa 7,5 GB.
 
 ### 4. Prüfung
 

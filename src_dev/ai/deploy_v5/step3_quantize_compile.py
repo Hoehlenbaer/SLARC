@@ -1,7 +1,7 @@
 """
 step3_quantize_compile.py — Schritt 3: ONNX → HAR → Quantisierung → HEF (Hailo-8)
 
-Version 1.2 (07.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
+Version 1.3 (07.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
 
 Ersetzt quantizer_split_v5-1.py. Unterschiede, mit Grund:
     - Kalibrierdaten für Geometry/Detection rechnet die FP32-ONNX-Kette aus Schritt 1 (onnxruntime),
@@ -20,6 +20,10 @@ Detection Level 2 (10 ms, 1 Kontext; max → map::at). Faltung: FPN und GeoStem 
 Kontexte nur mit hailortcli parse-hef prüfen, die Log-Zeilen „partition to N contexts“ zählen nicht.
     1.1: Schalter --compiler-level (überschreibt den Wert je Teil, ohne Angabe gilt die Tabelle PARTS).
     1.2: Tabelle PARTS wieder wie V5.2 (max/max/2); 1.1 hatte fälschlich die DFC-Voreinstellung als Standard.
+    1.3: Einstellungen aus quantizer_split_v5-2.py (Marcos letztes Skript, 07.12.2026 hochgeladen):
+         Geometry Level 1 + context_switch_param(mode=enabled) + resources_param(0.7/0.7) als map::at-Workaround,
+         Detection max + context_switch_param, Backbone max. resources_param nur bei Level 0/1 (laut Skript nicht
+         mit Level 2/max verträglich). Die Tabelle aus 1.2 stammte aus einer Chat-Zusammenfassung und war ungenau.
 
 Eingaben in --dir (aus Schritt 1 und 2):
     hexapod_v5_{backbone,geometry,detection}[_simplified].onnx, calib_left/right/stereo.npy
@@ -52,14 +56,17 @@ PARTS = {
     'backbone': {
         'inputs': {'input_layer1': [1, 1, 480, 640]},
         'outputs': ['f_s4', 'f_s8', 'f_s16', 'f_s32'],
-        'compiler_level': 'max',                  # [1.2] wie V5.2
+        'compiler_level': 'max',                  # quantizer_split_v5-2.py
+        'extra': [],
         'normalize': True,
     },
     'geometry': {
         'inputs': {'f_s4_l': [1, 64, 120, 160], 'f_s8_l': [1, 128, 60, 80],
                    'f_s4_r': [1, 64, 120, 160], 'f_s8_r': [1, 128, 60, 80]},
         'outputs': ['disp_s4', 'normals_s4', 'disp_s8'],
-        'compiler_level': 'max',                  # [1.2] wie V5.2 (3 Kontexte, 27 ms)
+        'compiler_level': 1,                      # [1.3] quantizer_split_v5-2.py: map::at-Workaround
+        'extra': ['context_switch_param(mode=enabled)',
+                  'resources_param(max_control_utilization=0.7, max_compute_utilization=0.7)'],
         'normalize': False,
     },
     'detection': {
@@ -67,7 +74,8 @@ PARTS = {
                    'f_s16_l': [1, 128, 30, 40], 'f_s32_l': [1, 256, 15, 20],
                    'normals_s4': [1, 3, 120, 160]},
         'outputs': ['seg', 'yolo_s8', 'yolo_s16', 'yolo_s32'],
-        'compiler_level': 2,                      # [1.2] wie V5.2 (1 Kontext, 10 ms); max → map::at
+        'compiler_level': 'max',                  # [1.3] quantizer_split_v5-2.py
+        'extra': ['context_switch_param(mode=enabled)'],
         'normalize': False,
     },
 }
@@ -170,6 +178,10 @@ def write_alls(path, part, hn, har_inputs, opt, calibset_size, compiler_level=No
     lines = [f"model_optimization_flavor(optimization_level={opt}, compression_level=0, batch_size=4)"]
     if level is not None:
         lines.append(f"performance_param(compiler_optimization_level={level})")
+    for e in cfg.get('extra', []):                                                      # [1.3]
+        if e.startswith('resources_param') and str(level) not in ('0', '1'):
+            continue                                  # laut quantizer_split_v5-2.py nicht mit Level 2/max
+        lines.append(e)
     if calibset_size:
         lines.append(f"model_optimization_config(calibration, batch_size=4, calibset_size={calibset_size})")
     if cfg['normalize']:
