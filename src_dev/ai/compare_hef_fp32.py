@@ -1,7 +1,9 @@
 """
 compare_hef_fp32.py — Quantisierungsverlust der HEFs gegenüber FP32 (WSL)
 
-Version 1.1 (07.12.2026)
+Version 1.2 (07.12.2026)
+    1.2: Emulation im Stapel: je Teil ein infer_context für alle Bilder (DFC rechnet intern in Stapeln von
+         --batch) statt ein Aufruf je Bild. Ergebnisse unverändert, nur schneller.
     1.1: ohne Pi: Bilder statt Dump (--pairs/--mono wie benchmark_hailo_V6.py, --tartan mit --holdout-file
          und --n-tartan für Paare mit Ground Truth); --har TEIL=PFAD ersetzt einzelne HAR (z. B. eine neu
          quantisierte Backbone aus step3 --quantize-only), --tag für den Vergleich mehrerer Versuche.
@@ -120,9 +122,23 @@ class HarQuant(HarChain):
         self.to_name = {r: r for r in hl.BACKBONE_OUT_SHAPES}
 
     def backbone(self, g):
+        """g: (N, 480, 640) uint8 → Merkmale (N, H, W, C)."""
         name_in = self.inputs['backbone'][0][0]
-        return _to_roles(self._infer('backbone', {name_in: g.astype(np.float32)[None, ..., None]}),
+        return _to_roles(self._infer('backbone', {name_in: g.astype(np.float32)[..., None]}),
                          hl.BACKBONE_OUT_SHAPES)
+
+    def _infer(self, part, feed):                                      # [1.2] Stapelgröße für den DFC
+        runner = self.r[part]
+        with runner.infer_context(self.ctx) as ctx:
+            try:
+                res = runner.infer(ctx, feed, batch_size=self.batch)
+            except TypeError:
+                res = runner.infer(ctx, feed)
+        if isinstance(res, dict):
+            res = list(res.values())
+        elif isinstance(res, np.ndarray):
+            res = [res]
+        return [np.asarray(a) for a in res]
 
     def geometry(self, bl, br):
         src = {'feat_l': bl, 'feat_r': br}
@@ -136,12 +152,17 @@ class HarQuant(HarChain):
         return _to_roles(self._infer('detection', feed), hl.DETECTION_OUT_SHAPES)
 
 
-def roles(geo, det):
-    """Batch-1-Ergebnisse → Rollen HWC wie load_hailo_dump."""
-    r = {k: det[k][0] for k in YOLO + ('seg',)}
-    r['normals'] = geo['normals_s4'][0]
-    r['disp'] = geo['disp_s4'][0]
+def roles(geo, det, i=0):
+    """Ergebnis Nr. i aus Stapeln → Rollen HWC wie load_hailo_dump."""
+    r = {k: det[k][i] for k in YOLO + ('seg',)}
+    r['normals'] = geo['normals_s4'][i]
+    r['disp'] = geo['disp_s4'][i]
     return r
+
+
+def stack(dicts):
+    """[1.2] Liste von Dicts mit (1, …)-Arrays → ein Dict mit (N, …)."""
+    return {k: np.concatenate([d[k] for d in dicts]) for k in dicts[0]}
 
 
 def hef_roles(path):
@@ -400,6 +421,7 @@ def main():
     ap.add_argument('--n-tartan', type=int, default=0, help='[1.1] so viele TartanAir-Paare mit GT')
     ap.add_argument('--tag', default='', help='[1.1] Name des Versuchs (in JSON und Ausgabe)')
     ap.add_argument('--conf', type=float, default=0.30)
+    ap.add_argument('--batch', type=int, default=8, help='[1.2] Stapelgröße der Emulation im DFC')
     ap.add_argument('--json', default=None, help='Standard: compare_hef_fp32[_TAG].json')
     args = ap.parse_args()
     if args.tartan:
@@ -419,16 +441,33 @@ def main():
     print(f"{len(items)} Bilder{' – Versuch ' + args.tag if args.tag else ''}")
     onnx = OnnxRef(args.onnx_dir)
     har = HarQuant(args.har_dir, overrides) if args.har_dir else None
+    if har:
+        har.batch = args.batch
     idx = tartan_index(args.tartan) if (args.tartan and args.dump) else None
 
     acc = Acc()
     variants = (['hef'] if args.dump else []) + (['chain_q', 'geo_q', 'det_q'] if har else [])
     if not variants:
         sys.exit("Nichts zu vergleichen: --dump (HEF) und/oder --har-dir (Emulation)")
+    # [1.2] erst FP32 für alle Bilder (CPU, je Bild), dann die Emulation je Teil im Stapel
+    print("   FP32 (ONNX)...", flush=True)
+    fp = [onnx.run(gl, gr) for _, gl, gr, _, _ in items]
+    q = {}
+    if har:
+        print(f"   Emulation quantisiert, Stapel {har.batch}...", flush=True)
+        GL = np.stack([it[1] for it in items]); GR = np.stack([it[2] for it in items])
+        FBL = stack([f[0] for f in fp]); FBR = stack([f[1] for f in fp])
+        FGEO = stack([f[2] for f in fp])
+        ql, qr = har.backbone(GL), har.backbone(GR)
+        q['qgeo'] = har.geometry(ql, qr)
+        q['qdet'] = har.detection(ql, q['qgeo']['normals_s4'])
+        q['ggeo'] = har.geometry(FBL, FBR)                               # nur Geometry quantisiert
+        q['gdet'] = har.detection(FBL, FGEO['normals_s4'])               # nur Detection quantisiert
+        del ql, qr, FBL, FBR
     n_gt = 0
     for i, (name, gl, gr, gt, dump) in enumerate(items):
         stereo = not np.array_equal(gl, gr)
-        bl, br, geo, det = onnx.run(gl, gr)
+        _, _, geo, det = fp[i]
         ref = roles(geo, det)
         if gt is None and idx is not None and stereo:
             gt = gt_for(name, idx)
@@ -444,16 +483,10 @@ def main():
         if dump:
             compare(acc, 'hef', ref, hef_roles(dump), stereo, gt, args)
         if har:
-            ql, qr = har.backbone(gl), har.backbone(gr)
-            qgeo = har.geometry(ql, qr)
-            qdet = har.detection(ql, qgeo['normals_s4'])
-            compare(acc, 'chain_q', ref, roles(qgeo, qdet), stereo, gt, args)
-            ggeo = har.geometry(bl, br)                                  # nur Geometry quantisiert
-            compare(acc, 'geo_q', ref, roles(ggeo, det), stereo, gt, args)
-            gdet = har.detection(bl, geo['normals_s4'])                  # nur Detection quantisiert
-            compare(acc, 'det_q', ref, roles(geo, gdet), False, None, args)
-        print(f"   [{i + 1}/{len(items)}] {name}{'' if stereo else ' (mono)'}"
-              f"{'  GT' if gt is not None else ''}", flush=True)
+            compare(acc, 'chain_q', ref, roles(q['qgeo'], q['qdet'], i), stereo, gt, args)
+            compare(acc, 'geo_q', ref, roles({k: v[i:i + 1] for k, v in q['ggeo'].items()}, det), stereo, gt, args)
+            compare(acc, 'det_q', ref, roles(geo, {k: v[i:i + 1] for k, v in q['gdet'].items()}), False, None, args)
+    print(f"   {len(items)} Bilder ausgewertet", flush=True)
     if args.tartan and n_gt == 0:
         print("   ⚠️ keine GT gefunden (Sequenzen der Testbilder liegen lokal nicht vor?)")
 
