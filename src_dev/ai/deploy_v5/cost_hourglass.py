@@ -1,8 +1,11 @@
 """
 cost_hourglass.py — 2D-Hourglass zur Aggregation des Stereo-Kostenvolumens (s8, 24 Disparitätsstufen)
 
-Version 1.0 (06.12.2026)          Gemeinsam für Training (FusedHexapodModel_V5_2-Phase-1.py) und Deploy
+Version 1.1 (07.12.2026)          Gemeinsam für Training (FusedHexapodModel_V5_2-Phase-1.py) und Deploy
                                   (fused_hexapod_v5.py) – Änderungen nur hier, beide importieren diese Datei.
+    1.1: Schalter zum Eingrenzen des map::at im DFC (Compile-Test 07.12.2026: hg_factored scheitert, ohne
+         Hourglass nicht): levels (1 = nur s16, 2 = s16 + s32), up ('nearest' | 'deconv' = ConvTranspose 2×2),
+         guide_ch = 0 ohne Führung. Standard unverändert (2, 'nearest', 16) – gleiche Gewichtsnamen wie 1.0.
 
 Zweck: post_corr sieht nur 5×5 Zellen auf s8 (≈ 40 px im Vollbild). In texturarmen Flächen (Boden, weiße
 Stufen) gibt es dort nichts zu matchen. Das Hourglass trägt Information über große Bereiche (s32: eine 3×3-Conv
@@ -36,15 +39,23 @@ def _cbr(cin, cout, stride=1):
 
 
 class CostHourglass(nn.Module):
-    def __init__(self, max_disp=24, guide_ch=16, c0=32, c1=48, c2=64):
+    def __init__(self, max_disp=24, guide_ch=16, c0=32, c1=48, c2=64, levels=2, up='nearest'):
         super().__init__()
+        assert levels in (1, 2) and up in ('nearest', 'deconv')
         self.guide_ch = guide_ch
+        self.levels = levels
         self.enc0 = _cbr(max_disp + guide_ch, c0)
         self.enc1 = nn.Sequential(_cbr(c0, c1, stride=2), _cbr(c1, c1))
-        self.enc2 = nn.Sequential(_cbr(c1, c2, stride=2), _cbr(c2, c2))
-        self.up = nn.Upsample(scale_factor=2, mode='nearest')
-        self.dec1 = _cbr(c2, c1)
+        if levels == 2:
+            self.enc2 = nn.Sequential(_cbr(c1, c2, stride=2), _cbr(c2, c2))
+            self.dec1 = _cbr(c2, c1)
         self.dec0 = _cbr(c1, c0)
+        if up == 'nearest':
+            self.up = nn.Upsample(scale_factor=2, mode='nearest')
+            self.up1 = self.up0 = self.up
+        else:                                             # [1.1] gelerntes Hochskalieren statt Resize
+            self.up1 = nn.ConvTranspose2d(c2, c2, 2, stride=2) if levels == 2 else None
+            self.up0 = nn.ConvTranspose2d(c1, c1, 2, stride=2)
         self.out = nn.Conv2d(c0, max_disp, 3, padding=1, bias=True)
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
@@ -57,7 +68,9 @@ class CostHourglass(nn.Module):
         else:
             x0 = self.enc0(vol)
         x1 = self.enc1(x0)
-        x2 = self.enc2(x1)
-        y1 = self.dec1(self.up(x2)) + x1
-        y0 = self.dec0(self.up(y1)) + x0
+        y1 = x1
+        if self.levels == 2:
+            x2 = self.enc2(x1)
+            y1 = self.dec1(self.up1(x2)) + x1
+        y0 = self.dec0(self.up0(y1)) + x0
         return vol + self.out(y0)
