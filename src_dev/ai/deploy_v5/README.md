@@ -141,6 +141,16 @@ python check_det_decode.py --har-dir ~/slarc_models/V5.3 --mono test_images/coco
     --hailo-dump dump --coco-ann ~/datasets/coco/annotations/instances_val2017.json --out det_check_v53
 ```
 
+Quantisierungsverlust in px / Grad / Detektionen gegen FP32, aufgeteilt je Teil
+(`compare_hef_fp32.py`, ONNX und HAR aus demselben Ordner wie die HEFs):
+
+```
+python compare_hef_fp32.py --dump dump --onnx-dir ~/slarc_models/V5.3B --har-dir ~/slarc_models/V5.3B \
+    --tartan ~/datasets/TartanAir --json compare_v53b.json
+```
+
+Ohne `--har-dir` reicht ein Environment mit onnxruntime (nur HEF gegen FP32).
+
 Abnahme (Vorschlag):
 - `--clip-stats`: keine Verbindung über 1 %
 - Hailo gegen HAR: Normalen und Disparität r > 0,9 (V5.2: 0,51 / 0,31), YOLO/Seg mindestens wie V5.2 (0,85–0,94)
