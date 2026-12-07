@@ -20,6 +20,7 @@ Detection Level 2 (10 ms, 1 Kontext; max → map::at). Faltung: FPN und GeoStem 
 Kontexte nur mit hailortcli parse-hef prüfen, die Log-Zeilen „partition to N contexts“ zählen nicht.
     1.1: Schalter --compiler-level (überschreibt den Wert je Teil, ohne Angabe gilt die Tabelle PARTS).
     1.2: Tabelle PARTS wieder wie V5.2 (max/max/2); 1.1 hatte fälschlich die DFC-Voreinstellung als Standard.
+    1.4: input_map(strict=False) für den Compile-Test.
     1.3: Einstellungen aus quantizer_split_v5-2.py (Marcos letztes Skript, 07.12.2026 hochgeladen):
          Geometry Level 1 + context_switch_param(mode=enabled) + resources_param(0.7/0.7) als map::at-Workaround,
          Detection max + context_switch_param, Backbone max. resources_param nur bei Level 0/1 (laut Skript nicht
@@ -145,8 +146,9 @@ class OnnxFeatures:
 # =====================================================================
 # DFC
 # =====================================================================
-def input_map(runner, part):
-    """ONNX-Eingangsname → HAR-Schicht (über original_names), geprüft gegen hef_layout."""
+def input_map(runner, part, strict=True):
+    """ONNX-Eingangsname → HAR-Schicht (über original_names), geprüft gegen hef_layout.
+    strict=False [1.4]: Abweichung nur melden (Compile-Test; die HEF passt dann nicht zu hef_layout)."""
     hn = runner.get_hn_dict()
     m = {}
     for name, layer in hn['layers'].items():
@@ -161,6 +163,10 @@ def input_map(runner, part):
         table = hl.GEOMETRY_INPUTS if part == 'geometry' else hl.DETECTION_INPUTS
         for onnx_name, har_name in m.items():
             if onnx_name in ONNX_INPUTS[part] and table[hl.short(har_name)] != ONNX_INPUTS[part][onnx_name]:
+                if not strict:
+                    print(f"   ⚠️ {part}: {har_name} = {onnx_name} (hef_layout erwartet {table[hl.short(har_name)]}) – "
+                          f"nur Compile-Test, HEF nicht für die Pipeline")
+                    continue
                 sys.exit(f"{part}: {har_name} = {onnx_name}, hef_layout erwartet "
                          f"{table[hl.short(har_name)]} – Zuordnung prüfen, bevor kalibriert wird")
     return {w: m[w] for w in want}, hn
