@@ -1,7 +1,9 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.3 (07.12.2026)
+Version 1.4 (07.12.2026)
+    1.4: Varianten hg1_factored (nur s16), hg_noguide_factored (ohne Führung), hg_deconv_factored (ConvTranspose
+         statt Resize) zum Eingrenzen des map::at.
     1.3: Geometry-Einstellungen über Schritt 3 1.3 (quantizer_split_v5-2.py).
     1.1: Compiler-Level wie Schritt 3 1.1 (DFC-Voreinstellung), Schalter --compiler-level. Mit max hing die
          Aufteilungssuche schon bei base_slices > 1,5 h. [1.2: Standard wieder wie Schritt 3 = max, wie V5.2] Kontexte aus dem Log nur als Hinweis („Log“), verbindlich
@@ -55,6 +57,10 @@ VARIANTS = {
     'base_factored': dict(hourglass=False, impl='factored'),
     'hg_slices':     dict(hourglass=True, impl='slices'),
     'hg_factored':   dict(hourglass=True, impl='factored'),
+    # [1.4] Eingrenzen des map::at (hg_factored scheitert 07.12.2026, ohne Hourglass nicht)
+    'hg1_factored':      dict(hourglass=True, impl='factored', hg=dict(levels=1)),
+    'hg_noguide_factored': dict(hourglass=True, impl='factored', hg=dict(guide_ch=0)),
+    'hg_deconv_factored':  dict(hourglass=True, impl='factored', hg=dict(up='deconv')),
 }
 GEO_INPUTS = {'f_s4_l': [1, 64, 120, 160], 'f_s8_l': [1, 128, 60, 80],
               'f_s4_r': [1, 64, 120, 160], 'f_s8_r': [1, 128, 60, 80]}
@@ -71,6 +77,9 @@ def export(args):
         v = VARIANTS[name]
         model = s1.build_model(sliced=v.get('sliced', True), hourglass=v['hourglass'])
         if v['hourglass']:                       # Zufallswerte statt Null-Start, damit nichts wegoptimiert wird
+            if v.get('hg'):                                                         # [1.4]
+                from cost_hourglass import CostHourglass
+                model.stereo_head.cost_hourglass = CostHourglass(model.stereo_head.max_disp_s8, **{'guide_ch': 16, **v['hg']})
             hg = model.stereo_head.cost_hourglass
             for p in hg.parameters():
                 torch.nn.init.normal_(p, std=0.05)
