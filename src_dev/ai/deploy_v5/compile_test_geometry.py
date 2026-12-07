@@ -1,7 +1,8 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.5 (07.12.2026)
+Version 1.6 (07.12.2026)
+    1.6: Variante hg1d_factored (levels=1, dilatierte Convs d=2,4 auf s16).
     1.5: andere Eingangsreihenfolge des DFC (z. B. mit ConvTranspose) nur melden, nicht abbrechen.
     1.4: Varianten hg1_factored (nur s16), hg_noguide_factored (ohne Führung), hg_deconv_factored (ConvTranspose
          statt Resize) zum Eingrenzen des map::at.
@@ -62,6 +63,8 @@ VARIANTS = {
     'hg1_factored':      dict(hourglass=True, impl='factored', hg=dict(levels=1)),
     'hg_noguide_factored': dict(hourglass=True, impl='factored', hg=dict(guide_ch=0)),
     'hg_deconv_factored':  dict(hourglass=True, impl='factored', hg=dict(up='deconv')),
+    # [1.6] ohne s32 (löst map::at aus), Sichtfeld über Dilatation auf s16
+    'hg1d_factored':       dict(hourglass=True, impl='factored', hg=dict(levels=1, dil16=(2, 4))),
 }
 GEO_INPUTS = {'f_s4_l': [1, 64, 120, 160], 'f_s8_l': [1, 128, 60, 80],
               'f_s4_r': [1, 64, 120, 160], 'f_s8_r': [1, 128, 60, 80]}
