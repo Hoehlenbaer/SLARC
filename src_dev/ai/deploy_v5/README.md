@@ -110,9 +110,18 @@ Prüfen in der Ausgabe ④: Die Bereiche der Geometry-Eingänge müssen zu den B
 Detection 1. Die Zeilen „partition to N contexts“ im DFC-Log zeigen nicht die Zahl der fertigen HEF (V5.2-Detection-Log
 endet mit 3, die HEF hat 1) – Kontexte immer mit `hailortcli parse-hef <hef>` prüfen.
 
-Compiler-Level: Standard ist die Voreinstellung des DFC (kein `performance_param`). Damit fand der DFC bei V5.1 die
-Aufteilung der Geometry in Minuten. Die V5.0-Varianten nutzten `max`. `--compiler-level max` sucht erschöpfend und kann Stunden dauern (Compile-Test
-06.12.2026: Geometry nach über 1,5 h ohne Ergebnis) – nur gezielt einsetzen, wenn die Latenz zählt. Speicher: Geometry braucht bei `--n-calib 512` etwa 7,5 GB.
+Compiler-Level wie in der V5.2-Produktion (Marcos Verlauf, 07.12.2026):
+
+| HEF | RepConv | Compiler | Latenz | Kontexte |
+|---|---|---|---|---|
+| Backbone | DFC faltet | max | 14 ms | 1 |
+| Geometry | GeoStem gefaltet | max | 27 ms | 3 |
+| Detection | FPN gefaltet, YOLO ungefaltet | 2 (max → `map::at`) | 10 ms | 1 |
+
+V5.1 (FPN ungefaltet) brauchte für die Detection Level 1 → 2 Kontexte, 19,9 ms. `--compiler-level` überschreibt den
+Wert für alle Teile, nur für Tests. Beobachtung Compile-Test 06./07.12.2026 (Graph Lauf B, Zufallsgewichte): mit max
+hing die Geometry `base_slices` > 1,5 h; mit der DFC-Voreinstellung wurde `hg_factored` auf 4 Kontexte verteilt und
+scheiterte beim Erzeugen der HEF an `map::at`. Speicher: Geometry braucht bei `--n-calib 512` etwa 7,5 GB.
 
 ### 4. Prüfung
 
