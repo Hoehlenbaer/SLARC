@@ -1,7 +1,8 @@
 """
 tartanground_fetch.py — TartanGround-Trajektorien mit SLARC-ähnlicher Kamerahöhe auswählen und laden (WSL)
 
-Version 1.0 (07.12.2026)
+Version 1.1 (07.12.2026)
+    1.1: echte Importfehlermeldung ausgeben; Installation mit Submodulen.
 
 Idee: Auf ebenem Boden gilt für jede Bildzeile d = B/h · (v − c_y), unabhängig von f. Entscheidend ist also das
 Verhältnis Basis/Höhe. SLARC: 0,065 m / 0,175 m ≈ 0,37 (Hardware_Interfaces.md). TartanGround: Basis 0,25 m
@@ -20,7 +21,7 @@ Ablauf in vier Schritten (jeder einzeln aufrufbar, Ergebnisse als Dateien unter 
 Größen (download_ground_files.txt, alle 878 Trajektorien): image_lcam_front 874 GB, image_rcam_front 874 GB,
 depth_lcam_front 503 GB. Ein Viertel davon ≈ 560 GB – daher das Budget --max-gb.
 
-Voraussetzung: tartanairpy (git clone https://github.com/castacks/tartanairpy && pip install -e tartanairpy),
+Voraussetzung: tartanairpy (git clone --recursive https://github.com/castacks/tartanairpy && pip install -e tartanairpy),
 huggingface_hub.
 
 Usage:
@@ -47,8 +48,10 @@ VERSIONS = ('omni', 'diff', 'anymal')
 def ta_module():
     try:
         import tartanair as ta
-    except ImportError:
-        sys.exit("tartanairpy fehlt: git clone https://github.com/castacks/tartanairpy && pip install -e tartanairpy")
+    except ImportError as e:                                           # [1.1] echte Ursache zeigen
+        sys.exit(f"tartanair nicht importierbar: {e}\n"
+                 "Installation: git clone --recursive https://github.com/castacks/tartanairpy && "
+                 "pip install -e tartanairpy (bei vorhandenem Klon: git submodule update --init --recursive)")
     return ta
 
 
