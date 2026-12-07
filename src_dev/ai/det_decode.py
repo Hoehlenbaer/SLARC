@@ -1,7 +1,8 @@
 """
 det_decode.py — Dekodierung der YOLO-Köpfe von FusedHexapodModel V5.x (nur NumPy)
 
-Version 1.0 (06.12.2026)
+Version 1.1 (07.12.2026)
+    1.1: getrennte Detection-Ausgänge (reg/obj/cls je Skala) werden über hef_layout.merge_split_det zusammengefügt.
 
 Genutzt von: hefs/benchmark_hailo_V6.py, check_det_decode.py, später ai_worker.py.
 
@@ -19,7 +20,13 @@ Score in beiden Fällen σ(obj)·max σ(cls), Klasse = argmax cls. NMS klassenun
 Visualisierung) oder je Klasse.
 """
 
+import os
+import sys
+
 import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from hef_layout import merge_split_det as _merge, DETECTION_SPLIT_CH as _SPLIT_CH  # noqa: E402  [1.1]
 
 # 40 Klassen aus COCO (ROBOT_CAT_IDS im Trainingsskript) + 1 "unbekannt"
 ROBOT_CAT_IDS = [1, 2, 3, 4, 6, 8, 10, 11, 13, 14, 15, 16, 17, 18, 27, 28, 31, 33, 44, 47, 51,
@@ -53,14 +60,17 @@ def head_arrays(outputs):
     Arrays NHWC (1,H,W,C) oder HWC; NCHW (1,C,H,W) wird erkannt und umgestellt.
     """
     heads = []
-    for a in outputs.values():
+    names, arrs = [], []
+    for k, a in outputs.items():
         a = np.asarray(a)
         if a.ndim == 4:
             a = a[0]
         if a.ndim != 3:
             continue
-        if a.shape[-1] != HEAD_CH and a.shape[0] == HEAD_CH:
+        if a.shape[-1] not in (HEAD_CH,) + _SPLIT_CH and a.shape[0] in (HEAD_CH,) + _SPLIT_CH:
             a = np.transpose(a, (1, 2, 0))          # CHW → HWC (ONNX)
+        names.append(str(k)); arrs.append(a)
+    for a in _merge(arrs, names):                   # [1.1] getrennte Köpfe zusammenführen
         if a.shape[-1] != HEAD_CH:
             continue                                  # z. B. Segmentierung (6 Kanäle)
         H = a.shape[0]

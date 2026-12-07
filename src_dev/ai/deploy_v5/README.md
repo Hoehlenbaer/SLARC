@@ -162,6 +162,20 @@ cd .. && python compare_hef_fp32.py --onnx-dir ~/slarc_models/V5.3B --har-dir ~/
     --tartan ~/datasets/TartanAir --holdout-file deploy_v5/holdout_sequences.txt --n-tartan 64 --mono test_images/coco
 ```
 
+Detection mit getrennten Ausgängen (reg/obj/cls je Skala, eigene 8-Bit-Skala; Schritt 1 1.5 `--split-det`),
+Prüfung ohne Pi über die Emulation:
+
+```
+cd ~/SLARC/src_dev/ai/deploy_v5
+python step1_export_onnx.py --checkpoints ~/jupyter/checkpoints/checkpoint_v5_0_swa_prefold.pth \
+    --out ~/slarc_models/V5.3B_split --split-det
+ln -s ~/slarc_models/V5.3B/calib_*.npy ~/slarc_models/V5.3B_split/
+python step3_quantize_compile.py --dir ~/slarc_models/V5.3B_split detection --quantize-only --opt 2
+cd .. && python det_eval_coco.py --coco ~/datasets/coco --onnx-dir ~/slarc_models/V5.3B \
+    --har-dir ~/slarc_models/V5.3B --har detection=$HOME/slarc_models/V5.3B_split/hexapod_v5_detection.har \
+    --n 500 --tag split
+```
+
 Abnahme (Vorschlag):
 - `--clip-stats`: keine Verbindung über 1 %
 - Hailo gegen HAR: Normalen und Disparität r > 0,9 (V5.2: 0,51 / 0,31), YOLO/Seg mindestens wie V5.2 (0,85–0,94)

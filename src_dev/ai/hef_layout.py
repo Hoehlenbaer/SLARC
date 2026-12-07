@@ -1,7 +1,9 @@
 """
 hef_layout.py — Feste Zuordnung der Ein- und Ausgänge der 3-HEF-Pipeline (FusedHexapodModel V5.x)
 
-Version 1.0 (06.12.2026)
+Version 1.1 (07.12.2026)
+    1.1: Detection optional mit getrennten Ausgängen je Skala (reg 4 | obj 1 | cls 41, step1 --split-det):
+         merge_split_det() fügt sie wieder zu 46 Kanälen zusammen.
 
 Genutzt von: hefs/benchmark_hailo_V6.py, check_det_decode.py, später ai_worker.py.
 
@@ -22,6 +24,8 @@ V4.0 … V5.2 gleich:
 Die Ausgangsnamen der HEFs (conv7, ew_mult5 …) ändern sich mit jedem Compile; deshalb Ausgänge
 über die Form, Eingänge über input_layerN.
 """
+
+import numpy as np
 
 NORM_MEAN, NORM_STD = 114.495, 57.630
 
@@ -83,3 +87,40 @@ def plan_inputs(dest_names_shapes, table, bb_role_to_name, feature_shapes=BACKBO
             raise ValueError(f"Eingang {name}: Form {tuple(shape)}, erwartet {expect} für {src}/{feat}")
         plan.append((name, src, None if src == 'normals' else bb_role_to_name[feat]))
     return plan
+
+
+# [1.1] Detection mit getrennten Ausgängen (step1 --split-det)
+DETECTION_SPLIT_CH = (4, 1, 41)                    # Reihenfolge im 46-Kanal-Kopf: reg | obj | cls
+
+
+def merge_split_det(arrays, names=None):
+    """
+    [1.1] Liste von Arrays (…, H, W, C) → dieselbe Liste, aber je Skala reg/obj/cls (4/1/41 Kanäle) zu
+    einem 46-Kanal-Array zusammengefügt. Ohne getrennte Ausgänge (kein 41-Kanal-Array) unverändert.
+    names (optional): gleich lange Liste von Namen; dann zählen für die Zusammenführung nur Namen mit
+    'det' oder 'yolo' (falls vorhanden) – schützt vor disp_s8 (60×80×1) im selben Dict.
+    """
+    arrays = list(arrays)
+    if not any(a.shape[-1] == DETECTION_SPLIT_CH[2] for a in arrays):
+        return arrays
+    idx = list(range(len(arrays)))
+    if names is not None:
+        det = [i for i in idx if ('det' in names[i] or 'yolo' in names[i])]
+        if det:
+            idx = det
+    used, merged = set(), []
+    for i in idx:
+        a = arrays[i]
+        if a.shape[-1] != DETECTION_SPLIT_CH[2]:
+            continue
+        hw = a.shape[-3:-1]
+        parts = []
+        for c in DETECTION_SPLIT_CH[:2]:
+            hit = [j for j in idx if j not in used and arrays[j].shape[-3:-1] == hw and arrays[j].shape[-1] == c]
+            if len(hit) != 1:
+                raise ValueError(f"getrennte Detection {hw}: {len(hit)} Ausgänge mit {c} Kanälen")
+            parts.append(hit[0])
+        used.update(parts + [i])
+        merged.append(np.concatenate([arrays[parts[0]], arrays[parts[1]], a], axis=-1))
+    rest = [a for j, a in enumerate(arrays) if j not in used]
+    return rest + merged

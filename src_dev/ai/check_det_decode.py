@@ -1,7 +1,8 @@
 """
 check_det_decode.py — Prüft die Dekodierung der YOLO-Köpfe gegen die FP32-Referenz (WSL)
 
-Version 1.2 (06.12.2026)
+Version 1.3 (07.12.2026)
+    1.3: getrennte Detection-Ausgänge (step1 --split-det) werden vor der Zuordnung zusammengefügt.
     1.2: Standard-HAR-Ordner im Archiv (Archive/Models_bis_V5.2/deploy/V5.2_…).
     1.1: FP32-Referenz standardmäßig aus den HAR-Dateien (Hailo-DFC, --ref har), weil die
          V5.2-ONNX nicht sicher vorliegen (die ONNX in V5.0_* haben 40 Klassen = 45 Kanäle).
@@ -107,7 +108,7 @@ def collect_images(args):
 def _to_roles(hwc_arrays, table):
     """Liste von Arrays (N,H,W,C) → Dict Rolle → Array, Zuordnung über die Form."""
     out = {}
-    for a in hwc_arrays:
+    for a in hl.merge_split_det(hwc_arrays):                          # [1.3]
         role = hl.role_by_shape(a.shape[1:], table)
         if role is None or role in out:
             sys.exit(f"Ausgang mit Form {a.shape[1:]} nicht eindeutig zuzuordnen ({sorted(table)})")
@@ -245,10 +246,13 @@ def load_hailo_dump(path):
     """Dump aus benchmark_hailo_V6.py --dump → Dict Rolle → Array HWC."""
     d = np.load(path)
     out, disp = {}, []
-    for k in d.files:
-        if k.startswith('img_'):
-            continue
-        a = d[k][0] if d[k].ndim == 4 else d[k]
+    keys = [k for k in d.files if not k.startswith('img_')]
+    arrs = [d[k][0] if d[k].ndim == 4 else d[k] for k in keys]
+    merged = hl.merge_split_det(arrs, keys)                            # [1.3]
+    if len(merged) != len(arrs):
+        keys = keys[:0] + [f'merged{i}' for i in range(len(merged))]
+        arrs = merged
+    for k, a in zip(keys, arrs):
         role = ROLES_BY_SHAPE.get(tuple(a.shape))
         if role:
             out[role] = a.astype(np.float32)

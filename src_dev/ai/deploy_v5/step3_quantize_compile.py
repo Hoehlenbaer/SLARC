@@ -1,7 +1,7 @@
 """
 step3_quantize_compile.py — Schritt 3: ONNX → HAR → Quantisierung → HEF (Hailo-8)
 
-Version 1.5 (07.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
+Version 1.6 (07.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
 
 Ersetzt quantizer_split_v5-1.py. Unterschiede, mit Grund:
     - Kalibrierdaten für Geometry/Detection rechnet die FP32-ONNX-Kette aus Schritt 1 (onnxruntime),
@@ -21,6 +21,7 @@ Kontexte nur mit hailortcli parse-hef prüfen, die Log-Zeilen „partition to N 
     1.1: Schalter --compiler-level (überschreibt den Wert je Teil, ohne Angabe gilt die Tabelle PARTS).
     1.2: Tabelle PARTS wieder wie V5.2 (max/max/2); 1.1 hatte fälschlich die DFC-Voreinstellung als Standard.
     1.4: input_map(strict=False) für den Compile-Test.
+    1.6: Endknoten aus den Ausgängen der ONNX-Datei (für getrennte Detection-Ausgänge, step1 --split-det).
     1.5: Versuche zur Quantisierung ohne Compile (Anlass: compare_hef_fp32.py, 07.12.2026 – die quantisierten
          Backbone-Merkmale kosten den größten Teil der Genauigkeit, Detektionen wie FP32 nur 130/236):
          --out-dir (Ausgaben getrennt von den Eingaben in --dir), --quantize-only (quantisierte HAR, kein HEF),
@@ -278,8 +279,15 @@ def process(part, args, feats):
     parsed_har = os.path.join(out, f'hexapod_v5_{part}_parsed.har')
     print(f"① Parsen {os.path.basename(src)} → {os.path.basename(parsed_har)}")
     runner = ClientRunner(hw_arch='hailo8')
+    try:                                                                # [1.6] Ausgänge aus der ONNX-Datei
+        import onnx
+        ends = [o.name for o in onnx.load(src).graph.output]
+    except ImportError:
+        ends = cfg['outputs']
+    if ends != cfg['outputs']:
+        print(f"   Ausgänge laut ONNX: {', '.join(ends)}")
     runner.translate_onnx_model(src, name, start_node_names=list(cfg['inputs']),
-                                end_node_names=cfg['outputs'], net_input_shapes=cfg['inputs'])
+                                end_node_names=ends, net_input_shapes=cfg['inputs'])
     runner.save_har(parsed_har)
 
     har_inputs, hn = input_map(runner, part)
