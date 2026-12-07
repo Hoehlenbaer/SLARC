@@ -1,7 +1,7 @@
 """
 cost_hourglass.py — 2D-Hourglass zur Aggregation des Stereo-Kostenvolumens (s8, 24 Disparitätsstufen)
 
-Version 1.2 (07.12.2026)          Gemeinsam für Training (FusedHexapodModel_V5_2-Phase-1.py) und Deploy
+Version 1.3 (07.12.2026)          Gemeinsam für Training (FusedHexapodModel_V5_2-Phase-1.py) und Deploy
                                   (fused_hexapod_v5.py) – Änderungen nur hier, beide importieren diese Datei.
     1.1: Schalter zum Eingrenzen des map::at im DFC (Compile-Test 07.12.2026: hg_factored scheitert, ohne
          Hourglass nicht): levels (1 = nur s16, 2 = s16 + s32), up ('nearest' | 'deconv' = ConvTranspose 2×2),
@@ -10,6 +10,10 @@ Version 1.2 (07.12.2026)          Gemeinsam für Training (FusedHexapodModel_V5_
          ConvTranspose); levels=1 kompiliert. Neu: dil16 = Dilatationen zusätzlicher 3×3-Convs auf s16
          (z. B. (2, 4)), um das Sichtfeld ohne s32 zu vergrößern. Gemessen (Gradient eines Mittelpixels, eval):
          Standard mit s32 29 s8-Zellen ≈ 232 px, levels=1 13 ≈ 104 px, levels=1 + dil16=(2,4) 37 ≈ 296 px.
+    1.3: hg1d (dilatiert, Residual-Add auf s16) scheitert ebenfalls an map::at, obwohl dilatierte Convs sonst
+         im Modell kompilieren. Gemeinsam ist allen Fehlschlägen eine elementweise Addition auf s16. Schalter
+         zum Prüfen: res16=False (dilatierte Blöcke ohne Residual), skip16='cat' (Skip auf s16 als Concat +
+         1×1-Conv statt Add). Standard unverändert.
 
 Zweck: post_corr sieht nur 5×5 Zellen auf s8 (≈ 40 px im Vollbild). In texturarmen Flächen (Boden, weiße
 Stufen) gibt es dort nichts zu matchen. Das Hourglass trägt Information über große Bereiche (s32: eine 3×3-Conv
@@ -48,7 +52,8 @@ def _cbr_dil(cin, cout, d):
 
 
 class CostHourglass(nn.Module):
-    def __init__(self, max_disp=24, guide_ch=16, c0=32, c1=48, c2=64, levels=2, up='nearest', dil16=()):
+    def __init__(self, max_disp=24, guide_ch=16, c0=32, c1=48, c2=64, levels=2, up='nearest', dil16=(),
+                 res16=True, skip16='add'):
         super().__init__()
         assert levels in (1, 2) and up in ('nearest', 'deconv')
         self.guide_ch = guide_ch
@@ -57,6 +62,12 @@ class CostHourglass(nn.Module):
         self.enc1 = nn.Sequential(_cbr(c0, c1, stride=2), _cbr(c1, c1))
         # [1.2] Kontext auf s16 über Dilatation statt s32-Stufe (Residual je Block)
         self.ctx16 = nn.ModuleList(_cbr_dil(c1, c1, d) for d in dil16) if dil16 else None
+        self.res16 = res16                                # [1.3]
+        assert skip16 in ('add', 'cat')
+        self.skip16 = skip16
+        if levels == 2 and skip16 == 'cat':
+            self.fuse16 = nn.Sequential(nn.Conv2d(2 * c1, c1, 1, bias=False), nn.BatchNorm2d(c1),
+                                        nn.ReLU(inplace=True))
         if levels == 2:
             self.enc2 = nn.Sequential(_cbr(c1, c2, stride=2), _cbr(c2, c2))
             self.dec1 = _cbr(c2, c1)
@@ -81,10 +92,11 @@ class CostHourglass(nn.Module):
         x1 = self.enc1(x0)
         if self.ctx16 is not None:
             for blk in self.ctx16:
-                x1 = x1 + blk(x1)
+                x1 = x1 + blk(x1) if self.res16 else blk(x1)
         y1 = x1
         if self.levels == 2:
             x2 = self.enc2(x1)
-            y1 = self.dec1(self.up1(x2)) + x1
+            d1 = self.dec1(self.up1(x2))
+            y1 = self.fuse16(torch.cat([d1, x1], dim=1)) if self.skip16 == 'cat' else d1 + x1
         y0 = self.dec0(self.up0(y1)) + x0
         return vol + self.out(y0)
