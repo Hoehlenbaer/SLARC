@@ -1,7 +1,8 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.2 (07.12.2026)
+Version 1.3 (07.12.2026)
+    1.3: Geometry-Einstellungen über Schritt 3 1.3 (quantizer_split_v5-2.py).
     1.1: Compiler-Level wie Schritt 3 1.1 (DFC-Voreinstellung), Schalter --compiler-level. Mit max hing die
          Aufteilungssuche schon bei base_slices > 1,5 h. [1.2: Standard wieder wie Schritt 3 = max, wie V5.2] Kontexte aus dem Log nur als Hinweis („Log“), verbindlich
          ist hailortcli parse-hef auf dem Pi (V5.2-Detection: Log 3, HEF 1).
@@ -21,7 +22,8 @@ Varianten (Stereo-Head sliced = Lauf B):
 Teil 1, Export (WSL, conda activate stereo_wsl):
     python compile_test_geometry.py export --out ~/slarc_models/compile_test
 Teil 2, Compile (WSL, conda activate hailo8_dfc) – gleiche .alls wie Schritt 3, optimization_level 0,
-Compiler wie Schritt 3 (Geometry max, wie V5.2); --compiler-level zum Vergleich:
+Compiler wie Schritt 3 (Geometry Level 1 + context_switch + resources_param 0.7, aus quantizer_split_v5-2.py);
+--compiler-level zum Vergleich:
     python compile_test_geometry.py compile --out ~/slarc_models/compile_test
     → je Variante <var>/geometry.hef, <var>/compile.log; Tabelle mit Kontexten (aus dem Compile-Log gelesen)
 Teil 3, Latenz (Pi, venv ai):
@@ -190,7 +192,7 @@ def main():
     ap.add_argument('--variants', nargs='+', default=list(VARIANTS), choices=list(VARIANTS))
     ap.add_argument('--opt', type=int, default=0, help='optimization_level (0 reicht für Struktur/Kontexte)')
     ap.add_argument('--compiler-level', default=None, choices=['0', '1', '2', 'max'],
-                    help='compiler_optimization_level; ohne Angabe wie Schritt 3 (Geometry max)')
+                    help='compiler_optimization_level; ohne Angabe wie Schritt 3 (Geometry Level 1 + Workaround)')
     ap.add_argument('--n-calib', type=int, default=64, help='Zufalls-Kalibrierbilder (≈ 15 MB je Bild)')
     ap.add_argument('--seed', type=int, default=0)
     args = ap.parse_args()
