@@ -203,6 +203,7 @@ Watchdog: Hängt die Firmware mit gezogenen Relais, muss der Task-Watchdog den E
 - 2× IMX296 (Global Shutter, 1440 × 1080) mit M12-Objektiv Richer-R 2,8 mm (CCTV, 3 MP, für 1/2"–1/3"). Korrigiert 08.11.2026: Die frühere Angabe ZH3019-14 (D 148° / H 118°, Verzeichnung < −17 %) gehört zu einem anderen Objektiv.
 - Bildwinkel und Verzeichnung (offen, messen): Der Hersteller nennt keine Werte. Erwartet wird ein rektilineares Weitwinkel mit Tonnenverzeichnung, horizontal etwa 85–100° (Annahme). Entscheidet über das Verzeichnungsmodell der Rektifikation (Brown-Conrady oder Fisheye). Messung: Breite b an einer Wand im Abstand d, HFOV = 2·atan(b/2d); Kalibrierung mit beiden Modellen vergleichen.
 - Baseline 65 mm, Hardware-Trigger.
+- Kamerahöhe über Boden in Stehpose ≈ 175 mm (aus CAD gemessen, 07.12.2026). Verhältnis Basis/Höhe ≈ 0,37 – bestimmt, wie Disparität und Bildzeile auf ebenem Boden zusammenhängen (d = B/h · (v − c_y), unabhängig von f).
 
 **Einbaulage im Körper-Frame** aus dem CAD (Annahme, gilt bis zur Kalibrierung):
 
