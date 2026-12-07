@@ -1,7 +1,10 @@
 """
 stereo_eval_gt.py — Genauigkeit des Stereo-Heads gegen TartanAir-Tiefe, aufgeschlüsselt nach Disparität
 
-Version 1.0 (06.12.2026)          Environment: stereo_wsl (torch, numpy, opencv); GPU optional (--device cuda)
+Version 1.1 (07.12.2026)          Environment: stereo_wsl (torch, numpy, opencv); GPU optional (--device cuda)
+    1.1: „Ruhe in Flächen“ (für das Hourglass): Fehler nach Textur des linken Bildes (lokale Streuung 9×9 in
+         Grauwerten: texturarm < 4, mittel 4–12, stark ≥ 12) und Rauigkeit auf laut GT ebenen Flächen
+         (|d − Mittel der 4 Nachbarn| auf dem s4-Raster, nur wo die GT selbst < 0,25 px rau ist), je Textur.
 
 FP32 in PyTorch, Gewichte wie in Schritt 1 (Lauf A oder B). Ausgewertet wird disp_s4 (das, was die HEF liefert),
 umgerechnet in Vollbild-Pixel (640 breit), gegen die Ground Truth disp = 80 / Tiefe (TartanAir: fx 320, Basis 0,25 m).
@@ -51,6 +54,7 @@ H, W = 480, 640
 FB_TARTAN = 80.0                        # fx · Basis = 320 · 0,25
 FB_SLARC = 23.4                         # ≈ 360 · 0,065, nicht gemessen
 MODES = ('full', 'local', 'sharp')
+TEX_BINS = [(0, 4, 'texturarm'), (4, 12, 'mittel'), (12, 1e9, 'stark')]   # [1.1] Grauwert-Streuung 9×9
 BINS = [(0, 8), (8, 16), (16, 32), (32, 64), (64, 128), (128, 192)]
 
 
@@ -163,6 +167,22 @@ def up2(a):
     return np.kron(a, np.ones((2, 2), a.dtype))
 
 
+def texture_s4(L):
+    """[1.1] Lokale Streuung der Grauwerte (9×9) auf dem s4-Raster."""
+    import cv2
+    f = L.astype(np.float32)
+    m = cv2.blur(f, (9, 9))
+    v = cv2.blur(f * f, (9, 9)) - m * m
+    return np.sqrt(np.maximum(v, 0))[2::4, 2::4]
+
+
+def lap4(a):
+    """[1.1] |a − Mittel der 4 Nachbarn|, Rand = nan."""
+    out = np.full(a.shape, np.nan, np.float32)
+    out[1:-1, 1:-1] = np.abs(a[1:-1, 1:-1] - 0.25 * (a[:-2, 1:-1] + a[2:, 1:-1] + a[1:-1, :-2] + a[1:-1, 2:]))
+    return out
+
+
 def metrics(err, gt):
     if err.size == 0:
         return None
@@ -176,6 +196,8 @@ def evaluate(chain, samples, zooms, max_disp_px):
     acc = {k: {m: [] for m in MODES} for k in zooms}
     gts = {k: [] for k in zooms}
     confs = {k: {'conf_max': [], 'conf_win': []} for k in zooms}
+    texs = {k: [] for k in zooms}                                        # [1.1]
+    rough = {k: {'pred': [], 'gt': [], 'tex': []} for k in zooms}
     xs4 = (np.arange(W // 4) * 4 + 2)[None, :]
     t0 = time.time()
     for i, (seq, lp, rp, dp) in enumerate(samples):
@@ -189,18 +211,36 @@ def evaluate(chain, samples, zooms, max_disp_px):
                 acc[k][m].append((out[m] - g)[valid])
             for c in confs[k]:
                 confs[k][c].append(up2(out[c])[valid])
+            tx = texture_s4(L)                                           # [1.1]
+            texs[k].append(tx[valid])
+            gl = lap4(np.where(valid, g, np.nan))
+            plane = np.isfinite(gl) & (gl < 0.25)
+            rough[k]['pred'].append(lap4(out['full'])[plane])
+            rough[k]['gt'].append(gl[plane])
+            rough[k]['tex'].append(tx[plane])
         if (i + 1) % 20 == 0:
             print(f"   {i + 1}/{len(samples)} Paare, {time.time() - t0:.0f} s")
     res = {}
     for k in zooms:
         g = np.concatenate(gts[k])
-        res[k] = {'all': {}, 'bins': {}, 'conf': {}}
+        res[k] = {'all': {}, 'bins': {}, 'conf': {}, 'tex': {}, 'rough': {}}
         for m in MODES:
             e = np.concatenate(acc[k][m])
             res[k]['all'][m] = metrics(e, g)
             for lo, hi in BINS:
                 sel = (g >= lo) & (g < hi)
                 res[k]['bins'].setdefault(f'{lo}-{hi}', {})[m] = metrics(e[sel], g[sel])
+        tx = np.concatenate(texs[k])                                     # [1.1]
+        ef = np.concatenate(acc[k]['full'])
+        rp, rg, rt = (np.concatenate(rough[k][x]) for x in ('pred', 'gt', 'tex'))
+        for lo, hi, name in TEX_BINS:
+            sel = (tx >= lo) & (tx < hi)
+            res[k]['tex'][name] = metrics(ef[sel], g[sel])
+            rs = (rt >= lo) & (rt < hi)
+            res[k]['rough'][name] = {'n': int(rs.sum()), 'pred': float(rp[rs].mean()) if rs.any() else float('nan'),
+                                     'gt': float(rg[rs].mean()) if rs.any() else float('nan')}
+        res[k]['rough']['alle'] = {'n': int(rp.size), 'pred': float(rp.mean()) if rp.size else float('nan'),
+                                   'gt': float(rg.mean()) if rg.size else float('nan')}
         e_full = np.abs(np.concatenate(acc[k]['full']))
         e_loc = np.abs(np.concatenate(acc[k]['local']))
         for c, e in (('conf_max', e_full), ('conf_win', e_loc)):
@@ -234,6 +274,13 @@ def report(res, zooms, tag, info):
             ex = lambda m, w: '      –' if m is None else \
                 f"{m['epe']:{w}.2f} {100 * m['bad1']:5.1f} {100 * m['bad3']:5.1f} {m['bias']:+6.2f}"
             print(f"   {name:12} {z:>10} | {fmt(f_)} | {ex(mm['local'], 10)} | {ex(mm['sharp'], 11)}")
+        print("   Textur (voll)   n         EPE   bad1  bad3   | Rauigkeit ebener Flächen px: Modell / GT   (n)")
+        for lo, hi, name in TEX_BINS:                                    # [1.1]
+            t, r = res[k]['tex'][name], res[k]['rough'][name]
+            tt = '      –' if t is None else f"{t['n']:8d} {t['epe']:6.2f} {100 * t['bad1']:5.1f} {100 * t['bad3']:5.1f}"
+            print(f"   {name:12} {tt}   | {r['pred']:6.3f} / {r['gt']:6.3f}   ({r['n']})")
+        r = res[k]['rough']['alle']
+        print(f"   {'alle':12} {'':30}   | {r['pred']:6.3f} / {r['gt']:6.3f}   ({r['n']})")
         c = res[k]['conf']
         print(f"   Konfidenz: bad3 unsicher/sicher – max. Wahrscheinlichkeit {100 * c['conf_max']['bad3_unsicher']:.1f}/"
               f"{100 * c['conf_max']['bad3_sicher']:.1f} %, Fenstermasse {100 * c['conf_win']['bad3_unsicher']:.1f}/"

@@ -1,7 +1,8 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.7 (07.12.2026)
+Version 1.8 (07.12.2026)
+    1.8: Varianten mit expliziten Parametern (Voreinstellung des Hourglass geändert); hgdef_factored = Voreinstellung.
     1.7: Varianten hg1d_nores_factored, hg_cat_factored (ohne Add auf s16).
     1.6: Variante hg1d_factored (levels=1, dilatierte Convs d=2,4 auf s16).
     1.5: andere Eingangsreihenfolge des DFC (z. B. mit ConvTranspose) nur melden, nicht abbrechen.
@@ -58,17 +59,20 @@ VARIANTS = {
     'a_v52':         dict(hourglass=False, impl='slices', sliced=False),   # Referenz Lauf A / V5.2
     'base_slices':   dict(hourglass=False, impl='slices'),
     'base_factored': dict(hourglass=False, impl='factored'),
-    'hg_slices':     dict(hourglass=True, impl='slices'),
-    'hg_factored':   dict(hourglass=True, impl='factored'),
+    # Original-Hourglass mit s32 (bis cost_hourglass 1.3 Voreinstellung) – scheitert an map::at
+    'hg_slices':     dict(hourglass=True, impl='slices', hg=dict(levels=2, dil16=(), res16=True)),
+    'hg_factored':   dict(hourglass=True, impl='factored', hg=dict(levels=2, dil16=(), res16=True)),
     # [1.4] Eingrenzen des map::at (hg_factored scheitert 07.12.2026, ohne Hourglass nicht)
-    'hg1_factored':      dict(hourglass=True, impl='factored', hg=dict(levels=1)),
-    'hg_noguide_factored': dict(hourglass=True, impl='factored', hg=dict(guide_ch=0)),
-    'hg_deconv_factored':  dict(hourglass=True, impl='factored', hg=dict(up='deconv')),
+    'hg1_factored':      dict(hourglass=True, impl='factored', hg=dict(levels=1, dil16=())),
+    'hg_noguide_factored': dict(hourglass=True, impl='factored', hg=dict(levels=2, dil16=(), res16=True, guide_ch=0)),
+    'hg_deconv_factored':  dict(hourglass=True, impl='factored', hg=dict(levels=2, dil16=(), res16=True, up='deconv')),
     # [1.6] ohne s32 (löst map::at aus), Sichtfeld über Dilatation auf s16
-    'hg1d_factored':       dict(hourglass=True, impl='factored', hg=dict(levels=1, dil16=(2, 4))),
+    'hg1d_factored':       dict(hourglass=True, impl='factored', hg=dict(levels=1, dil16=(2, 4), res16=True)),
     # [1.7] Vermutung: Add auf s16 löst map::at aus
     'hg1d_nores_factored': dict(hourglass=True, impl='factored', hg=dict(levels=1, dil16=(2, 4), res16=False)),
-    'hg_cat_factored':     dict(hourglass=True, impl='factored', hg=dict(skip16='cat')),
+    'hg_cat_factored':     dict(hourglass=True, impl='factored', hg=dict(levels=2, dil16=(), res16=True, skip16='cat')),
+    # [1.8] Voreinstellung cost_hourglass 1.4 (= hg1d_nores) – das, was Training und Deploy bauen
+    'hgdef_factored':      dict(hourglass=True, impl='factored'),
 }
 GEO_INPUTS = {'f_s4_l': [1, 64, 120, 160], 'f_s8_l': [1, 128, 60, 80],
               'f_s4_r': [1, 64, 120, 160], 'f_s8_r': [1, 128, 60, 80]}

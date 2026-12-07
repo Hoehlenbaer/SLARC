@@ -157,11 +157,23 @@ git checkout -b model/v5.3 && git add ../models/V5.3 && git commit -m "Modell V5
 
 Dann PR; Marco merged. Ergebnisse der Prüfung in `Documentation/Stand_und_Entscheidungen.md` (Punkt 15) eintragen.
 
-## Hourglass im Stereo-Head (06.12.2026)
+## Hourglass im Stereo-Head (06./07.12.2026)
 
-`cost_hourglass.py` aggregiert das 24-Kanal-Kostenvolumen auf s8 über s16/s32 (großes Sichtfeld für texturarme
-Flächen), geführt von den Merkmalen des linken Bildes. Die letzte Conv startet mit Null, ein Stand von Lauf B
-bleibt beim Einbau exakt gleich.
+`cost_hourglass.py` aggregiert das 24-Kanal-Kostenvolumen über ein größeres Sichtfeld (texturarme Flächen), geführt
+von den Merkmalen des linken Bildes. Die letzte Conv startet mit Null, ein Stand von Lauf B bleibt beim Einbau exakt
+gleich.
+
+Form (Voreinstellung ab `cost_hourglass.py` 1.4, Compile-Test 07.12.2026 mit DFC 3.33.1): s8 → s16 (Stride 2),
+dort Conv + dilatierte Convs d=2 und d=4 **hintereinander ohne Residual**, zurück auf s8 mit Add. Sichtfeld 296 px,
+109 k Parameter. Jede Verzweigung auf s16, die wieder zusammenläuft (Add oder Concat), und die ursprüngliche s32-Stufe
+scheitern im DFC an `map::at`; auf s8 sind Verzweigungen kein Problem.
+
+| Variante | s16-Verzweigung | s32 | Compile |
+|---|---|---|---|
+| hg (Original), hg_noguide, hg_deconv, hg_cat | ja | ja | `map::at` |
+| hg1d (dilatiert + Residual) | ja | nein | `map::at` |
+| hg1 (nur s16) | nein | nein | ✅ (Sichtfeld 104 px) |
+| **hg1d_nores = Voreinstellung** | nein | nein | ✅ (296 px) |
 
 Zuerst klären, was es auf dem Hailo kostet (Zufallsgewichte, kein Training nötig):
 
@@ -181,7 +193,7 @@ sys.path.insert(0, os.path.expanduser('~/SLARC/src_dev/ai/deploy_v5'))
 from cost_hourglass import CostHourglass
 
 # CorrelationStereoHeadSliced.__init__(..., use_hourglass=False):
-self.cost_hourglass = CostHourglass(max_disp_s8, guide_ch=16) if use_hourglass else None
+self.cost_hourglass = CostHourglass(max_disp_s8, guide_ch=16) if use_hourglass else None   # Voreinstellung 1.4
 # forward, direkt nach  corr = self.cv_reduction(reduced):
 if self.cost_hourglass is not None:
     corr = self.cost_hourglass(corr, feat_l_s8)       # feat_l_s8 vor der L2-Normierung

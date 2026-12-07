@@ -1,7 +1,7 @@
 """
 cost_hourglass.py — 2D-Hourglass zur Aggregation des Stereo-Kostenvolumens (s8, 24 Disparitätsstufen)
 
-Version 1.3 (07.12.2026)          Gemeinsam für Training (FusedHexapodModel_V5_2-Phase-1.py) und Deploy
+Version 1.4 (07.12.2026)          Gemeinsam für Training (FusedHexapodModel_V5_2-Phase-1.py) und Deploy
                                   (fused_hexapod_v5.py) – Änderungen nur hier, beide importieren diese Datei.
     1.1: Schalter zum Eingrenzen des map::at im DFC (Compile-Test 07.12.2026: hg_factored scheitert, ohne
          Hourglass nicht): levels (1 = nur s16, 2 = s16 + s32), up ('nearest' | 'deconv' = ConvTranspose 2×2),
@@ -14,6 +14,11 @@ Version 1.3 (07.12.2026)          Gemeinsam für Training (FusedHexapodModel_V5_
          im Modell kompilieren. Gemeinsam ist allen Fehlschlägen eine elementweise Addition auf s16. Schalter
          zum Prüfen: res16=False (dilatierte Blöcke ohne Residual), skip16='cat' (Skip auf s16 als Concat +
          1×1-Conv statt Add). Standard unverändert.
+    1.4: Ergebnis Compile-Test 07.12.2026 (DFC 3.33.1): jede Verzweigung auf s16, die wieder zusammenläuft (Add
+         oder Concat), löst map::at aus; auf s8 nicht. Kompilierbar: levels=1, dil16=(2,4), res16=False.
+         **Das ist jetzt die Voreinstellung** (Sichtfeld 296 px, 109 k Parameter). Das ursprüngliche Hourglass mit
+         s32 (nie trainiert) bleibt über levels=2, dil16=(), res16=True erreichbar. Die Dilatationen stehen nicht
+         in den Gewichten – Training und Deploy müssen dieselben Parameter nutzen, daher feste Voreinstellung.
 
 Zweck: post_corr sieht nur 5×5 Zellen auf s8 (≈ 40 px im Vollbild). In texturarmen Flächen (Boden, weiße
 Stufen) gibt es dort nichts zu matchen. Das Hourglass trägt Information über große Bereiche (s32: eine 3×3-Conv
@@ -52,8 +57,8 @@ def _cbr_dil(cin, cout, d):
 
 
 class CostHourglass(nn.Module):
-    def __init__(self, max_disp=24, guide_ch=16, c0=32, c1=48, c2=64, levels=2, up='nearest', dil16=(),
-                 res16=True, skip16='add'):
+    def __init__(self, max_disp=24, guide_ch=16, c0=32, c1=48, c2=64, levels=1, up='nearest', dil16=(2, 4),
+                 res16=False, skip16='add'):
         super().__init__()
         assert levels in (1, 2) and up in ('nearest', 'deconv')
         self.guide_ch = guide_ch
