@@ -1,7 +1,7 @@
 """
 step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
 
-Version 1.4 (06.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+Version 1.5 (07.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
     1.1: erkennt die Stereo-Head-Variante an den Gewichten (stereo_head.slice_reduce.* = "sliced",
          Trainingslauf B / FusedHexapodModel_V5_2-Phase-1.py) und baut das Modell passend.
     1.2: --stereo-impl slices|grouped|factored (nur Lauf B): anderer, mathematisch gleicher Rechenweg der
@@ -10,6 +10,8 @@ Version 1.4 (06.12.2026)          Environment: stereo_wsl (torch, timm, onnx, on
     1.3: --deploy-pth mit gefaltetem YOLO-Head (Lauf A, checkpoint_v5_0_deploy.pth: yolo_head.*.rbr_reparam)
          wird erkannt und die Struktur passend gefaltet; fehlende Alias-Schlüssel coord_conv_cls/reg (gleiches
          Modul wie cls_convs.0/reg_convs.0) werden ignoriert, wenn der Alias geladen ist.
+    1.5: --split-det: Detection mit getrennten Ausgängen je Skala (yolo_sN_reg/obj/cls, 4/1/41 Kanäle);
+         Voreinstellung --stereo-impl jetzt factored (schnellste Geometry, siehe Stand_und_Entscheidungen 18/19).
     1.4: Hourglass im Stereo-Head (stereo_head.cost_hourglass.*) wird erkannt; build_model(sliced, hourglass).
 
 Quelle der Gewichte (eine von beiden):
@@ -277,10 +279,19 @@ def main():
     ap.add_argument('--out', default=os.path.expanduser('~/slarc_models/V5.3'))
     ap.add_argument('--opset', type=int, default=13)
     ap.add_argument('--no-simplify', action='store_true')
-    ap.add_argument('--stereo-impl', choices=['slices', 'grouped', 'factored'], default='slices',
+    ap.add_argument('--stereo-impl', choices=['slices', 'grouped', 'factored'], default='factored',
                     help="Nur Lauf B: Rechenweg der Slice-Reduktion im Export (mathematisch gleich)")
     ap.add_argument('--image', help='Optional: Testbild (grau 640×480) für die Backbone-Prüfung')
+    ap.add_argument('--split-det', action='store_true',
+                    help='[1.5] Detection: reg/obj/cls je Skala als eigene Ausgänge (statt 46-Kanal-Concat)')
     args = ap.parse_args()
+    if args.split_det:                                                   # [1.5]
+        import functools
+        PARTS['detection']['wrapper'] = functools.partial(fh.DetectionWrapper, split=True)
+        PARTS['detection']['outputs'] = ['seg'] + [f'yolo_s{s}_{t}' for s in (8, 16, 32) for t in ('reg', 'obj', 'cls')]
+        for s, (h, w) in ((8, (60, 80)), (16, (30, 40)), (32, (15, 20))):
+            for t, c in zip(('reg', 'obj', 'cls'), hl.DETECTION_SPLIT_CH):
+                EXPECT_OUT[f'yolo_s{s}_{t}'] = (h, w, c)
 
     os.makedirs(args.out, exist_ok=True)
     t0 = time.time()
@@ -288,6 +299,9 @@ def main():
     model, info = load_weights(args)
     set_stereo_impl(model, args.stereo_impl)
     info['stereo_impl'] = args.stereo_impl
+    info['split_det'] = bool(args.split_det)                             # [1.5]
+    if args.split_det:
+        print("   Detection: getrennte Ausgänge reg/obj/cls je Skala")
     if args.stereo_impl != 'slices':
         print(f"   Rechenweg Slice-Reduktion: {args.stereo_impl}")
     paths = export(model, args.out, args.opset, not args.no_simplify)

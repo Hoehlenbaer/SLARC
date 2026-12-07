@@ -1,7 +1,7 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.5 (06.12.2026)
+Version 1.6 (07.12.2026)
     1.1: Variante "sliced" des Stereo-Heads aus FusedHexapodModel_V5_2-Phase-1.py (Trainingslauf B,
          22.–28.05.2026, bis step 145636): je Disparitätsstufe 1×1-Conv 32→4, dann 96→96→24, statt
          einer 1×1-Conv 768→96 (Lauf A = Deploy-Notebook V5.2). Wahl über V5_CONFIG['sliced_cost_volume'];
@@ -17,6 +17,8 @@ Version 1.5 (06.12.2026)
          stereo_eval_gt.py. Export unverändert.
     1.5: optionales Hourglass im sliced-Head (cost_hourglass.py, V5_CONFIG['cost_hourglass']) zwischen
          cv_reduction und post_corr; step1 erkennt es an stereo_head.cost_hourglass.*.
+    1.6: DetectionWrapper(split=True): je Skala drei Ausgänge reg (4) / obj (1) / cls (41) statt eines
+         Concat mit 46 Kanälen – eigene 8-Bit-Skala je Teil im HEF. Gleiche Gewichte, nur Export.
 
 Unverändert übernommen aus dem Deploy-Notebook V5.2
 (Archive/Models_bis_V5.2/deploy/V5.2_corr_stereo_focused_3hef_trained-deploy/FusedHexapodModel_V5_2_deploy.ipynb):
@@ -1002,16 +1004,28 @@ class GeometryWrapper(nn.Module):
 
 
 class DetectionWrapper(nn.Module):
-    def __init__(self, m):
+    def __init__(self, m, split=False):
         super().__init__()
         self.sppf = m.sppf
         self.fpn_neck = m.fpn_neck
         self.seg_head = m.seg_head
         self.yolo_head = m.yolo_head
-            
+        self.split = split                                              # [1.6]
+
+    @staticmethod
+    def _split_head(h, x):
+        """[1.6] DecoupledHead.forward ohne das abschließende Concat."""
+        cls_feat = h.cls_convs(x)
+        reg_feat = h.reg_convs(x)
+        return h.reg_pred(reg_feat), h.obj_pred(reg_feat), h.cls_pred(cls_feat)
+
     def forward(self, f_s4_l, f_s8_l, f_s16_l, f_s32_l, normals_s4):
         seg = self.seg_head(f_s4_l, f_s16_l, normals_s4=normals_s4)
         f_s32_sppf = self.sppf(f_s32_l)
         fpn_s8, fpn_s16, fpn_s32 = self.fpn_neck(f_s8_l, f_s16_l, f_s32_sppf)
+        if self.split:
+            y = self.yolo_head
+            return (seg, *self._split_head(y.head_s8, fpn_s8), *self._split_head(y.head_s16, fpn_s16),
+                    *self._split_head(y.head_s32, fpn_s32))
         yolo_s8, yolo_s16, yolo_s32 = self.yolo_head(fpn_s8, fpn_s16, fpn_s32)
         return seg, yolo_s8, yolo_s16, yolo_s32
