@@ -1,10 +1,12 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.1 (06.12.2026)
+Version 1.2 (07.12.2026)
     1.1: Compiler-Level wie Schritt 3 1.1 (DFC-Voreinstellung), Schalter --compiler-level. Mit max hing die
          Aufteilungssuche schon bei base_slices > 1,5 h. Kontexte aus dem Log nur als Hinweis („Log“), verbindlich
          ist hailortcli parse-hef auf dem Pi (V5.2-Detection: Log 3, HEF 1).
+    1.2: Variante a_v52 = Stereo-Head von Lauf A (V5.2, eine Conv 768→96) als Referenz: kompiliert der heutige
+         Ablauf den Graphen, der im Mai 3 Kontexte ergab? Je Variante eigene Kopie des DFC-Logs (hailo_sdk.core.log).
 
 Baut die Geometry-HEF mit Zufallsgewichten in mehreren Varianten und vergleicht Kontexte, Größe und (auf dem Pi)
 Latenz. Gewichte und Kalibrierdaten sind Zufall – die Ausgaben sind wertlos, aber Struktur, Kontexte und
@@ -46,6 +48,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, '..'))
 
 VARIANTS = {
+    'a_v52':         dict(hourglass=False, impl='slices', sliced=False),   # Referenz Lauf A / V5.2
     'base_slices':   dict(hourglass=False, impl='slices'),
     'base_factored': dict(hourglass=False, impl='factored'),
     'hg_slices':     dict(hourglass=True, impl='slices'),
@@ -64,7 +67,7 @@ def export(args):
     torch.manual_seed(args.seed)
     for name in args.variants:
         v = VARIANTS[name]
-        model = s1.build_model(sliced=True, hourglass=v['hourglass'])
+        model = s1.build_model(sliced=v.get('sliced', True), hourglass=v['hourglass'])
         if v['hourglass']:                       # Zufallswerte statt Null-Start, damit nichts wegoptimiert wird
             hg = model.stereo_head.cost_hourglass
             for p in hg.parameters():
@@ -162,6 +165,10 @@ def compile_all(args):
                 lg.removeHandler(cap)
         with open(os.path.join(d, 'compile.log'), 'w') as f:
             f.write(log)
+        core = 'hailo_sdk.core.log'                  # [1.2] DFC überschreibt es je Lauf → je Variante sichern
+        if os.path.exists(core):
+            import shutil
+            shutil.copy(core, os.path.join(d, core))
         ctx = contexts_from_log(log)
         row = {'variant': name, 'ok': ok, 'contexts': ctx, 'minutes': round((time.time() - t0) / 60, 1),
                'hef_kb': round(os.path.getsize(hef) / 1024) if hef else None}
