@@ -1,7 +1,9 @@
 """
 tartanground_fetch.py — TartanGround-Trajektorien mit SLARC-ähnlicher Kamerahöhe auswählen und laden (WSL)
 
-Version 1.1 (07.12.2026)
+Version 1.2 (07.12.2026)
+    1.2: verify – Kamerahöhe aus der Tiefe der Frontkamera schätzen (Bodenpixel unten) und mit robot_height
+         aus meta vergleichen; select mit --min-height (Standard 0,50 statt Band unten).
     1.1: echte Importfehlermeldung ausgeben; Installation mit Submodulen.
 
 Idee: Auf ebenem Boden gilt für jede Bildzeile d = B/h · (v − c_y), unabhängig von f. Entscheidend ist also das
@@ -160,7 +162,7 @@ def cmd_select(args):
     ta = ta_module()
     sizes = file_list(ta)
     target = TG_B * args.slarc_height / args.slarc_baseline
-    lo, hi = target * (1 - args.tol), target * (1 + args.tol)
+    lo, hi = max(args.min_height, target * (1 - args.tol)), target * (1 + args.tol)   # [1.2]
     src = os.path.join(args.root, 'tg_heights.csv')
     if not os.path.exists(src):
         sys.exit(f"{src} fehlt – erst 'heights'")
@@ -199,6 +201,55 @@ def cmd_select(args):
         per_ver[c[1]] += 1
     print(f"Auswahl: {len(sel)} Trajektorien aus {len({c[0] for c in sel})} Umgebungen, {total:.0f} GB "
           f"({dict(per_ver)}) → {out}")
+
+
+# ---------------------------------------------------------------- verify
+def read_depth_png(path):
+    """TartanAir v2 / TartanGround: float32 als RGBA-PNG (tartanairpy reader.read_depth)."""
+    import cv2
+    a = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    return a.view('<f4')[..., 0] if a is not None and a.ndim == 3 and a.shape[2] == 4 else None
+
+
+def cmd_verify(args):
+    """[1.2] Höhe ≈ Z · (v − c_y) / f auf ebenem Boden; Median über die unteren Bildzeilen und Bilder."""
+    import numpy as np
+    heights = {}
+    src = os.path.join(args.root, 'tg_heights.csv')
+    if os.path.exists(src):
+        heights = {(r['env'], r['version'], r['traj']): float(r['height_m']) for r in csv.DictReader(open(src))}
+    done_file = os.path.join(args.root, 'tg_done.txt')
+    keys = open(done_file).read().split() if os.path.exists(done_file) else []
+    if not keys:
+        sys.exit("keine geladenen Trajektorien (tg_done.txt)")
+    f = 320.0                                                   # 640 px, 90° Bildwinkel
+    print(f"{'Trajektorie':<40} {'meta':>6} {'Tiefe':>6} {'Verh.':>6}  (Median der Bodenzeilen, m)")
+    ratios = []
+    for key in keys[:args.n_verify]:
+        env, ver, traj = key.split('/')
+        d = sub_dir(traj_dir(args.root, env, ver, traj), 'depth_lcam_front')
+        files = sorted(glob.glob(os.path.join(d, '*.png')))[::max(1, len(glob.glob(os.path.join(d, '*.png'))) // 20)]
+        est = []
+        for fp in files[:20]:
+            z = read_depth_png(fp)
+            if z is None:
+                continue
+            H, W = z.shape
+            cy = (H - 1) / 2.0
+            rows = np.arange(H - 60, H - 10)                     # unterste Zeilen, ohne Rand
+            band = z[rows][:, W // 4:3 * W // 4]
+            h = band * ((rows - cy) / f)[:, None]
+            est.append(np.median(h[np.isfinite(h) & (band > 0) & (band < 50)]))
+        if not est:
+            continue
+        hd = float(np.median(est))
+        hm = heights.get((env, ver, traj))
+        ratios.append(hd / hm if hm else np.nan)
+        print(f"{key:<40} {hm if hm else float('nan'):6.2f} {hd:6.2f} {hd / hm if hm else float('nan'):6.2f}")
+    r = np.array([x for x in ratios if np.isfinite(x)])
+    if r.size:
+        print(f"\nTiefe / meta im Median {np.median(r):.2f} – ≈ 1 heißt: robot_height ist die Kamerahöhe über Boden. "
+              f"Sonst Differenz als --height-offset in select.")
 
 
 # ---------------------------------------------------------------- download
@@ -257,7 +308,7 @@ def cmd_download(args):
 
 def main():
     ap = argparse.ArgumentParser(description='TartanGround für SLARC auswählen und laden')
-    ap.add_argument('cmd', choices=['meta', 'heights', 'select', 'download'])
+    ap.add_argument('cmd', choices=['meta', 'heights', 'select', 'download', 'verify'])
     ap.add_argument('--root', required=True, help='Zielordner, z. B. ~/datasets/TartanGround')
     ap.add_argument('--env', nargs='*', default=[], help='nur diese Umgebungen (Standard: alle)')
     ap.add_argument('--version', nargs='*', default=[], choices=VERSIONS, help='nur diese Robotertypen')
@@ -265,6 +316,9 @@ def main():
     ap.add_argument('--slarc-height', type=float, default=SLARC_H, help='Kamerahöhe SLARC in m (CAD 0,175)')
     ap.add_argument('--slarc-baseline', type=float, default=SLARC_B, help='Basis SLARC in m')
     ap.add_argument('--tol', type=float, default=0.20, help='Band ± relativ zur Zielhöhe')
+    ap.add_argument('--min-height', type=float, default=0.0,
+                    help='[1.2] untere Grenze des Bands in m (überschreibt Ziel·(1−tol), z. B. 0.50)')
+    ap.add_argument('--n-verify', type=int, default=10, help='[1.2] so viele geladene Trajektorien prüfen')
     ap.add_argument('--height-offset', type=float, default=0.0,
                     help='addiert auf die meta-Höhe, falls diese nicht die Kamerahöhe ist')
     ap.add_argument('--max-gb', type=float, default=150.0, help='Budget für image L/R + depth L (zip-Größe)')
@@ -272,7 +326,8 @@ def main():
     args = ap.parse_args()
     args.root = os.path.abspath(os.path.expanduser(args.root))
     os.makedirs(args.root, exist_ok=True)
-    {'meta': cmd_meta, 'heights': cmd_heights, 'select': cmd_select, 'download': cmd_download}[args.cmd](args)
+    {'meta': cmd_meta, 'heights': cmd_heights, 'select': cmd_select, 'download': cmd_download,
+     'verify': cmd_verify}[args.cmd](args)
 
 
 if __name__ == '__main__':
