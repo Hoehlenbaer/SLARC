@@ -1,7 +1,8 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.4 (07.12.2026)
+Version 1.5 (07.12.2026)
+    1.5: andere Eingangsreihenfolge des DFC (z. B. mit ConvTranspose) nur melden, nicht abbrechen.
     1.4: Varianten hg1_factored (nur s16), hg_noguide_factored (ohne Führung), hg_deconv_factored (ConvTranspose
          statt Resize) zum Eingrenzen des map::at.
     1.3: Geometry-Einstellungen über Schritt 3 1.3 (quantizer_split_v5-2.py).
@@ -151,7 +152,7 @@ def compile_all(args):
             runner = ClientRunner(hw_arch='hailo8')
             runner.translate_onnx_model(src, 'hexapod_v5_geometry_simplified', start_node_names=list(GEO_INPUTS),
                                         end_node_names=GEO_OUTPUTS, net_input_shapes=GEO_INPUTS)
-            har_inputs, hn = s3.input_map(runner, 'geometry')
+            har_inputs, hn = s3.input_map(runner, 'geometry', strict=False)   # [1.5]
             alls = os.path.join(d, 'geometry_script.alls')
             s3.write_alls(alls, 'geometry', hn, har_inputs, args.opt, args.n_calib, args.compiler_level)
             calib = {}
