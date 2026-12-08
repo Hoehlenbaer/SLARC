@@ -1,7 +1,7 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.6 (07.12.2026)
+Version 1.7 (08.12.2026)
     1.1: Variante "sliced" des Stereo-Heads aus FusedHexapodModel_V5_2-Phase-1.py (Trainingslauf B,
          22.–28.05.2026, bis step 145636): je Disparitätsstufe 1×1-Conv 32→4, dann 96→96→24, statt
          einer 1×1-Conv 768→96 (Lauf A = Deploy-Notebook V5.2). Wahl über V5_CONFIG['sliced_cost_volume'];
@@ -17,6 +17,10 @@ Version 1.6 (07.12.2026)
          stereo_eval_gt.py. Export unverändert.
     1.5: optionales Hourglass im sliced-Head (cost_hourglass.py, V5_CONFIG['cost_hourglass']) zwischen
          cv_reduction und post_corr; step1 erkennt es an stereo_head.cost_hourglass.*.
+    1.7: für das Tuning (training/FusedHexapodModel_V5_3-Tuning.py), Standardwerte unverändert:
+         V5_CONFIG['conf_gate'] (False = kein Konfidenz-Gate im Netz), V5_CONFIG['feat_norm_eps'] (eps der
+         L2-Normierung vor dem Kostenvolumen), V5_CONFIG['grad_right'] (rechter Pfad mit Gradient im Training).
+         Der sliced-Head merkt sich prob_s8 auch im Training (last_prob, für den Verteilungs-Loss).
     1.6: DetectionWrapper(split=True): je Skala drei Ausgänge reg (4) / obj (1) / cls (41) statt eines
          Concat mit 46 Kanälen – eigene 8-Bit-Skala je Teil im HEF. Gleiche Gewichte, nur Export.
 
@@ -29,6 +33,7 @@ Unverändert übernommen aus dem Deploy-Notebook V5.2
 Änderungen hier nur zusammen mit dem Trainingsskript (FusedHexapodModel_V5_0-Phase-1.py).
 """
 
+import contextlib
 import copy
 import math
 import os
@@ -486,8 +491,11 @@ class HailoCostVolumeSliced(nn.Module):
 
 class CorrelationStereoHeadSliced(nn.Module):
     """V5.0 Stereo Head: Hailo-optimiertes flaches CostVolume + 1x1 Reduktion."""
-    def __init__(self, ch_s8, ch_s4, max_disp_s8, use_normals=True, deploy=False, use_hourglass=False):
+    def __init__(self, ch_s8, ch_s4, max_disp_s8, use_normals=True, deploy=False, use_hourglass=False,
+                 feat_norm_eps=1e-4, conf_gate=True):
         super().__init__()
+        self.feat_norm_eps = float(feat_norm_eps)                           # [1.7]
+        self.conf_gate = bool(conf_gate)                                    # [1.7]
         self.max_disp_s8 = max_disp_s8
         self.use_normals = use_normals
         self.deploy = deploy
@@ -582,8 +590,8 @@ class CorrelationStereoHeadSliced(nn.Module):
         feat_l_s4 = self.reduce_s4(l_s4_combined)
 
         # L2-Normalisierung vor dem CostVolume
-        feat_l_norm = F.normalize(feat_l_s8, p=2, dim=1, eps=1e-4)
-        feat_r_norm = F.normalize(feat_r_s8, p=2, dim=1, eps=1e-4)
+        feat_l_norm = F.normalize(feat_l_s8, p=2, dim=1, eps=self.feat_norm_eps)   # [1.7] eps einstellbar
+        feat_r_norm = F.normalize(feat_r_s8, p=2, dim=1, eps=self.feat_norm_eps)
 
         reduced = self.slice_features(feat_l_norm, feat_r_norm)   # [B, 96, 60, 80]  [1.2]
         corr = self.cv_reduction(reduced)
@@ -604,14 +612,14 @@ class CorrelationStereoHeadSliced(nn.Module):
         else:
             prob_s8 = F.softmax(vol_s8 / self.temperature, dim=1)
             disp_s8 = torch.sum(prob_s8 * self.disp_reg, dim=1, keepdim=True)
+        self.last_prob = prob_s8                                    # [1.7] auch im Training (Verteilungs-Loss)
 
         # Confidence Gate (nur bei Inferenz)
         if not self.training:
             confidence = prob_s8.max(dim=1, keepdim=True)[0]
             self.last_confidence = confidence                       # [1.3] für stereo_shift_test
-            self.last_prob = prob_s8                                # [1.4] für stereo_eval_gt (lokales Soft-Argmax)
             self.last_feat_l_s4 = feat_l_s4                         # [1.4]
-            if not getattr(self, 'gate_off', False):                # [1.3] nur Testzwecke, Export unverändert
+            if self.conf_gate and not getattr(self, 'gate_off', False):   # [1.3] Test, [1.7] Config
                 gate = torch.clamp((confidence - 0.10) / 0.10, 0.0, 1.0)
                 disp_s8 = disp_s8 * gate
 
@@ -779,7 +787,9 @@ class FusedHexapodModel(nn.Module):
         if v5.get('use_correlation_stereo', False) and v5.get('sliced_cost_volume', False):   # [1.1]
             self.stereo_head = CorrelationStereoHeadSliced(ch_s8, ch_s4, max_disp_s8=disp_steps,
                                                             deploy=self.deploy_mode,
-                                                            use_hourglass=v5.get('cost_hourglass', False))
+                                                            use_hourglass=v5.get('cost_hourglass', False),
+                                                            feat_norm_eps=v5.get('feat_norm_eps', 1e-4),
+                                                            conf_gate=v5.get('conf_gate', True))
         elif v5.get('use_correlation_stereo', False):
             self.stereo_head = CorrelationStereoHead(ch_s8, ch_s4, max_disp_s8=disp_steps,
                                                       deploy=self.deploy_mode)
@@ -787,6 +797,7 @@ class FusedHexapodModel(nn.Module):
             self.stereo_head = HierarchicalStereoHead(ch_s8, ch_s4, max_disp_s8=disp_steps,
                                                       deploy=self.deploy_mode)
 
+        self.grad_right = bool(v5.get('grad_right', False))                 # [1.7]
         self.normals_head = NormalsHead(ch_s4, ch_s8, deploy=self.deploy_mode)
         self.seg_head     = LRASPPHead(ch_s4, ch_s16, config['num_seg_classes'], normals_ch=3)
         self.fpn_neck     = LightFPNNeck(ch_s8, ch_s16, ch_s32, fpn_ch=FPN_CH)
@@ -805,7 +816,8 @@ class FusedHexapodModel(nn.Module):
         normals_s4  = self.normals_head(features_l[0], features_l[1], x_left, geo_features=geo_feat_l)
 
         if x_right is not None:
-            with torch.no_grad():
+            ctx = contextlib.nullcontext() if (self.grad_right and self.training) else torch.no_grad()   # [1.7]
+            with ctx:
                 features_r = self.backbone(x_right)
                 if self.aligner: features_r = self.aligner(features_r)
                 geo_feat_r = self.geo_stem(features_r[0])
