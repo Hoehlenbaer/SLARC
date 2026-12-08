@@ -1,7 +1,7 @@
 """
 step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
 
-Version 1.5 (07.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+Version 1.6 (08.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
     1.1: erkennt die Stereo-Head-Variante an den Gewichten (stereo_head.slice_reduce.* = "sliced",
          Trainingslauf B / FusedHexapodModel_V5_2-Phase-1.py) und baut das Modell passend.
     1.2: --stereo-impl slices|grouped|factored (nur Lauf B): anderer, mathematisch gleicher Rechenweg der
@@ -10,6 +10,7 @@ Version 1.5 (07.12.2026)          Environment: stereo_wsl (torch, timm, onnx, on
     1.3: --deploy-pth mit gefaltetem YOLO-Head (Lauf A, checkpoint_v5_0_deploy.pth: yolo_head.*.rbr_reparam)
          wird erkannt und die Struktur passend gefaltet; fehlende Alias-Schlüssel coord_conv_cls/reg (gleiches
          Modul wie cls_convs.0/reg_convs.0) werden ignoriert, wenn der Alias geladen ist.
+    1.6: Checkpoints aus dem Tuning (V5.3) tragen 'v5_config' (conf_gate, feat_norm_eps) – wird übernommen.
     1.5: --split-det: Detection mit getrennten Ausgängen je Skala (yolo_sN_reg/obj/cls, 4/1/41 Kanäle);
          Voreinstellung --stereo-impl jetzt factored (schnellste Geometry, siehe Stand_und_Entscheidungen 18/19).
     1.4: Hourglass im Stereo-Head (stereo_head.cost_hourglass.*) wird erkannt; build_model(sliced, hourglass).
@@ -115,10 +116,21 @@ def has_hourglass(sd):
     return any(k.startswith('stereo_head.cost_hourglass.') for k in sd)
 
 
-def build_model(sliced=False, hourglass=False):
+V5_FROM_CKPT = ('conf_gate', 'feat_norm_eps')                         # [1.6]
+
+
+def v5_extra_of(path):
+    """[1.6] Einstellungen aus dem Checkpoint, die sich nicht an den Gewichten erkennen lassen."""
+    ck = torch.load(path, map_location='cpu', weights_only=False)
+    v5 = ck.get('v5_config', {}) if isinstance(ck, dict) else {}
+    return {k: v5[k] for k in V5_FROM_CKPT if k in v5}
+
+
+def build_model(sliced=False, hourglass=False, extra=None):
     cfg = copy.deepcopy(fh.CONFIG)
     cfg['deploy'] = False
-    cfg['v5'] = dict(cfg.get('v5', fh.V5_CONFIG), sliced_cost_volume=sliced, cost_hourglass=hourglass)
+    cfg['v5'] = dict(cfg.get('v5', fh.V5_CONFIG), sliced_cost_volume=sliced, cost_hourglass=hourglass,
+                     **(extra or {}))
     model, _ = quiet(fh.FusedHexapodModel, cfg)
     return model.eval()
 
@@ -128,10 +140,13 @@ def load_weights(args):
     sd0 = state_dict_of(first)
     sliced, hourglass = is_sliced(sd0), has_hourglass(sd0)
     del sd0
+    extra = v5_extra_of(first)                                            # [1.6]
+    if extra:
+        print(f"   Einstellungen aus dem Checkpoint: {extra}")
     print(f"   Stereo-Head: {'sliced (Lauf B, Trainingsskript V5_2)' if sliced else 'ein 1×1-Conv 768→96 (Lauf A, Notebook V5.2)'}"
           + (" + Hourglass" if hourglass else ""))
-    model = build_model(sliced, hourglass)
-    info = {'stereo_head': 'sliced' if sliced else 'single_conv', 'hourglass': hourglass}
+    model = build_model(sliced, hourglass, extra)
+    info = {'stereo_head': 'sliced' if sliced else 'single_conv', 'hourglass': hourglass, 'v5_extra': extra}
     if args.checkpoints:
         print(f"② SWA über {len(args.checkpoints)} Checkpoint(s)")
         for p in args.checkpoints:
