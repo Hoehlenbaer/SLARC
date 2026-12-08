@@ -3,7 +3,21 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.0 (08.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.3 (08.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+
+    1.3: SegFormer darf bei STEP mitreden: ADE 59 stairway / 121 step → STEP (fehlten), 96 escalator → OBSTACLE
+         (war STEP); neue Regel 5: SegFormer STEP und Geometrie WALKABLE/WALL/OBSTACLE und Tiefe < 5 m → STEP.
+         Auswertung Seg zusätzlich gegen die fusionierten Labels (segT_*), einmal beim Start mit SegFormer erzeugt.
+         Stereo-Prüfung: Pixel ohne möglichen Partner (x − d < 0, linker Rand) aus Stereo- und Verteilungs-Loss
+         genommen (wie in der Auswertung); Kostenvolumen im Training mit impl='factored' (exakt gleich, schneller,
+         weniger Speicher – geprüft: Ausgabe 7e-7, Gradienten ≤ 2e-4 Abweichung).
+    1.2: Auswertung auch für Normalen (Winkelfehler gegen Normalen aus der GT-Tiefe, auf s4 gemittelt wie im Loss)
+         und Segmentierung (Pixelgenauigkeit, mIoU, IoU FLOOR/STEP gegen die Geometrie-Labels aus der Tiefe, ohne
+         SegFormer-Korrektur) → TensorBoard Eval_TA/*, Eval_TG/*; nicht Teil der Bewertung für best/Stopp.
+    1.1: Fortsetzen (CONFIG['resume']: 'auto' = save_dir/checkpoint_v5_3_last.pth, falls vorhanden; Modell,
+         Optimizer, Scaler, Schritt, eps, bester Wert) – 'last' wird bei jeder Auswertung geschrieben.
+         Stopp nach Auswertung (CONFIG['early_stop_evals']): kein Fortschritt von mindestens
+         early_stop_min_delta Prozentpunkten bad3 (Mittel TA/TG) über so viele Auswertungen → Ende.
 
 Eigene Datei; das Trainingsskript FusedHexapodModel_V5_2-Phase-1.py bleibt unverändert. Grundlage: dessen Loss,
 Datensätze, Dashboard und Trainingsschleife; das Modell kommt aus deploy_v5/fused_hexapod_v5.py (dieselbe Definition
@@ -88,6 +102,9 @@ CONFIG = {
     'lr': 1e-4, 'warmup_steps': 300, 'tune_steps': 12000,
     'lr_mult': {'backbone': 0.05, 'stereo': 1.0, 'hourglass': 2.0, 'other': 0.2},
     'eval_every': 500, 'eval_pairs': 64, 'save_every': 1000,
+    'resume': 'auto',                 # [1.1] 'auto', Pfad oder None (immer neu ab init_checkpoint)
+    'early_stop_evals': 4,            # [1.1] 0 = aus; 4 Auswertungen = 2000 Schritte ohne Fortschritt
+    'early_stop_min_delta': 0.1,      # [1.1] Prozentpunkte bad3
     # Daten
     'tartan_root': f'{HOME}/datasets/TartanAir', 'tartan_eval_root': f'{HOME}/datasets/TartanAir_eval',
     'coco_root': f'{HOME}/datasets/coco',
@@ -227,6 +244,7 @@ def stereo_sample(img_l, img_r, depth, fx, fB, augment=True):
         'normals': torch.from_numpy(normals).float(),
         'normals_valid': torch.from_numpy(normals_valid.astype(np.float32)).unsqueeze(0),
         'det': None, 'zoom': s,
+        'near5': torch.from_numpy((depth > 1e-4) & (depth < 5.0)),     # [1.3] für Regel 5
     }
 
 
@@ -379,13 +397,13 @@ class CocoDS(Dataset):
                 det = torch.from_numpy(b)
         return {'left': torch.from_numpy((gray - GRAY_MEAN) / GRAY_STD).unsqueeze(0), 'right': None,
                 'teacher': (rgb - IMAGENET_MEAN) / IMAGENET_STD, 'disp': None, 'seg': None, 'normals': None,
-                'normals_valid': None, 'det': det, 'src': 'coco'}
+                'normals_valid': None, 'det': det, 'src': 'coco', 'near5': None}
 
 
 def hexapod_collate(batch):
     out = {'left': torch.stack([b['left'] for b in batch]),
            'teacher': torch.stack([b['teacher'] for b in batch])}
-    for k in ('right', 'disp', 'seg', 'normals', 'normals_valid'):
+    for k in ('right', 'disp', 'seg', 'normals', 'normals_valid', 'near5'):
         out[k] = torch.stack([b[k] for b in batch]) if batch[0][k] is not None else None
     out['det'] = [b['det'] for b in batch] if batch[0]['det'] is not None else None
     return out
@@ -411,19 +429,19 @@ ade_to_seg6_map[255] = 255
 ade_to_seg6_map[5] = 255
 for idx in [3, 6, 28, 52]:
     ade_to_seg6_map[idx] = 0
-for idx in [53, 96]:
+for idx in [53, 59, 121]:                     # [1.3] stairs, stairway, step (vorher 53, 96 – 59/121 fehlten)
     ade_to_seg6_map[idx] = 1
 for idx in [0, 1, 8, 14, 25, 32]:
     ade_to_seg6_map[idx] = 2
-for idx in [12, 15, 19, 20, 21, 23, 63, 64, 97, 116, 4, 7, 10, 24, 38, 42, 43, 68, 89, 115]:
-    ade_to_seg6_map[idx] = 3
+for idx in [12, 15, 19, 20, 21, 23, 63, 64, 97, 116, 4, 7, 10, 24, 38, 42, 43, 68, 89, 115, 96]:
+    ade_to_seg6_map[idx] = 3                  # [1.3] 96 escalator → OBSTACLE (SLARC steigt keine Rolltreppe)
 for idx in [2, 16]:
     ade_to_seg6_map[idx] = 4
 for idx in [9, 13, 29, 46, 110]:
     ade_to_seg6_map[idx] = 5
 
 
-def fuse_seg_teacher_gpu(teacher_model, geo_seg, teacher_input):
+def fuse_seg_teacher_gpu(teacher_model, geo_seg, teacher_input, near=None):
     if geo_seg is None or teacher_input is None or teacher_model is None:
         return geo_seg
     amap = ade_to_seg6_map.to(geo_seg.device)
@@ -440,6 +458,9 @@ def fuse_seg_teacher_gpu(teacher_model, geo_seg, teacher_input):
         m[mapped & (t == 4)] = 4
         hole = (geo_seg == 4) & mapped & (t < 4)
         m[hole] = t[hole]
+        if near is not None:                  # [1.3] Regel 5: ganze Treppe, nur in Reichweite und auf Geometrie
+            stair = (t == 1) & ((geo_seg == 0) | (geo_seg == 2) | (geo_seg == 3)) & near.bool()
+            m[stair] = 1
         return m
 
 
@@ -585,11 +606,18 @@ class V53HexapodLoss(nn.Module):
             w = torch.where((gt_full >= lo) & (gt_full < hi), torch.full_like(gt_full, wt), w)
         return w
 
+    @staticmethod
+    def reachable(gt, scale):
+        """[1.3] Pixel, deren Partner im rechten Bild liegen kann: x_voll − d_voll ≥ 0."""
+        W = gt.shape[-1]
+        x_full = (torch.arange(W, device=gt.device, dtype=gt.dtype) + 0.5) / scale
+        return (x_full.view(1, 1, 1, W) - gt / scale) >= 0
+
     def distribution_loss(self, prob, gt_full):
         """[T3] Kreuzentropie gegen zwei Nachbarstufen (linear geteilt) auf s8; gt_full in Vollbild-px."""
         g = F.interpolate(gt_full, size=prob.shape[-2:], mode='nearest') / 8.0
         D = prob.shape[1]
-        m = (g > 0) & (g <= D - 1)
+        m = (g > 0) & (g <= D - 1) & self.reachable(g, 1.0 / 8.0)          # [1.3]
         if m.sum() == 0:
             return None
         lo = torch.clamp(g.floor(), 0, D - 1)
@@ -604,7 +632,7 @@ class V53HexapodLoss(nn.Module):
         gt_full = gt_disp_full if gt_disp_full.dim() == 4 else gt_disp_full.unsqueeze(1)
         scale = disp_pred.shape[-1] / gt_full.shape[-1]
         gt = F.interpolate(gt_full, size=disp_pred.shape[-2:], mode='nearest') * scale
-        mask = (gt > 0) & (gt < self.cfg['max_disp_pixel'] * scale)
+        mask = (gt > 0) & (gt < self.cfg['max_disp_pixel'] * scale) & self.reachable(gt, scale)   # [1.3]
         if mask.sum() == 0:
             return None
         w = self.bin_weight(gt / scale)                                        # [T4] Gewicht je Bereich
@@ -736,6 +764,7 @@ def build_model():
     if len(missing) != len(new):
         print(f"   ⚠️ fehlend außer Hourglass: {[k for k in missing if k not in new][:5]}")
     print(f"   Hourglass neu: {len(new)} Tensoren (startet neutral)")
+    model.stereo_head.impl = 'factored'                                 # [1.3] exakt wie slices, schneller
     return model.to(DEVICE)
 
 
@@ -810,7 +839,7 @@ def lap4(a):
     return out
 
 
-def eval_set(ds, n, seed=0):
+def eval_set(ds, n, seed=0, teacher=None):
     if ds is None or len(ds) == 0:
         return []
     idx = np.linspace(0, len(ds) - 1, min(n, len(ds))).astype(int)
@@ -818,7 +847,18 @@ def eval_set(ds, n, seed=0):
     ds.augment = False
     items = [ds[i] for i in idx]
     ds.augment = aug
-    return [{'left': it['left'], 'right': it['right'], 'disp': it['disp'][0].numpy()} for it in items]
+    out = []
+    for it in items:                                                    # [1.2] Normalen und Seg auf s4
+        n = F.interpolate(it['normals'][None], size=(120, 160), mode='area')[0]
+        nv = F.interpolate(it['normals_valid'][None], size=(120, 160), mode='area')[0, 0] > 0.99
+        out.append({'left': it['left'], 'right': it['right'], 'disp': it['disp'][0].numpy(),
+                    'normals': F.normalize(n, dim=0, eps=1e-6).permute(1, 2, 0).numpy(), 'normals_valid': nv.numpy(),
+                    'seg': it['seg'].numpy()[2::4, 2::4]})
+        if teacher is not None:                                         # [1.3] fusionierte Labels einmal erzeugen
+            fused = fuse_seg_teacher_gpu(teacher, it['seg'][None].to(DEVICE), it['teacher'][None].to(DEVICE),
+                                         it['near5'][None].to(DEVICE))
+            out[-1]['segT'] = fused[0].cpu().numpy()[2::4, 2::4]
+    return out
 
 
 @torch.no_grad()
@@ -828,12 +868,25 @@ def evaluate(model, items):
         return {}
     model.eval()
     errs, gts, rough = [], [], []
+    angs, seg_p, seg_g, seg_t = [], [], [], []                          # [1.2] [1.3]
     for b in range(0, len(items), 8):
         part = items[b:b + 8]
         l = torch.stack([p['left'] for p in part]).to(DEVICE)
         r = torch.stack([p['right'] for p in part]).to(DEVICE)
-        d4 = model(l, r, use_normals_for_stereo=True)[0].float().cpu().numpy()[:, 0] * 4.0
+        out = model(l, r, use_normals_for_stereo=True)
+        d4 = out[0].float().cpu().numpy()[:, 0] * 4.0
+        nrm = F.normalize(out[3].float(), dim=1, eps=1e-6).permute(0, 2, 3, 1).cpu().numpy()
+        seg = out[1].float()
+        if seg.shape[-2:] != (120, 160):
+            seg = F.interpolate(seg, size=(120, 160), mode='bilinear', align_corners=False)
+        seg = seg.argmax(1).cpu().numpy()
         for k, p in enumerate(part):
+            nv = p['normals_valid']
+            cos = np.clip((nrm[k] * p['normals']).sum(-1), -1, 1)
+            angs.append(np.degrees(np.arccos(cos))[nv])
+            seg_p.append(seg[k].ravel()); seg_g.append(p['seg'].ravel())
+            if 'segT' in p:
+                seg_t.append(p['segT'].ravel())
             g = p['disp'][2::4, 2::4]
             xs4 = (np.arange(160) * 4 + 2)[None, :]
             v = (g > 0) & (g < 192) & (xs4 - g >= 0)
@@ -849,6 +902,27 @@ def evaluate(model, items):
         if m.any():
             res[f'bad3_ge{lo}'] = float((ae[m] > 3).mean() * 100)
             res[f'bias_ge{lo}'] = float(e[m].mean())
+    a = np.concatenate(angs)                                            # [1.2] Normalen
+    if a.size:
+        res.update({'normals_mean_deg': float(a.mean()), 'normals_median_deg': float(np.median(a)),
+                    'normals_lt11': float((a < 11.25).mean() * 100), 'normals_lt22': float((a < 22.5).mean() * 100)})
+    sp = np.concatenate(seg_p)                                          # [1.2] Segmentierung
+    for tag, labels in (('seg', seg_g), ('segT', seg_t)):               # [1.3] segT: mit SegFormer fusioniert
+        if not labels:
+            continue
+        sg = np.concatenate(labels)
+        keep = sg != 255
+        pp, gg = sp[keep], sg[keep]
+        ious = {}
+        for c, name in enumerate(SEG_CLASS_NAMES):
+            if np.sum(gg == c) > 0:
+                ious[name] = np.sum((pp == c) & (gg == c)) / max(np.sum((pp == c) | (gg == c)), 1)
+        res[f'{tag}_acc'] = float((pp == gg).mean() * 100)
+        if ious:
+            res[f'{tag}_miou'] = float(np.mean(list(ious.values())) * 100)
+        for name in ('WALKABLE', 'STEP'):
+            if name in ious:
+                res[f'{tag}_iou_{name.lower()}'] = float(ious[name] * 100)
     model.train()
     model.backbone.eval()
     return res
@@ -919,7 +993,8 @@ def visualize(model, step, writer, static_batches, stereo_key='tartan', tag='Mod
             show(axes[1, 4], t_gray, "Normals Overlay", cmap='gray')
             axes[1, 4].imshow(p_norm_vis, alpha=0.5)
             show(axes[2, 0], t_rgb, "Teacher RGB")
-            merged = fuse_seg_teacher_gpu(teacher_model, t_batch['seg'].to(DEVICE), t_batch['teacher'].to(DEVICE))
+            merged = fuse_seg_teacher_gpu(teacher_model, t_batch['seg'].to(DEVICE), t_batch['teacher'].to(DEVICE),
+                                          t_batch['near5'].to(DEVICE))
             gt_s = merged[0].cpu().numpy()
             show(axes[2, 1], cv2.resize(SEG_COLORS[np.where(gt_s == 255, 5, gt_s)], (TW, TH),
                                         interpolation=cv2.INTER_NEAREST), "GT Seg (merged)")
@@ -971,13 +1046,29 @@ def visualize(model, step, writer, static_batches, stereo_key='tartan', tag='Mod
 
 
 # %% Checkpoints
-def save_checkpoint(model, optimizer, scaler, step, metrics, filename):
+def save_checkpoint(model, optimizer, scaler, step, metrics, filename, state=None):
     path = os.path.join(CONFIG['save_dir'], filename)
+    tmp = path + '.tmp'
     torch.save({'model_state_dict': model.state_dict(), 'optimizer_state_dict': optimizer.state_dict(),
                 'scaler_state_dict': scaler.state_dict(), 'global_step': step, 'metrics': metrics,
+                'train_state': state or {},                                    # [1.1] best_score, no_improve
                 'v5_config': {**V5, 'feat_norm_eps': model.stereo_head.feat_norm_eps},
-                'tuning_config': {k: v for k, v in CONFIG.items()}}, path)
+                'tuning_config': {k: v for k, v in CONFIG.items()}}, tmp)
+    os.replace(tmp, path)                                    # [1.1] kein halber Checkpoint bei Abbruch
     print(f"  💾 {path}")
+
+
+def resume_path():
+    """[1.1] Checkpoint zum Fortsetzen oder None."""
+    r = CONFIG.get('resume')
+    if not r:
+        return None
+    if r == 'auto':
+        p = os.path.join(CONFIG['save_dir'], 'checkpoint_v5_3_last.pth')
+        return p if os.path.exists(p) else None
+    if not os.path.exists(r):
+        sys.exit(f"resume: {r} nicht gefunden")
+    return r
 
 
 # %% Training
@@ -997,19 +1088,36 @@ def main():
     coco_iter = infinite_loader(mk(coco))
     if tg_iter is None:
         print("   ⚠️ kein TartanGround – nur TartanAir")
-    eval_sets = {'TA': eval_set(ta_eval, CONFIG['eval_pairs']), 'TG': eval_set(tg_hold, CONFIG['eval_pairs'])}
+    teacher = load_seg_teacher()                                     # [1.3] vor den Auswertungssätzen
+    eval_sets = {'TA': eval_set(ta_eval, CONFIG['eval_pairs'], teacher=teacher),
+                 'TG': eval_set(tg_hold, CONFIG['eval_pairs'], teacher=teacher)}
     print(f"   Auswertung: TartanAir_eval {len(eval_sets['TA'])}, TartanGround-Holdout {len(eval_sets['TG'])} Paare")
 
     print("② Modell")
     model = build_model()
     noise = AlignerNoise(model, CONFIG['aligner_noise_prob'])
-    teacher = load_seg_teacher()
     criterion = V53HexapodLoss(CONFIG).to(DEVICE)
     optimizer = torch.optim.AdamW(param_groups(model), weight_decay=1e-4)
     for g in optimizer.param_groups:
         g['initial_lr'] = g['lr']
     scaler = torch.amp.GradScaler('cuda', enabled=DEVICE.type == 'cuda')
-    writer = SummaryWriter(log_dir=CONFIG['log_dir'])
+    start_step, best_score, no_improve = 0, float('inf'), 0
+    rp = resume_path()                                               # [1.1]
+    if rp:
+        ck = torch.load(rp, map_location=DEVICE, weights_only=False)
+        model.load_state_dict(ck['model_state_dict'])
+        model.stereo_head.feat_norm_eps = float(ck['v5_config']['feat_norm_eps'])
+        optimizer.load_state_dict(ck['optimizer_state_dict'])
+        for g in optimizer.param_groups:
+            g['initial_lr'] = CONFIG['lr'] * CONFIG['lr_mult'][g['name']]
+        scaler.load_state_dict(ck['scaler_state_dict'])
+        start_step = int(ck['global_step'])
+        ts = ck.get('train_state', {})
+        best_score, no_improve = ts.get('best_score', float('inf')), ts.get('no_improve', 0)
+        print(f"   ↻ Fortsetzen: {rp}, Schritt {start_step}, eps {model.stereo_head.feat_norm_eps:.4f}, "
+              f"bester Wert {best_score:.2f} %, ohne Fortschritt {no_improve}")
+        del ck
+    writer = SummaryWriter(log_dir=CONFIG['log_dir'], purge_step=start_step or None)
 
     def pick(ds, name):
         for i, s in enumerate(ds.samples):
@@ -1024,8 +1132,17 @@ def main():
     if len(tg_hold):
         static['tg'] = hexapod_collate([tg_hold[len(tg_hold) // 2]])
 
+    if not rp:
+        baseline(model, eval_sets, writer, static, teacher, tartan)
+
+    print(f"④ Training ab Schritt {start_step}")
+    _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_sets, tartan_iter, tg_iter,
+           coco_iter, noise, start_step, best_score, no_improve)
+
+
+def baseline(model, eval_sets, writer, static, teacher, tartan):
+    """Ausgangswerte = Lauf B; danach eps [T10]."""
     print("③ Ausgangswerte (Lauf B, ohne Gate, Hourglass neutral, eps 1e-4)")
-    best_score = float('inf')
     for k, items in eval_sets.items():
         r = evaluate(model, items)
         print(f"   {k}: " + ", ".join(f"{a} {b:.3f}" for a, b in r.items()))
@@ -1043,12 +1160,15 @@ def main():
         model.stereo_head.feat_norm_eps = eps
         print(f"   [T10] feat_norm_eps = {eps:.4f} (vorher 1e-4)")
 
-    print("④ Training")
+
+def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_sets, tartan_iter, tg_iter,
+           coco_iter, noise, start_step, best_score, no_improve):
     model.train()
     model.backbone.eval()                                        # BN eingefroren wie in V5_2
     acc = CONFIG['ACCUMULATION_STEPS']
     t0 = time.time()
-    for step in range(CONFIG['tune_steps']):
+    stopped = False
+    for step in range(start_step, CONFIG['tune_steps']):
         f = lr_factor(step)
         for g in optimizer.param_groups:
             g['lr'] = g['initial_lr'] * f
@@ -1058,7 +1178,8 @@ def main():
             use_tg = tg_iter is not None and random.random() < CONFIG['tg_ratio']
             batch = next(tg_iter if use_tg else tartan_iter)
             l, r = batch['left'].to(DEVICE), batch['right'].to(DEVICE)
-            merged = fuse_seg_teacher_gpu(teacher, batch['seg'].to(DEVICE), batch['teacher'].to(DEVICE))
+            merged = fuse_seg_teacher_gpu(teacher, batch['seg'].to(DEVICE), batch['teacher'].to(DEVICE),
+                                          batch['near5'].to(DEVICE))
             targets = {'disp': batch['disp'].to(DEVICE), 'normals': batch['normals'].to(DEVICE),
                        'normals_valid': batch['normals_valid'].to(DEVICE), 'seg': merged, 'det': None}
             with torch.amp.autocast('cuda', enabled=DEVICE.type == 'cuda', dtype=torch.float16):
@@ -1095,7 +1216,7 @@ def main():
             print(f"   step {step}/{CONFIG['tune_steps']}  S {logs.get('Loss_Raw/stereo', 0):.3f}  "
                   f"dist {logs.get('Loss_Raw/stereo_dist', 0):.3f}  Y {logs.get('Loss_Raw/yolo', 0):.2f}  "
                   f"bad3 {logs.get('Metrics/Stereo_Bad_3px_Ratio', 0) * 100:.1f}%  "
-                  f"lr×{f:.3f}  {(time.time() - t0) / (step + 1):.1f} s/step", flush=True)
+                  f"lr×{f:.3f}  {(time.time() - t0) / (step + 1 - start_step):.1f} s/step", flush=True)
         if (step + 1) % CONFIG['eval_every'] == 0 or step + 1 == CONFIG['tune_steps']:
             res = {k: evaluate(model, items) for k, items in eval_sets.items()}
             for k, r in res.items():
@@ -1106,17 +1227,31 @@ def main():
             visualize(model, step + 1, writer, static, 'tartan', 'Model_Progress/Dashboard', teacher)
             if 'tg' in static:
                 visualize(model, step + 1, writer, static, 'tg', 'Model_Progress/Dashboard_TG', teacher)
+            no_improve = 0 if score < best_score - CONFIG['early_stop_min_delta'] else no_improve + 1   # [1.1]
             if score < best_score:
                 best_score = score
                 save_checkpoint(model, optimizer, scaler, step + 1, res, 'checkpoint_v5_3_best.pth')
+            state = {'best_score': best_score, 'no_improve': no_improve}
+            save_checkpoint(model, optimizer, scaler, step + 1, res, 'checkpoint_v5_3_last.pth', state)
+            writer.add_scalar('Eval/score_bad3_mean', score, step + 1)
+            writer.add_scalar('Eval/no_improve', no_improve, step + 1)
+            print(f"   Bewertung {score:.2f} % (bester {best_score:.2f} %), ohne Fortschritt {no_improve}"
+                  f"/{CONFIG['early_stop_evals'] or '–'}")
             writer.flush()
             if DEVICE.type == 'cuda':
                 torch.cuda.empty_cache()
+            if CONFIG['early_stop_evals'] and no_improve >= CONFIG['early_stop_evals']:
+                print(f"⏹ Stopp nach Auswertung: {no_improve} Auswertungen ohne Fortschritt ≥ "
+                      f"{CONFIG['early_stop_min_delta']} Pp – bester Stand: checkpoint_v5_3_best.pth")
+                stopped = True
         if (step + 1) % CONFIG['save_every'] == 0:
-            save_checkpoint(model, optimizer, scaler, step + 1, {}, f'checkpoint_v5_3_step_{step + 1}.pth')
-    save_checkpoint(model, optimizer, scaler, CONFIG['tune_steps'], {}, 'checkpoint_v5_3_last.pth')
+            save_checkpoint(model, optimizer, scaler, step + 1, {}, f'checkpoint_v5_3_step_{step + 1}.pth',
+                            {'best_score': best_score, 'no_improve': no_improve})
+        if stopped:
+            break
     noise.handle and noise.handle.remove()
-    print(f"🏁 Fertig nach {(time.time() - t0) / 3600:.1f} h")
+    print(f"🏁 Ende bei Schritt {step + 1 if CONFIG['tune_steps'] > start_step else start_step} nach "
+          f"{(time.time() - t0) / 3600:.1f} h")
 
 
 if __name__ == '__main__':
