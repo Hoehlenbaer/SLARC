@@ -11,6 +11,7 @@ Start (Environment `stereo_wsl`, im Ordner mit `checkpoints/`, z. B. `~/jupyter`
 ```
 python ~/SLARC/src_dev/ai/training/FusedHexapodModel_V5_3-Tuning.py
 tensorboard --logdir ./logs        # Model_Progress/Dashboard, Dashboard_TG, Eval_TA/*, Eval_TG/*
+                                   # Eval_*: Stereo, normals_* (Grad), seg_* (%, ohne SegFormer-Korrektur)
 ```
 
 Pfade und Einstellungen stehen oben in `CONFIG` / `V5`. TartanGround: `tartanground_fetch.py`; fehlt

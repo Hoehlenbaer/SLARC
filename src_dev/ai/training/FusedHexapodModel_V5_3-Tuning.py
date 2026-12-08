@@ -3,8 +3,11 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.1 (08.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.2 (08.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.2: Auswertung auch für Normalen (Winkelfehler gegen Normalen aus der GT-Tiefe, auf s4 gemittelt wie im Loss)
+         und Segmentierung (Pixelgenauigkeit, mIoU, IoU FLOOR/STEP gegen die Geometrie-Labels aus der Tiefe, ohne
+         SegFormer-Korrektur) → TensorBoard Eval_TA/*, Eval_TG/*; nicht Teil der Bewertung für best/Stopp.
     1.1: Fortsetzen (CONFIG['resume']: 'auto' = save_dir/checkpoint_v5_3_last.pth, falls vorhanden; Modell,
          Optimizer, Scaler, Schritt, eps, bester Wert) – 'last' wird bei jeder Auswertung geschrieben.
          Stopp nach Auswertung (CONFIG['early_stop_evals']): kein Fortschritt von mindestens
@@ -826,7 +829,14 @@ def eval_set(ds, n, seed=0):
     ds.augment = False
     items = [ds[i] for i in idx]
     ds.augment = aug
-    return [{'left': it['left'], 'right': it['right'], 'disp': it['disp'][0].numpy()} for it in items]
+    out = []
+    for it in items:                                                    # [1.2] Normalen und Seg auf s4
+        n = F.interpolate(it['normals'][None], size=(120, 160), mode='area')[0]
+        nv = F.interpolate(it['normals_valid'][None], size=(120, 160), mode='area')[0, 0] > 0.99
+        out.append({'left': it['left'], 'right': it['right'], 'disp': it['disp'][0].numpy(),
+                    'normals': F.normalize(n, dim=0, eps=1e-6).permute(1, 2, 0).numpy(), 'normals_valid': nv.numpy(),
+                    'seg': it['seg'].numpy()[2::4, 2::4]})
+    return out
 
 
 @torch.no_grad()
@@ -836,12 +846,23 @@ def evaluate(model, items):
         return {}
     model.eval()
     errs, gts, rough = [], [], []
+    angs, seg_p, seg_g = [], [], []                                     # [1.2]
     for b in range(0, len(items), 8):
         part = items[b:b + 8]
         l = torch.stack([p['left'] for p in part]).to(DEVICE)
         r = torch.stack([p['right'] for p in part]).to(DEVICE)
-        d4 = model(l, r, use_normals_for_stereo=True)[0].float().cpu().numpy()[:, 0] * 4.0
+        out = model(l, r, use_normals_for_stereo=True)
+        d4 = out[0].float().cpu().numpy()[:, 0] * 4.0
+        nrm = F.normalize(out[3].float(), dim=1, eps=1e-6).permute(0, 2, 3, 1).cpu().numpy()
+        seg = out[1].float()
+        if seg.shape[-2:] != (120, 160):
+            seg = F.interpolate(seg, size=(120, 160), mode='bilinear', align_corners=False)
+        seg = seg.argmax(1).cpu().numpy()
         for k, p in enumerate(part):
+            nv = p['normals_valid']
+            cos = np.clip((nrm[k] * p['normals']).sum(-1), -1, 1)
+            angs.append(np.degrees(np.arccos(cos))[nv])
+            seg_p.append(seg[k].ravel()); seg_g.append(p['seg'].ravel())
             g = p['disp'][2::4, 2::4]
             xs4 = (np.arange(160) * 4 + 2)[None, :]
             v = (g > 0) & (g < 192) & (xs4 - g >= 0)
@@ -857,6 +878,22 @@ def evaluate(model, items):
         if m.any():
             res[f'bad3_ge{lo}'] = float((ae[m] > 3).mean() * 100)
             res[f'bias_ge{lo}'] = float(e[m].mean())
+    a = np.concatenate(angs)                                            # [1.2] Normalen
+    if a.size:
+        res.update({'normals_mean_deg': float(a.mean()), 'normals_median_deg': float(np.median(a)),
+                    'normals_lt11': float((a < 11.25).mean() * 100), 'normals_lt22': float((a < 22.5).mean() * 100)})
+    sp, sg = np.concatenate(seg_p), np.concatenate(seg_g)               # [1.2] Segmentierung
+    ious = {}
+    for c, name in enumerate(SEG_CLASS_NAMES):
+        inter, union = np.sum((sp == c) & (sg == c)), np.sum((sp == c) | (sg == c))
+        if np.sum(sg == c) > 0:
+            ious[name] = inter / max(union, 1)
+    res['seg_acc'] = float((sp == sg).mean() * 100)
+    if ious:
+        res['seg_miou'] = float(np.mean(list(ious.values())) * 100)
+    for name in ('WALKABLE', 'STEP'):
+        if name in ious:
+            res[f'seg_iou_{name.lower()}'] = float(ious[name] * 100)
     model.train()
     model.backbone.eval()
     return res
