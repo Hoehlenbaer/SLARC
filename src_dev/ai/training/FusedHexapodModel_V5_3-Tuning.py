@@ -3,7 +3,12 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.0 (08.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.1 (08.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+
+    1.1: Fortsetzen (CONFIG['resume']: 'auto' = save_dir/checkpoint_v5_3_last.pth, falls vorhanden; Modell,
+         Optimizer, Scaler, Schritt, eps, bester Wert) – 'last' wird bei jeder Auswertung geschrieben.
+         Stopp nach Auswertung (CONFIG['early_stop_evals']): kein Fortschritt von mindestens
+         early_stop_min_delta Prozentpunkten bad3 (Mittel TA/TG) über so viele Auswertungen → Ende.
 
 Eigene Datei; das Trainingsskript FusedHexapodModel_V5_2-Phase-1.py bleibt unverändert. Grundlage: dessen Loss,
 Datensätze, Dashboard und Trainingsschleife; das Modell kommt aus deploy_v5/fused_hexapod_v5.py (dieselbe Definition
@@ -88,6 +93,9 @@ CONFIG = {
     'lr': 1e-4, 'warmup_steps': 300, 'tune_steps': 12000,
     'lr_mult': {'backbone': 0.05, 'stereo': 1.0, 'hourglass': 2.0, 'other': 0.2},
     'eval_every': 500, 'eval_pairs': 64, 'save_every': 1000,
+    'resume': 'auto',                 # [1.1] 'auto', Pfad oder None (immer neu ab init_checkpoint)
+    'early_stop_evals': 4,            # [1.1] 0 = aus; 4 Auswertungen = 2000 Schritte ohne Fortschritt
+    'early_stop_min_delta': 0.1,      # [1.1] Prozentpunkte bad3
     # Daten
     'tartan_root': f'{HOME}/datasets/TartanAir', 'tartan_eval_root': f'{HOME}/datasets/TartanAir_eval',
     'coco_root': f'{HOME}/datasets/coco',
@@ -971,13 +979,29 @@ def visualize(model, step, writer, static_batches, stereo_key='tartan', tag='Mod
 
 
 # %% Checkpoints
-def save_checkpoint(model, optimizer, scaler, step, metrics, filename):
+def save_checkpoint(model, optimizer, scaler, step, metrics, filename, state=None):
     path = os.path.join(CONFIG['save_dir'], filename)
+    tmp = path + '.tmp'
     torch.save({'model_state_dict': model.state_dict(), 'optimizer_state_dict': optimizer.state_dict(),
                 'scaler_state_dict': scaler.state_dict(), 'global_step': step, 'metrics': metrics,
+                'train_state': state or {},                                    # [1.1] best_score, no_improve
                 'v5_config': {**V5, 'feat_norm_eps': model.stereo_head.feat_norm_eps},
-                'tuning_config': {k: v for k, v in CONFIG.items()}}, path)
+                'tuning_config': {k: v for k, v in CONFIG.items()}}, tmp)
+    os.replace(tmp, path)                                    # [1.1] kein halber Checkpoint bei Abbruch
     print(f"  💾 {path}")
+
+
+def resume_path():
+    """[1.1] Checkpoint zum Fortsetzen oder None."""
+    r = CONFIG.get('resume')
+    if not r:
+        return None
+    if r == 'auto':
+        p = os.path.join(CONFIG['save_dir'], 'checkpoint_v5_3_last.pth')
+        return p if os.path.exists(p) else None
+    if not os.path.exists(r):
+        sys.exit(f"resume: {r} nicht gefunden")
+    return r
 
 
 # %% Training
@@ -1009,7 +1033,23 @@ def main():
     for g in optimizer.param_groups:
         g['initial_lr'] = g['lr']
     scaler = torch.amp.GradScaler('cuda', enabled=DEVICE.type == 'cuda')
-    writer = SummaryWriter(log_dir=CONFIG['log_dir'])
+    start_step, best_score, no_improve = 0, float('inf'), 0
+    rp = resume_path()                                               # [1.1]
+    if rp:
+        ck = torch.load(rp, map_location=DEVICE, weights_only=False)
+        model.load_state_dict(ck['model_state_dict'])
+        model.stereo_head.feat_norm_eps = float(ck['v5_config']['feat_norm_eps'])
+        optimizer.load_state_dict(ck['optimizer_state_dict'])
+        for g in optimizer.param_groups:
+            g['initial_lr'] = CONFIG['lr'] * CONFIG['lr_mult'][g['name']]
+        scaler.load_state_dict(ck['scaler_state_dict'])
+        start_step = int(ck['global_step'])
+        ts = ck.get('train_state', {})
+        best_score, no_improve = ts.get('best_score', float('inf')), ts.get('no_improve', 0)
+        print(f"   ↻ Fortsetzen: {rp}, Schritt {start_step}, eps {model.stereo_head.feat_norm_eps:.4f}, "
+              f"bester Wert {best_score:.2f} %, ohne Fortschritt {no_improve}")
+        del ck
+    writer = SummaryWriter(log_dir=CONFIG['log_dir'], purge_step=start_step or None)
 
     def pick(ds, name):
         for i, s in enumerate(ds.samples):
@@ -1024,8 +1064,17 @@ def main():
     if len(tg_hold):
         static['tg'] = hexapod_collate([tg_hold[len(tg_hold) // 2]])
 
+    if not rp:
+        baseline(model, eval_sets, writer, static, teacher, tartan)
+
+    print(f"④ Training ab Schritt {start_step}")
+    _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_sets, tartan_iter, tg_iter,
+           coco_iter, noise, start_step, best_score, no_improve)
+
+
+def baseline(model, eval_sets, writer, static, teacher, tartan):
+    """Ausgangswerte = Lauf B; danach eps [T10]."""
     print("③ Ausgangswerte (Lauf B, ohne Gate, Hourglass neutral, eps 1e-4)")
-    best_score = float('inf')
     for k, items in eval_sets.items():
         r = evaluate(model, items)
         print(f"   {k}: " + ", ".join(f"{a} {b:.3f}" for a, b in r.items()))
@@ -1043,12 +1092,15 @@ def main():
         model.stereo_head.feat_norm_eps = eps
         print(f"   [T10] feat_norm_eps = {eps:.4f} (vorher 1e-4)")
 
-    print("④ Training")
+
+def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_sets, tartan_iter, tg_iter,
+           coco_iter, noise, start_step, best_score, no_improve):
     model.train()
     model.backbone.eval()                                        # BN eingefroren wie in V5_2
     acc = CONFIG['ACCUMULATION_STEPS']
     t0 = time.time()
-    for step in range(CONFIG['tune_steps']):
+    stopped = False
+    for step in range(start_step, CONFIG['tune_steps']):
         f = lr_factor(step)
         for g in optimizer.param_groups:
             g['lr'] = g['initial_lr'] * f
@@ -1095,7 +1147,7 @@ def main():
             print(f"   step {step}/{CONFIG['tune_steps']}  S {logs.get('Loss_Raw/stereo', 0):.3f}  "
                   f"dist {logs.get('Loss_Raw/stereo_dist', 0):.3f}  Y {logs.get('Loss_Raw/yolo', 0):.2f}  "
                   f"bad3 {logs.get('Metrics/Stereo_Bad_3px_Ratio', 0) * 100:.1f}%  "
-                  f"lr×{f:.3f}  {(time.time() - t0) / (step + 1):.1f} s/step", flush=True)
+                  f"lr×{f:.3f}  {(time.time() - t0) / (step + 1 - start_step):.1f} s/step", flush=True)
         if (step + 1) % CONFIG['eval_every'] == 0 or step + 1 == CONFIG['tune_steps']:
             res = {k: evaluate(model, items) for k, items in eval_sets.items()}
             for k, r in res.items():
@@ -1106,17 +1158,31 @@ def main():
             visualize(model, step + 1, writer, static, 'tartan', 'Model_Progress/Dashboard', teacher)
             if 'tg' in static:
                 visualize(model, step + 1, writer, static, 'tg', 'Model_Progress/Dashboard_TG', teacher)
+            no_improve = 0 if score < best_score - CONFIG['early_stop_min_delta'] else no_improve + 1   # [1.1]
             if score < best_score:
                 best_score = score
                 save_checkpoint(model, optimizer, scaler, step + 1, res, 'checkpoint_v5_3_best.pth')
+            state = {'best_score': best_score, 'no_improve': no_improve}
+            save_checkpoint(model, optimizer, scaler, step + 1, res, 'checkpoint_v5_3_last.pth', state)
+            writer.add_scalar('Eval/score_bad3_mean', score, step + 1)
+            writer.add_scalar('Eval/no_improve', no_improve, step + 1)
+            print(f"   Bewertung {score:.2f} % (bester {best_score:.2f} %), ohne Fortschritt {no_improve}"
+                  f"/{CONFIG['early_stop_evals'] or '–'}")
             writer.flush()
             if DEVICE.type == 'cuda':
                 torch.cuda.empty_cache()
+            if CONFIG['early_stop_evals'] and no_improve >= CONFIG['early_stop_evals']:
+                print(f"⏹ Stopp nach Auswertung: {no_improve} Auswertungen ohne Fortschritt ≥ "
+                      f"{CONFIG['early_stop_min_delta']} Pp – bester Stand: checkpoint_v5_3_best.pth")
+                stopped = True
         if (step + 1) % CONFIG['save_every'] == 0:
-            save_checkpoint(model, optimizer, scaler, step + 1, {}, f'checkpoint_v5_3_step_{step + 1}.pth')
-    save_checkpoint(model, optimizer, scaler, CONFIG['tune_steps'], {}, 'checkpoint_v5_3_last.pth')
+            save_checkpoint(model, optimizer, scaler, step + 1, {}, f'checkpoint_v5_3_step_{step + 1}.pth',
+                            {'best_score': best_score, 'no_improve': no_improve})
+        if stopped:
+            break
     noise.handle and noise.handle.remove()
-    print(f"🏁 Fertig nach {(time.time() - t0) / 3600:.1f} h")
+    print(f"🏁 Ende bei Schritt {step + 1 if CONFIG['tune_steps'] > start_step else start_step} nach "
+          f"{(time.time() - t0) / 3600:.1f} h")
 
 
 if __name__ == '__main__':

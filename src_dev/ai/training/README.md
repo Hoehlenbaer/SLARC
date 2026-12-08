@@ -23,3 +23,14 @@ cd ~/SLARC/src_dev/ai/deploy_v5
 python step1_export_onnx.py --checkpoints ~/jupyter/checkpoints_v5_3/checkpoint_v5_3_best.pth \
     --out ~/slarc_models/V5.3 --split-det
 ```
+
+Fortsetzen und Ende (1.1):
+
+- Nach jeder Auswertung (alle `eval_every` Schritte) wird `checkpoint_v5_3_last.pth` geschrieben. Mit
+  `CONFIG['resume'] = 'auto'` (Voreinstellung) setzt ein erneuter Start dort fort – Modell, Optimizer, Schritt,
+  eps und bester Wert. Für einen frischen Lauf `save_dir` ändern oder `resume = None`.
+- Verlängern: `tune_steps` erhöhen und neu starten. Die Cosinus-Kurve wird dabei über die neue Länge gerechnet,
+  die Lernrate steigt also beim Fortsetzen wieder etwas an.
+- Stopp nach Auswertung: ohne Fortschritt von mindestens `early_stop_min_delta` Prozentpunkten bad3 (Mittel
+  TartanAir_eval / TartanGround-Holdout) über `early_stop_evals` Auswertungen endet der Lauf; `best` ist der Stand.
+  TensorBoard: `Eval/score_bad3_mean`, `Eval/no_improve`.
