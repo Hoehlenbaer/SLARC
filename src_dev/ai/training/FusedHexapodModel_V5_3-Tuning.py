@@ -3,8 +3,14 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.2 (08.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.3 (08.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.3: SegFormer darf bei STEP mitreden: ADE 59 stairway / 121 step → STEP (fehlten), 96 escalator → OBSTACLE
+         (war STEP); neue Regel 5: SegFormer STEP und Geometrie WALKABLE/WALL/OBSTACLE und Tiefe < 5 m → STEP.
+         Auswertung Seg zusätzlich gegen die fusionierten Labels (segT_*), einmal beim Start mit SegFormer erzeugt.
+         Stereo-Prüfung: Pixel ohne möglichen Partner (x − d < 0, linker Rand) aus Stereo- und Verteilungs-Loss
+         genommen (wie in der Auswertung); Kostenvolumen im Training mit impl='factored' (exakt gleich, schneller,
+         weniger Speicher – geprüft: Ausgabe 7e-7, Gradienten ≤ 2e-4 Abweichung).
     1.2: Auswertung auch für Normalen (Winkelfehler gegen Normalen aus der GT-Tiefe, auf s4 gemittelt wie im Loss)
          und Segmentierung (Pixelgenauigkeit, mIoU, IoU FLOOR/STEP gegen die Geometrie-Labels aus der Tiefe, ohne
          SegFormer-Korrektur) → TensorBoard Eval_TA/*, Eval_TG/*; nicht Teil der Bewertung für best/Stopp.
@@ -238,6 +244,7 @@ def stereo_sample(img_l, img_r, depth, fx, fB, augment=True):
         'normals': torch.from_numpy(normals).float(),
         'normals_valid': torch.from_numpy(normals_valid.astype(np.float32)).unsqueeze(0),
         'det': None, 'zoom': s,
+        'near5': torch.from_numpy((depth > 1e-4) & (depth < 5.0)),     # [1.3] für Regel 5
     }
 
 
@@ -390,13 +397,13 @@ class CocoDS(Dataset):
                 det = torch.from_numpy(b)
         return {'left': torch.from_numpy((gray - GRAY_MEAN) / GRAY_STD).unsqueeze(0), 'right': None,
                 'teacher': (rgb - IMAGENET_MEAN) / IMAGENET_STD, 'disp': None, 'seg': None, 'normals': None,
-                'normals_valid': None, 'det': det, 'src': 'coco'}
+                'normals_valid': None, 'det': det, 'src': 'coco', 'near5': None}
 
 
 def hexapod_collate(batch):
     out = {'left': torch.stack([b['left'] for b in batch]),
            'teacher': torch.stack([b['teacher'] for b in batch])}
-    for k in ('right', 'disp', 'seg', 'normals', 'normals_valid'):
+    for k in ('right', 'disp', 'seg', 'normals', 'normals_valid', 'near5'):
         out[k] = torch.stack([b[k] for b in batch]) if batch[0][k] is not None else None
     out['det'] = [b['det'] for b in batch] if batch[0]['det'] is not None else None
     return out
@@ -422,19 +429,19 @@ ade_to_seg6_map[255] = 255
 ade_to_seg6_map[5] = 255
 for idx in [3, 6, 28, 52]:
     ade_to_seg6_map[idx] = 0
-for idx in [53, 96]:
+for idx in [53, 59, 121]:                     # [1.3] stairs, stairway, step (vorher 53, 96 – 59/121 fehlten)
     ade_to_seg6_map[idx] = 1
 for idx in [0, 1, 8, 14, 25, 32]:
     ade_to_seg6_map[idx] = 2
-for idx in [12, 15, 19, 20, 21, 23, 63, 64, 97, 116, 4, 7, 10, 24, 38, 42, 43, 68, 89, 115]:
-    ade_to_seg6_map[idx] = 3
+for idx in [12, 15, 19, 20, 21, 23, 63, 64, 97, 116, 4, 7, 10, 24, 38, 42, 43, 68, 89, 115, 96]:
+    ade_to_seg6_map[idx] = 3                  # [1.3] 96 escalator → OBSTACLE (SLARC steigt keine Rolltreppe)
 for idx in [2, 16]:
     ade_to_seg6_map[idx] = 4
 for idx in [9, 13, 29, 46, 110]:
     ade_to_seg6_map[idx] = 5
 
 
-def fuse_seg_teacher_gpu(teacher_model, geo_seg, teacher_input):
+def fuse_seg_teacher_gpu(teacher_model, geo_seg, teacher_input, near=None):
     if geo_seg is None or teacher_input is None or teacher_model is None:
         return geo_seg
     amap = ade_to_seg6_map.to(geo_seg.device)
@@ -451,6 +458,9 @@ def fuse_seg_teacher_gpu(teacher_model, geo_seg, teacher_input):
         m[mapped & (t == 4)] = 4
         hole = (geo_seg == 4) & mapped & (t < 4)
         m[hole] = t[hole]
+        if near is not None:                  # [1.3] Regel 5: ganze Treppe, nur in Reichweite und auf Geometrie
+            stair = (t == 1) & ((geo_seg == 0) | (geo_seg == 2) | (geo_seg == 3)) & near.bool()
+            m[stair] = 1
         return m
 
 
@@ -596,11 +606,18 @@ class V53HexapodLoss(nn.Module):
             w = torch.where((gt_full >= lo) & (gt_full < hi), torch.full_like(gt_full, wt), w)
         return w
 
+    @staticmethod
+    def reachable(gt, scale):
+        """[1.3] Pixel, deren Partner im rechten Bild liegen kann: x_voll − d_voll ≥ 0."""
+        W = gt.shape[-1]
+        x_full = (torch.arange(W, device=gt.device, dtype=gt.dtype) + 0.5) / scale
+        return (x_full.view(1, 1, 1, W) - gt / scale) >= 0
+
     def distribution_loss(self, prob, gt_full):
         """[T3] Kreuzentropie gegen zwei Nachbarstufen (linear geteilt) auf s8; gt_full in Vollbild-px."""
         g = F.interpolate(gt_full, size=prob.shape[-2:], mode='nearest') / 8.0
         D = prob.shape[1]
-        m = (g > 0) & (g <= D - 1)
+        m = (g > 0) & (g <= D - 1) & self.reachable(g, 1.0 / 8.0)          # [1.3]
         if m.sum() == 0:
             return None
         lo = torch.clamp(g.floor(), 0, D - 1)
@@ -615,7 +632,7 @@ class V53HexapodLoss(nn.Module):
         gt_full = gt_disp_full if gt_disp_full.dim() == 4 else gt_disp_full.unsqueeze(1)
         scale = disp_pred.shape[-1] / gt_full.shape[-1]
         gt = F.interpolate(gt_full, size=disp_pred.shape[-2:], mode='nearest') * scale
-        mask = (gt > 0) & (gt < self.cfg['max_disp_pixel'] * scale)
+        mask = (gt > 0) & (gt < self.cfg['max_disp_pixel'] * scale) & self.reachable(gt, scale)   # [1.3]
         if mask.sum() == 0:
             return None
         w = self.bin_weight(gt / scale)                                        # [T4] Gewicht je Bereich
@@ -747,6 +764,7 @@ def build_model():
     if len(missing) != len(new):
         print(f"   ⚠️ fehlend außer Hourglass: {[k for k in missing if k not in new][:5]}")
     print(f"   Hourglass neu: {len(new)} Tensoren (startet neutral)")
+    model.stereo_head.impl = 'factored'                                 # [1.3] exakt wie slices, schneller
     return model.to(DEVICE)
 
 
@@ -821,7 +839,7 @@ def lap4(a):
     return out
 
 
-def eval_set(ds, n, seed=0):
+def eval_set(ds, n, seed=0, teacher=None):
     if ds is None or len(ds) == 0:
         return []
     idx = np.linspace(0, len(ds) - 1, min(n, len(ds))).astype(int)
@@ -836,6 +854,10 @@ def eval_set(ds, n, seed=0):
         out.append({'left': it['left'], 'right': it['right'], 'disp': it['disp'][0].numpy(),
                     'normals': F.normalize(n, dim=0, eps=1e-6).permute(1, 2, 0).numpy(), 'normals_valid': nv.numpy(),
                     'seg': it['seg'].numpy()[2::4, 2::4]})
+        if teacher is not None:                                         # [1.3] fusionierte Labels einmal erzeugen
+            fused = fuse_seg_teacher_gpu(teacher, it['seg'][None].to(DEVICE), it['teacher'][None].to(DEVICE),
+                                         it['near5'][None].to(DEVICE))
+            out[-1]['segT'] = fused[0].cpu().numpy()[2::4, 2::4]
     return out
 
 
@@ -846,7 +868,7 @@ def evaluate(model, items):
         return {}
     model.eval()
     errs, gts, rough = [], [], []
-    angs, seg_p, seg_g = [], [], []                                     # [1.2]
+    angs, seg_p, seg_g, seg_t = [], [], [], []                          # [1.2] [1.3]
     for b in range(0, len(items), 8):
         part = items[b:b + 8]
         l = torch.stack([p['left'] for p in part]).to(DEVICE)
@@ -863,6 +885,8 @@ def evaluate(model, items):
             cos = np.clip((nrm[k] * p['normals']).sum(-1), -1, 1)
             angs.append(np.degrees(np.arccos(cos))[nv])
             seg_p.append(seg[k].ravel()); seg_g.append(p['seg'].ravel())
+            if 'segT' in p:
+                seg_t.append(p['segT'].ravel())
             g = p['disp'][2::4, 2::4]
             xs4 = (np.arange(160) * 4 + 2)[None, :]
             v = (g > 0) & (g < 192) & (xs4 - g >= 0)
@@ -882,18 +906,23 @@ def evaluate(model, items):
     if a.size:
         res.update({'normals_mean_deg': float(a.mean()), 'normals_median_deg': float(np.median(a)),
                     'normals_lt11': float((a < 11.25).mean() * 100), 'normals_lt22': float((a < 22.5).mean() * 100)})
-    sp, sg = np.concatenate(seg_p), np.concatenate(seg_g)               # [1.2] Segmentierung
-    ious = {}
-    for c, name in enumerate(SEG_CLASS_NAMES):
-        inter, union = np.sum((sp == c) & (sg == c)), np.sum((sp == c) | (sg == c))
-        if np.sum(sg == c) > 0:
-            ious[name] = inter / max(union, 1)
-    res['seg_acc'] = float((sp == sg).mean() * 100)
-    if ious:
-        res['seg_miou'] = float(np.mean(list(ious.values())) * 100)
-    for name in ('WALKABLE', 'STEP'):
-        if name in ious:
-            res[f'seg_iou_{name.lower()}'] = float(ious[name] * 100)
+    sp = np.concatenate(seg_p)                                          # [1.2] Segmentierung
+    for tag, labels in (('seg', seg_g), ('segT', seg_t)):               # [1.3] segT: mit SegFormer fusioniert
+        if not labels:
+            continue
+        sg = np.concatenate(labels)
+        keep = sg != 255
+        pp, gg = sp[keep], sg[keep]
+        ious = {}
+        for c, name in enumerate(SEG_CLASS_NAMES):
+            if np.sum(gg == c) > 0:
+                ious[name] = np.sum((pp == c) & (gg == c)) / max(np.sum((pp == c) | (gg == c)), 1)
+        res[f'{tag}_acc'] = float((pp == gg).mean() * 100)
+        if ious:
+            res[f'{tag}_miou'] = float(np.mean(list(ious.values())) * 100)
+        for name in ('WALKABLE', 'STEP'):
+            if name in ious:
+                res[f'{tag}_iou_{name.lower()}'] = float(ious[name] * 100)
     model.train()
     model.backbone.eval()
     return res
@@ -964,7 +993,8 @@ def visualize(model, step, writer, static_batches, stereo_key='tartan', tag='Mod
             show(axes[1, 4], t_gray, "Normals Overlay", cmap='gray')
             axes[1, 4].imshow(p_norm_vis, alpha=0.5)
             show(axes[2, 0], t_rgb, "Teacher RGB")
-            merged = fuse_seg_teacher_gpu(teacher_model, t_batch['seg'].to(DEVICE), t_batch['teacher'].to(DEVICE))
+            merged = fuse_seg_teacher_gpu(teacher_model, t_batch['seg'].to(DEVICE), t_batch['teacher'].to(DEVICE),
+                                          t_batch['near5'].to(DEVICE))
             gt_s = merged[0].cpu().numpy()
             show(axes[2, 1], cv2.resize(SEG_COLORS[np.where(gt_s == 255, 5, gt_s)], (TW, TH),
                                         interpolation=cv2.INTER_NEAREST), "GT Seg (merged)")
@@ -1058,13 +1088,14 @@ def main():
     coco_iter = infinite_loader(mk(coco))
     if tg_iter is None:
         print("   ⚠️ kein TartanGround – nur TartanAir")
-    eval_sets = {'TA': eval_set(ta_eval, CONFIG['eval_pairs']), 'TG': eval_set(tg_hold, CONFIG['eval_pairs'])}
+    teacher = load_seg_teacher()                                     # [1.3] vor den Auswertungssätzen
+    eval_sets = {'TA': eval_set(ta_eval, CONFIG['eval_pairs'], teacher=teacher),
+                 'TG': eval_set(tg_hold, CONFIG['eval_pairs'], teacher=teacher)}
     print(f"   Auswertung: TartanAir_eval {len(eval_sets['TA'])}, TartanGround-Holdout {len(eval_sets['TG'])} Paare")
 
     print("② Modell")
     model = build_model()
     noise = AlignerNoise(model, CONFIG['aligner_noise_prob'])
-    teacher = load_seg_teacher()
     criterion = V53HexapodLoss(CONFIG).to(DEVICE)
     optimizer = torch.optim.AdamW(param_groups(model), weight_decay=1e-4)
     for g in optimizer.param_groups:
@@ -1147,7 +1178,8 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
             use_tg = tg_iter is not None and random.random() < CONFIG['tg_ratio']
             batch = next(tg_iter if use_tg else tartan_iter)
             l, r = batch['left'].to(DEVICE), batch['right'].to(DEVICE)
-            merged = fuse_seg_teacher_gpu(teacher, batch['seg'].to(DEVICE), batch['teacher'].to(DEVICE))
+            merged = fuse_seg_teacher_gpu(teacher, batch['seg'].to(DEVICE), batch['teacher'].to(DEVICE),
+                                          batch['near5'].to(DEVICE))
             targets = {'disp': batch['disp'].to(DEVICE), 'normals': batch['normals'].to(DEVICE),
                        'normals_valid': batch['normals_valid'].to(DEVICE), 'seg': merged, 'det': None}
             with torch.amp.autocast('cuda', enabled=DEVICE.type == 'cuda', dtype=torch.float16):
