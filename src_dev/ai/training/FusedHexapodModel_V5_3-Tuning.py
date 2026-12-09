@@ -3,8 +3,15 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.4 (09.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.5 (09.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.5: Nach dem Probelauf 09.12.2026 (500 Schritte: EPE TA 3,58 → 1,97, aber bad3 ≥32 21,6 → 31,6 %):
+         CONFIG['eval_only'] – nur Ausgangswerte, ohne Training; bei feat_norm_eps 'auto' zusätzlich Auswertung
+         und Dashboards mit dem neuen eps (Eval_TA_eps/*, Model_Progress/Dashboard_eps …), um den Einfluss von
+         eps vom Training zu trennen. Ausgangswert (Lauf B, eps 1e-4) ist Referenz für 'best'
+         (CONFIG['best_from_baseline']). Auswertung 128 statt 64 Paare. Normalen-Auswertung getrennt nach
+         Ausrichtung der GT-Normale (Boden / Wand / Decke). Normalen-Kopf eigene Lernratengruppe mit Faktor 1,0
+         (vorher 0,2 in 'other'); Fortsetzen aus Checkpoints ≤ 1.4 lädt den Optimizer dann neu.
     1.4: Worker je Datenquelle (CONFIG['workers'], Standard TartanGround 6 / TartanAir 2 / COCO 3) und
          prefetch_factor – Probelauf 09.12.2026: GPU im Mittel ≈ 57 %, Worker nicht ausgelastet, teils im
          I/O-Warten (H: über /mnt). num_workers gilt weiter, wenn 'workers' fehlt.
@@ -104,8 +111,10 @@ CONFIG = {
     'save_dir': './checkpoints_v5_3', 'log_dir': './logs/ver_5-3_tuning',
     # T12 Lernrate
     'lr': 1e-4, 'warmup_steps': 300, 'tune_steps': 12000,
-    'lr_mult': {'backbone': 0.05, 'stereo': 1.0, 'hourglass': 2.0, 'other': 0.2},
-    'eval_every': 500, 'eval_pairs': 64, 'save_every': 1000,
+    'lr_mult': {'backbone': 0.05, 'stereo': 1.0, 'hourglass': 2.0, 'normals': 1.0, 'other': 0.2},   # [1.5] normals
+    'eval_every': 500, 'eval_pairs': 128, 'save_every': 1000,                                         # [1.5] 64 → 128
+    'eval_only': False,               # [1.5] nur Ausgangswerte (Lauf B, eps 1e-4 und eps 'auto'), kein Training
+    'best_from_baseline': True,       # [1.5] 'best' erst, wenn besser als Lauf B
     'resume': 'auto',                 # [1.1] 'auto', Pfad oder None (immer neu ab init_checkpoint)
     'early_stop_evals': 4,            # [1.1] 0 = aus; 4 Auswertungen = 2000 Schritte ohne Fortschritt
     'early_stop_min_delta': 0.1,      # [1.1] Prozentpunkte bad3
@@ -814,7 +823,7 @@ class AlignerNoise:
 def param_groups(model):
     """[T12] Lernraten je Teil: Backbone langsam, Stereo voll, Hourglass schneller, Rest gebremst."""
     m = CONFIG['lr_mult']
-    groups = {'backbone': [], 'stereo': [], 'hourglass': [], 'other': []}
+    groups = {'backbone': [], 'stereo': [], 'hourglass': [], 'normals': [], 'other': []}
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
@@ -824,6 +833,8 @@ def param_groups(model):
             groups['hourglass'].append(p)
         elif name.startswith(('stereo_head.', 'geo_stem.')):
             groups['stereo'].append(p)
+        elif name.startswith('normals_head.') and 'normals' in m:          # [1.5]
+            groups['normals'].append(p)
         else:
             groups['other'].append(p)
     return [{'params': v, 'lr': CONFIG['lr'] * m[k], 'name': k} for k, v in groups.items() if v]
@@ -873,6 +884,7 @@ def evaluate(model, items):
     model.eval()
     errs, gts, rough = [], [], []
     angs, seg_p, seg_g, seg_t = [], [], [], []                          # [1.2] [1.3]
+    gny = []                                                            # [1.5] y-Anteil der GT-Normale
     for b in range(0, len(items), 8):
         part = items[b:b + 8]
         l = torch.stack([p['left'] for p in part]).to(DEVICE)
@@ -888,6 +900,7 @@ def evaluate(model, items):
             nv = p['normals_valid']
             cos = np.clip((nrm[k] * p['normals']).sum(-1), -1, 1)
             angs.append(np.degrees(np.arccos(cos))[nv])
+            gny.append(p['normals'][..., 1][nv])
             seg_p.append(seg[k].ravel()); seg_g.append(p['seg'].ravel())
             if 'segT' in p:
                 seg_t.append(p['segT'].ravel())
@@ -910,6 +923,12 @@ def evaluate(model, items):
     if a.size:
         res.update({'normals_mean_deg': float(a.mean()), 'normals_median_deg': float(np.median(a)),
                     'normals_lt11': float((a < 11.25).mean() * 100), 'normals_lt22': float((a < 22.5).mean() * 100)})
+        ny = np.concatenate(gny)                                        # [1.5] Boden ny > 0 (Tiefe nimmt nach unten ab)
+        for tag, m in (('floor', ny > 0.8), ('wall', np.abs(ny) < 0.3), ('ceil', ny < -0.8)):
+            if m.sum() > 100:
+                res[f'normals_{tag}_deg'] = float(a[m].mean())
+                res[f'normals_{tag}_lt11'] = float((a[m] < 11.25).mean() * 100)
+                res[f'normals_{tag}_share'] = float(m.mean() * 100)
     sp = np.concatenate(seg_p)                                          # [1.2] Segmentierung
     for tag, labels in (('seg', seg_g), ('segT', seg_t)):               # [1.3] segT: mit SegFormer fusioniert
         if not labels:
@@ -1109,12 +1128,15 @@ def main():
         g['initial_lr'] = g['lr']
     scaler = torch.amp.GradScaler('cuda', enabled=DEVICE.type == 'cuda')
     start_step, best_score, no_improve = 0, float('inf'), 0
-    rp = resume_path()                                               # [1.1]
+    rp = None if CONFIG['eval_only'] else resume_path()              # [1.1] [1.5]
     if rp:
         ck = torch.load(rp, map_location=DEVICE, weights_only=False)
         model.load_state_dict(ck['model_state_dict'])
         model.stereo_head.feat_norm_eps = float(ck['v5_config']['feat_norm_eps'])
-        optimizer.load_state_dict(ck['optimizer_state_dict'])
+        try:
+            optimizer.load_state_dict(ck['optimizer_state_dict'])
+        except ValueError:                                           # [1.5] andere Gruppen (≤ 1.4 ohne 'normals')
+            print("   ⚠️ Optimizer-Zustand passt nicht zu den Lernratengruppen – Optimizer startet neu")
         for g in optimizer.param_groups:
             g['initial_lr'] = CONFIG['lr'] * CONFIG['lr_mult'][g['name']]
         scaler.load_state_dict(ck['scaler_state_dict'])
@@ -1140,7 +1162,14 @@ def main():
         static['tg'] = hexapod_collate([tg_hold[len(tg_hold) // 2]])
 
     if not rp:
-        baseline(model, eval_sets, writer, static, teacher, tartan)
+        base = baseline(model, eval_sets, writer, static, teacher, tartan)
+        if CONFIG['eval_only']:                                      # [1.5]
+            writer.close()
+            print("🏁 Nur Auswertung (eval_only) – kein Training")
+            return
+        if CONFIG['best_from_baseline'] and np.isfinite(base):     # [1.5]
+            best_score = base
+            print(f"   Referenz für 'best': Lauf B {base:.2f} %")
 
     print(f"④ Training ab Schritt {start_step}")
     _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_sets, tartan_iter, tg_iter,
@@ -1149,12 +1178,8 @@ def main():
 
 def baseline(model, eval_sets, writer, static, teacher, tartan):
     """Ausgangswerte = Lauf B; danach eps [T10]."""
-    print("③ Ausgangswerte (Lauf B, ohne Gate, Hourglass neutral, eps 1e-4)")
-    for k, items in eval_sets.items():
-        r = evaluate(model, items)
-        print(f"   {k}: " + ", ".join(f"{a} {b:.3f}" for a, b in r.items()))
-        for a, b in r.items():
-            writer.add_scalar(f'Eval_{k}/{a}', b, 0)
+    print(f"③ Ausgangswerte (Lauf B, ohne Gate, Hourglass neutral, eps {model.stereo_head.feat_norm_eps:g})")
+    base = eval_log(model, eval_sets, writer, '')
     visualize(model, 0, writer, static, 'tartan', 'Model_Progress/Dashboard', teacher)
     if 'tg' in static:
         visualize(model, 0, writer, static, 'tg', 'Model_Progress/Dashboard_TG', teacher)
@@ -1166,6 +1191,27 @@ def baseline(model, eval_sets, writer, static, teacher, tartan):
         tartan.augment = aug
         model.stereo_head.feat_norm_eps = eps
         print(f"   [T10] feat_norm_eps = {eps:.4f} (vorher 1e-4)")
+        print(f"   Ausgangswerte mit eps {eps:.4f}, ohne Training [1.5]")
+        eval_log(model, eval_sets, writer, '_eps')
+        visualize(model, 0, writer, static, 'tartan', 'Model_Progress/Dashboard_eps', teacher)
+        if 'tg' in static:
+            visualize(model, 0, writer, static, 'tg', 'Model_Progress/Dashboard_TG_eps', teacher)
+    return base
+
+
+def eval_log(model, eval_sets, writer, suffix):
+    """[1.5] Auswertung bei Schritt 0 ausgeben und loggen (Eval_TA{suffix}/…); Rückgabe: Mittel bad3."""
+    res = {}
+    for k, items in eval_sets.items():
+        r = evaluate(model, items)
+        res[k] = r
+        print(f"   {k}: " + ", ".join(f"{a} {b:.3f}" for a, b in r.items()))
+        for a, b in r.items():
+            writer.add_scalar(f'Eval_{k}{suffix}/{a}', b, 0)
+    vals = [r['bad3'] for r in res.values() if r]
+    score = float(np.mean(vals)) if vals else float('nan')
+    print(f"   Bewertung {score:.2f} %")
+    return score
 
 
 def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_sets, tartan_iter, tg_iter,
