@@ -3,8 +3,11 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.3 (08.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.4 (09.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.4: Worker je Datenquelle (CONFIG['workers'], Standard TartanGround 6 / TartanAir 2 / COCO 3) und
+         prefetch_factor – Probelauf 09.12.2026: GPU im Mittel ≈ 57 %, Worker nicht ausgelastet, teils im
+         I/O-Warten (H: über /mnt). num_workers gilt weiter, wenn 'workers' fehlt.
     1.3: SegFormer darf bei STEP mitreden: ADE 59 stairway / 121 step → STEP (fehlten), 96 escalator → OBSTACLE
          (war STEP); neue Regel 5: SegFormer STEP und Geometrie WALKABLE/WALL/OBSTACLE und Tiefe < 5 m → STEP.
          Auswertung Seg zusätzlich gegen die fusionierten Labels (segT_*), einmal beim Start mit SegFormer erzeugt.
@@ -95,6 +98,7 @@ CONFIG = {
     'num_det_classes': 41, 'num_seg_classes': 6,
     'max_disp_pixel': 192, 'backbone_stride': 4, 'internal_disp_steps': 24,
     'batch_size': 8, 'ACCUMULATION_STEPS': 12, 'num_workers': 3,
+    'workers': {'tartan': 2, 'tg': 6, 'coco': 3}, 'prefetch_factor': 4,     # [1.4]
     # T1 Start
     'init_checkpoint': './checkpoints/checkpoint_v5_0_swa_prefold.pth',
     'save_dir': './checkpoints_v5_3', 'log_dir': './logs/ver_5-3_tuning',
@@ -1081,11 +1085,14 @@ def main():
     tg_hold = TartanGroundDS(CONFIG['tg_root'], holdout=True, augment=False)
     ta_eval = TartanAirDS(CONFIG['tartan_eval_root'], augment=False) if os.path.isdir(CONFIG['tartan_eval_root']) else None
     coco = CocoDS(CONFIG['coco_root'])
-    mk = lambda ds: DataLoader(ds, batch_size=CONFIG['batch_size'], shuffle=True, num_workers=CONFIG['num_workers'],
-                               persistent_workers=CONFIG['num_workers'] > 0, drop_last=True, collate_fn=hexapod_collate)
-    tartan_iter = infinite_loader(mk(tartan))
-    tg_iter = infinite_loader(mk(tg)) if len(tg) >= CONFIG['batch_size'] else None
-    coco_iter = infinite_loader(mk(coco))
+    def mk(ds, key):                                                    # [1.4] Worker je Quelle
+        nw = CONFIG.get('workers', {}).get(key, CONFIG['num_workers'])
+        extra = {'persistent_workers': True, 'prefetch_factor': CONFIG.get('prefetch_factor', 2)} if nw > 0 else {}
+        return DataLoader(ds, batch_size=CONFIG['batch_size'], shuffle=True, num_workers=nw, drop_last=True,
+                          collate_fn=hexapod_collate, **extra)
+    tartan_iter = infinite_loader(mk(tartan, 'tartan'))
+    tg_iter = infinite_loader(mk(tg, 'tg')) if len(tg) >= CONFIG['batch_size'] else None
+    coco_iter = infinite_loader(mk(coco, 'coco'))
     if tg_iter is None:
         print("   ⚠️ kein TartanGround – nur TartanAir")
     teacher = load_seg_teacher()                                     # [1.3] vor den Auswertungssätzen
