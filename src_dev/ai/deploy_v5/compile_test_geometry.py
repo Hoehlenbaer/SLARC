@@ -1,7 +1,16 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.8 (07.12.2026)
+Version 1.9 (09.12.2026)
+    1.9: Varianten für schärfere Kanten (Hochskalieren der Disparität s4 → s1), alle auf hgdef_factored:
+         up_cpu           + Gewichtskopf (144 Kanäle auf s4) als Ausgang 'up_mask', Softmax/Summe/Shuffle auf dem Pi
+         up_convex_s4     konvex vollständig in der HEF, Softmax je 9 Kanäle in 16 Teilsträngen, Ausgang
+                          'disp_up16' (16 Kanäle auf s4, Pixel-Shuffle auf dem Pi = nur Umordnen)
+         up_convex_full   konvex in der HEF über DepthToSpace: eine Softmax über 9 Kanäle auf 480×640,
+                          Ausgang 'disp_full' (1×480×640)
+         up_refine        ohne Softmax: zusätzlicher Eingang 'img_l' (Graubild 480×640), Verfeinerung mit
+                          Kantenführung auf s2 (StereoNet-Art), Ausgang 'disp_s2' (240×320)
+         Eingänge/Ausgänge je Variante; zusätzliche Eingänge werden mit Zufall kalibriert.
     1.8: Varianten mit expliziten Parametern (Voreinstellung des Hourglass geändert); hgdef_factored = Voreinstellung.
     1.7: Varianten hg1d_nores_factored, hg_cat_factored (ohne Add auf s16).
     1.6: Variante hg1d_factored (levels=1, dilatierte Convs d=2,4 auf s16).
@@ -32,6 +41,9 @@ Compiler wie Schritt 3 (Geometry Level 1 + context_switch + resources_param 0.7,
 --compiler-level zum Vergleich:
     python compile_test_geometry.py compile --out ~/slarc_models/compile_test
     → je Variante <var>/geometry.hef, <var>/compile.log; Tabelle mit Kontexten (aus dem Compile-Log gelesen)
+[1.9] Hochskalier-Varianten (Vergleich gegen hgdef_factored = heutiger Stand):
+    python compile_test_geometry.py export  --out ~/slarc_models/compile_test_up --variants hgdef_factored up_cpu up_convex_s4 up_convex_full up_refine
+    python compile_test_geometry.py compile --out ~/slarc_models/compile_test_up --variants hgdef_factored up_cpu up_convex_s4 up_convex_full up_refine
 Teil 3, Latenz (Pi, venv ai):
     for v in base_slices base_factored hg_slices hg_factored; do echo "== $v"; hailortcli parse-hef $v/geometry.hef | grep "Network group"; hailortcli benchmark --time-to-run 15 $v/geometry.hef; done
 
@@ -73,10 +85,87 @@ VARIANTS = {
     'hg_cat_factored':     dict(hourglass=True, impl='factored', hg=dict(levels=2, dil16=(), res16=True, skip16='cat')),
     # [1.8] Voreinstellung cost_hourglass 1.4 (= hg1d_nores) – das, was Training und Deploy bauen
     'hgdef_factored':      dict(hourglass=True, impl='factored'),
+    # [1.9] Hochskalieren mit Kantenführung (Grundlage hgdef_factored)
+    'up_cpu':          dict(hourglass=True, impl='factored', up='cpu'),
+    'up_convex_s4':    dict(hourglass=True, impl='factored', up='convex_s4'),
+    'up_convex_full':  dict(hourglass=True, impl='factored', up='convex_full'),
+    'up_refine':       dict(hourglass=True, impl='factored', up='refine'),
 }
 GEO_INPUTS = {'f_s4_l': [1, 64, 120, 160], 'f_s8_l': [1, 128, 60, 80],
               'f_s4_r': [1, 64, 120, 160], 'f_s8_r': [1, 128, 60, 80]}
 GEO_OUTPUTS = ['disp_s4', 'normals_s4', 'disp_s8']
+UP_IO = {                                                  # [1.9] zusätzliche Eingänge / Ausgänge
+    'cpu':         ({}, ['up_mask']),
+    'convex_s4':   ({}, ['disp_up16']),
+    'convex_full': ({}, ['disp_full']),
+    'refine':      ({'img_l': [1, 1, 480, 640]}, ['disp_s2']),
+}
+
+
+def io_of(v):
+    """[1.9] Eingänge und Ausgänge einer Variante."""
+    extra_in, extra_out = UP_IO.get(v.get('up'), ({}, []))
+    return {**GEO_INPUTS, **extra_in}, GEO_OUTPUTS + extra_out
+
+
+def make_up_wrapper(geo, mode):
+    """[1.9] GeometryWrapper + Hochskalier-Kopf. Zufallsgewichte; Aufbau wie für das Training geplant."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    def unfold_conv(reps=1):              # 3×3-Nachbarn als feste Conv (9·reps Ausgänge, ×4 = Vollbild-px eingerechnet)
+        c = nn.Conv2d(1, 9 * reps, 3, padding=1, bias=False)
+        w = torch.zeros(9 * reps, 1, 3, 3)
+        for k in range(9 * reps):
+            w[k, 0, (k % 9) // 3, k % 3] = 4.0
+        c.weight.data.copy_(w)
+        c.weight.requires_grad_(False)
+        return c
+
+    class UpWrapper(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.geo = geo
+            if mode in ('cpu', 'convex_s4', 'convex_full'):
+                self.mask_head = nn.Sequential(nn.Conv2d(64 + 1, 64, 3, padding=1), nn.ReLU(),
+                                               nn.Conv2d(64, 144, 1))          # 16 Teilpixel × 9 Nachbarn
+                self.unfold = unfold_conv(16 if mode == 'convex_s4' else 1)   # convex_s4: 16 Kopien statt Tile
+            if mode == 'convex_s4':
+                s = torch.zeros(16, 144, 1, 1)                                 # Summe je Gruppe aus 9
+                for j in range(16):
+                    s[j, j * 9:(j + 1) * 9] = 1.0
+                self.group_sum = nn.Conv2d(144, 16, 1, bias=False)
+                self.group_sum.weight.data.copy_(s)
+            if mode == 'convex_full':
+                self.sum9 = nn.Conv2d(9, 1, 1, bias=False)
+                self.sum9.weight.data.fill_(1.0)
+            if mode == 'refine':
+                self.img_enc = nn.Sequential(nn.Conv2d(1, 16, 3, stride=2, padding=1), nn.ReLU(),
+                                             nn.Conv2d(16, 16, 3, padding=1), nn.ReLU())
+                self.ref = nn.Sequential(nn.Conv2d(17, 32, 3, padding=1), nn.ReLU(),
+                                         nn.Conv2d(32, 32, 3, padding=2, dilation=2), nn.ReLU(),
+                                         nn.Conv2d(32, 32, 3, padding=4, dilation=4), nn.ReLU(),
+                                         nn.Conv2d(32, 1, 3, padding=1))
+
+        def forward(self, f_s4_l, f_s8_l, f_s4_r, f_s8_r, img_l=None):
+            disp_s4, normals_s4, disp_s8 = self.geo(f_s4_l, f_s8_l, f_s4_r, f_s8_r)
+            if mode == 'refine':
+                up = F.interpolate(disp_s4, scale_factor=2, mode='bilinear', align_corners=False) * 2.0
+                r = self.ref(torch.cat([self.img_enc(img_l), up], 1))
+                return disp_s4, normals_s4, disp_s8, up + r
+            mask = self.mask_head(torch.cat([f_s4_l, disp_s4], 1))          # (Faktor 0,25 aus RAFT → Init)
+            if mode == 'cpu':
+                return disp_s4, normals_s4, disp_s8, mask
+            nb = self.unfold(disp_s4)                                           # Nachbarn in Vollbild-px
+            if mode == 'convex_s4':
+                w = torch.cat([torch.softmax(mask[:, j * 9:(j + 1) * 9], dim=1) for j in range(16)], 1)
+                return disp_s4, normals_s4, disp_s8, self.group_sum(w * nb)
+            w = torch.softmax(F.pixel_shuffle(mask, 4), dim=1)                # 9 × 480 × 640
+            nb = F.interpolate(nb, scale_factor=4, mode='nearest')
+            return disp_s4, normals_s4, disp_s8, self.sum9(w * nb)
+
+    return UpWrapper()
 
 
 # ------------------------------------------------------------------ Teil 1
@@ -102,11 +191,14 @@ def export(args):
         d = os.path.join(args.out, name)
         os.makedirs(d, exist_ok=True)
         wrapper = s1.fh.GeometryWrapper(model).eval()
-        dummy = tuple(torch.randn(*s) for s in GEO_INPUTS.values())
+        if v.get('up'):                                                           # [1.9]
+            wrapper = make_up_wrapper(wrapper, v['up']).eval()
+        ins, outs = io_of(v)
+        dummy = tuple(torch.randn(*s) for s in ins.values())
         raw = os.path.join(d, 'geometry.onnx')
         kw = {'dynamo': False} if 'dynamo' in s1.inspect.signature(torch.onnx.export).parameters else {}
         with torch.no_grad():
-            torch.onnx.export(wrapper, dummy, raw, input_names=list(GEO_INPUTS), output_names=GEO_OUTPUTS,
+            torch.onnx.export(wrapper, dummy, raw, input_names=list(ins), output_names=outs,
                               opset_version=13, do_constant_folding=True, **kw)
         import onnx
         from onnxsim import simplify
@@ -152,6 +244,7 @@ def compile_all(args):
             print(f"   {name}: {src} fehlt – erst Teil 1")
             continue
         print("\n" + "=" * 70 + f"\n{name}\n" + "=" * 70)
+        ins, outs = io_of(VARIANTS[name])                                        # [1.9]
         cap = LogCapture()
         cap.setFormatter(logging.Formatter('%(name)s %(levelname)s %(message)s'))
         roots = [logging.getLogger()] + [logging.getLogger(n) for n in list(logging.root.manager.loggerDict)
@@ -161,14 +254,19 @@ def compile_all(args):
         t0 = time.time()
         try:
             runner = ClientRunner(hw_arch='hailo8')
-            runner.translate_onnx_model(src, 'hexapod_v5_geometry_simplified', start_node_names=list(GEO_INPUTS),
-                                        end_node_names=GEO_OUTPUTS, net_input_shapes=GEO_INPUTS)
+            runner.translate_onnx_model(src, 'hexapod_v5_geometry_simplified', start_node_names=list(ins),
+                                        end_node_names=outs, net_input_shapes=ins)
             har_inputs, hn = s3.input_map(runner, 'geometry', strict=False)   # [1.5]
+            for lname, layer in hn['layers'].items():                          # [1.9] zusätzliche Eingänge
+                if layer.get('type') == 'input_layer':
+                    for o in layer.get('original_names') or []:
+                        if o in ins and o not in har_inputs:
+                            har_inputs[o] = lname
             alls = os.path.join(d, 'geometry_script.alls')
             s3.write_alls(alls, 'geometry', hn, har_inputs, args.opt, args.n_calib, args.compiler_level)
             calib = {}
             for onnx_name, layer in har_inputs.items():
-                n, c, h, w = GEO_INPUTS[onnx_name]
+                n, c, h, w = ins[onnx_name]
                 calib[layer] = (rng.standard_normal((args.n_calib, h, w, c)) * 5.0).astype(np.float32)
             runner.load_model_script(alls)
             runner.optimize(calib)
