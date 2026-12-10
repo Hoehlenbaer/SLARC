@@ -3,8 +3,15 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.5 (09.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.6 (10.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.6: Seg-Labels korrigiert (Befund langer Lauf 10.12.2026): ade_to_seg6_map setzte jede nicht gelistete
+         ADE-Klasse auf OBSTACLE, die Fusion überschrieb damit geometrisch WALKABLE → Gehweg, Rasen, Erde wurden
+         Hindernis. Jetzt: nicht gelistete Klassen 255 (keine Aussage), Boden sidewalk/runway → WALKABLE,
+         grass/earth/field/sand/dirt track/land → TERRAIN, Wasser und häufige Möbel/Objekte ausdrücklich OBSTACLE.
+         Lernratengruppe 'seg' (Seg-Kopf, Faktor CONFIG['lr_mult']['seg']). Bewertung für best/Stopp wählbar
+         (CONFIG['score']: 'bad3' oder 'seg' = 100 − segT_miou, Mittel TA/TG). Start von einem V5.3-Checkpoint:
+         eps aus dessen v5_config (kein neues 'auto'), Hourglass mitgeladen; Texte „Lauf B“ → „Start“.
     1.5: Nach dem Probelauf 09.12.2026 (500 Schritte: EPE TA 3,58 → 1,97, aber bad3 ≥32 21,6 → 31,6 %):
          CONFIG['eval_only'] – nur Ausgangswerte, ohne Training; bei feat_norm_eps 'auto' zusätzlich Auswertung
          und Dashboards mit dem neuen eps (Eval_TA_eps/*, Model_Progress/Dashboard_eps …), um den Einfluss von
@@ -111,7 +118,9 @@ CONFIG = {
     'save_dir': './checkpoints_v5_3', 'log_dir': './logs/ver_5-3_tuning',
     # T12 Lernrate
     'lr': 1e-4, 'warmup_steps': 300, 'tune_steps': 12000,
-    'lr_mult': {'backbone': 0.05, 'stereo': 1.0, 'hourglass': 2.0, 'normals': 1.0, 'other': 0.2},   # [1.5] normals
+    'lr_mult': {'backbone': 0.05, 'stereo': 1.0, 'hourglass': 2.0, 'normals': 1.0, 'seg': 0.2, 'other': 0.2},
+    # [1.5] normals, [1.6] seg (0,2 = wie bisher in 'other'; Seg-Lauf: 1,0)
+    'score': 'bad3',                  # [1.6] 'bad3' (Stereo) oder 'seg' (100 − segT_miou) für best/Stopp
     'eval_every': 500, 'eval_pairs': 128, 'save_every': 1000,                                         # [1.5] 64 → 128
     'eval_only': False,               # [1.5] nur Ausgangswerte (Lauf B, eps 1e-4 und eps 'auto'), kein Training
     'best_from_baseline': True,       # [1.5] 'best' erst, wenn besser als Lauf B
@@ -437,17 +446,24 @@ def load_seg_teacher():
     return m
 
 
-ade_to_seg6_map = torch.full((256,), 3, dtype=torch.long)
+ade_to_seg6_map = torch.full((256,), 255, dtype=torch.long)   # [1.6] vorher 3: ungelistet = Hindernis
 ade_to_seg6_map[255] = 255
 ade_to_seg6_map[5] = 255
-for idx in [3, 6, 28, 52]:
+for idx in [3, 6, 11, 28, 52, 54]:            # floor, road, sidewalk [1.6], rug, path, runway [1.6]
     ade_to_seg6_map[idx] = 0
+for idx in [9, 13, 29, 46, 91, 94]:           # [1.6] grass, earth, field, sand, dirt track, land → TERRAIN
+    ade_to_seg6_map[idx] = 5
 for idx in [53, 59, 121]:                     # [1.3] stairs, stairway, step (vorher 53, 96 – 59/121 fehlten)
     ade_to_seg6_map[idx] = 1
 for idx in [0, 1, 8, 14, 25, 32]:
     ade_to_seg6_map[idx] = 2
 for idx in [12, 15, 19, 20, 21, 23, 63, 64, 97, 116, 4, 7, 10, 24, 38, 42, 43, 68, 89, 115, 96]:
     ade_to_seg6_map[idx] = 3                  # [1.3] 96 escalator → OBSTACLE (SLARC steigt keine Rolltreppe)
+# [1.6] vorher über den Standardwert OBSTACLE: bannister, Wasser, Möbel und Objekte, deren Oberseite geometrisch eben ist
+for idx in [95, 17, 26, 30, 31, 33, 34, 35, 36, 37, 39, 41, 44, 45, 47, 49, 50, 55, 56, 60, 62, 65, 69, 70, 71, 73,
+            74, 75, 76, 77, 78, 80, 83, 87, 88, 93, 99, 107, 109, 110, 111, 112, 114, 117, 118, 122, 126, 127, 128,
+            129, 132, 136, 138, 145, 146]:
+    ade_to_seg6_map[idx] = 3
 for idx in [2, 16]:
     ade_to_seg6_map[idx] = 4
 for idx in [9, 13, 29, 46, 110]:
@@ -776,7 +792,12 @@ def build_model():
     new = [k for k in missing if 'cost_hourglass' in k]
     if len(missing) != len(new):
         print(f"   ⚠️ fehlend außer Hourglass: {[k for k in missing if k not in new][:5]}")
-    print(f"   Hourglass neu: {len(new)} Tensoren (startet neutral)")
+    print(f"   Hourglass neu: {len(new)} Tensoren" + (" (startet neutral)" if new else " – mitgeladen"))
+    vc = ck.get('v5_config') or {}                                      # [1.6] Start von V5.3: eps übernehmen
+    if V5['feat_norm_eps'] == 'auto' and 'feat_norm_eps' in vc:
+        model.stereo_head.feat_norm_eps = float(vc['feat_norm_eps'])
+        model.eps_from_checkpoint = True
+        print(f"   eps aus dem Checkpoint: {model.stereo_head.feat_norm_eps:.4f}")
     model.stereo_head.impl = 'factored'                                 # [1.3] exakt wie slices, schneller
     return model.to(DEVICE)
 
@@ -823,7 +844,7 @@ class AlignerNoise:
 def param_groups(model):
     """[T12] Lernraten je Teil: Backbone langsam, Stereo voll, Hourglass schneller, Rest gebremst."""
     m = CONFIG['lr_mult']
-    groups = {'backbone': [], 'stereo': [], 'hourglass': [], 'normals': [], 'other': []}
+    groups = {'backbone': [], 'stereo': [], 'hourglass': [], 'normals': [], 'seg': [], 'other': []}
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
@@ -835,6 +856,8 @@ def param_groups(model):
             groups['stereo'].append(p)
         elif name.startswith('normals_head.') and 'normals' in m:          # [1.5]
             groups['normals'].append(p)
+        elif name.startswith('seg_head.') and 'seg' in m:                  # [1.6]
+            groups['seg'].append(p)
         else:
             groups['other'].append(p)
     return [{'params': v, 'lr': CONFIG['lr'] * m[k], 'name': k} for k, v in groups.items() if v]
@@ -1169,7 +1192,7 @@ def main():
             return
         if CONFIG['best_from_baseline'] and np.isfinite(base):     # [1.5]
             best_score = base
-            print(f"   Referenz für 'best': Lauf B {base:.2f} %")
+            print(f"   Referenz für 'best' ({CONFIG['score']}): Start {base:.2f}")
 
     print(f"④ Training ab Schritt {start_step}")
     _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_sets, tartan_iter, tg_iter,
@@ -1178,13 +1201,13 @@ def main():
 
 def baseline(model, eval_sets, writer, static, teacher, tartan):
     """Ausgangswerte = Lauf B; danach eps [T10]."""
-    print(f"③ Ausgangswerte (Lauf B, ohne Gate, Hourglass neutral, eps {model.stereo_head.feat_norm_eps:g})")
+    print(f"③ Ausgangswerte (Start = {os.path.basename(CONFIG['init_checkpoint'])}, eps {model.stereo_head.feat_norm_eps:g})")
     base = eval_log(model, eval_sets, writer, '')
     visualize(model, 0, writer, static, 'tartan', 'Model_Progress/Dashboard', teacher)
     if 'tg' in static:
         visualize(model, 0, writer, static, 'tg', 'Model_Progress/Dashboard_TG', teacher)
 
-    if V5['feat_norm_eps'] == 'auto':                         # [T10] erst nach den Ausgangswerten (= Lauf B)
+    if V5['feat_norm_eps'] == 'auto' and not getattr(model, 'eps_from_checkpoint', False):   # [T10] [1.6]
         aug, tartan.augment = tartan.augment, False
         eps = auto_feat_norm_eps(model, DataLoader(tartan, batch_size=CONFIG['batch_size'], shuffle=True,
                                                    num_workers=0, collate_fn=hexapod_collate))
@@ -1208,10 +1231,19 @@ def eval_log(model, eval_sets, writer, suffix):
         print(f"   {k}: " + ", ".join(f"{a} {b:.3f}" for a, b in r.items()))
         for a, b in r.items():
             writer.add_scalar(f'Eval_{k}{suffix}/{a}', b, 0)
-    vals = [r['bad3'] for r in res.values() if r]
-    score = float(np.mean(vals)) if vals else float('nan')
-    print(f"   Bewertung {score:.2f} %")
+    score = score_of(res)
+    print(f"   Bewertung ({CONFIG['score']}) {score:.2f}")
     return score
+
+
+def score_of(res):
+    """[1.6] Kleiner = besser. 'bad3': Mittel bad3 TA/TG; 'seg': 100 − Mittel segT_miou."""
+    if CONFIG['score'] == 'seg':
+        key = 'segT_miou' if any('segT_miou' in r for r in res.values() if r) else 'seg_miou'   # ohne Teacher
+        vals = [100.0 - r[key] for r in res.values() if r and key in r]
+    else:
+        vals = [r['bad3'] for r in res.values() if r]
+    return float(np.mean(vals)) if vals else float('nan')
 
 
 def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_sets, tartan_iter, tg_iter,
@@ -1276,7 +1308,9 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
                 for a, b in r.items():
                     writer.add_scalar(f'Eval_{k}/{a}', b, step + 1)
                 print(f"   Eval {k} @ {step + 1}: " + ", ".join(f"{a} {b:.3f}" for a, b in r.items()))
-            score = np.nanmean([r['bad3'] for r in res.values() if r])
+            score = score_of(res)                                        # [1.6]
+            if CONFIG['score'] != 'bad3':
+                print(f"   Stereo bad3 Mittel {np.nanmean([r['bad3'] for r in res.values() if r]):.2f} %")
             visualize(model, step + 1, writer, static, 'tartan', 'Model_Progress/Dashboard', teacher)
             if 'tg' in static:
                 visualize(model, step + 1, writer, static, 'tg', 'Model_Progress/Dashboard_TG', teacher)
