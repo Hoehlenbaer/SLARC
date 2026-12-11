@@ -12,6 +12,7 @@ Version 1.7 (10.12.2026)          Environment: stereo_wsl (torch, timm, transfor
          hochskaliert wie im ai_worker): full_epe/bad1/bad3, Kanten im Nahbereich (edge_epe_near,
          edge_bad1_near: GT-Sprung > 2 px, GT ≥ 16 px) und Tiefenfehler auf SLARC umgerechnet (fB = 23,4 px·m:
          slarc_cm_med/p90 bis 1,5 m). Die bisherigen Kennzahlen bleiben auf dem s4-Raster (vergleichbar).
+         Worker tartan 2 → 3, tg 6 → 8 (GPU-Auslastung hatte weiter Einbrüche).
     1.6: Seg-Labels korrigiert (Befund langer Lauf 10.12.2026): ade_to_seg6_map setzte jede nicht gelistete
          ADE-Klasse auf OBSTACLE, die Fusion überschrieb damit geometrisch WALKABLE → Gehweg, Rasen, Erde wurden
          Hindernis. Jetzt: nicht gelistete Klassen 255 (keine Aussage), Boden sidewalk/runway → WALKABLE,
@@ -119,7 +120,7 @@ CONFIG = {
     'num_det_classes': 41, 'num_seg_classes': 6,
     'max_disp_pixel': 192, 'backbone_stride': 4, 'internal_disp_steps': 24,
     'batch_size': 8, 'ACCUMULATION_STEPS': 12, 'num_workers': 3,
-    'workers': {'tartan': 2, 'tg': 6, 'coco': 3}, 'prefetch_factor': 4,     # [1.4]
+    'workers': {'tartan': 3, 'tg': 8, 'coco': 3}, 'prefetch_factor': 4,     # [1.4]
     # T1 Start
     'init_checkpoint': './checkpoints/checkpoint_v5_0_swa_prefold.pth',
     'save_dir': './checkpoints_v5_3', 'log_dir': './logs/ver_5-3_tuning',
