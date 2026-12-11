@@ -1,7 +1,11 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.9 (09.12.2026)
+Version 1.10 (11.12.2026)
+    1.10: compile.log war leer: die hailo-Logger entstehen erst mit ClientRunner (vorher nicht gefunden) und
+          schreiben über eigene Handler, an redirect_stdout vorbei. Jetzt Logger nach dem Anlegen des Runners
+          erneut einsammeln, und compile.log enthält zusätzlich hailo_sdk.core.log dieses Laufs; Kontexte
+          werden auch daraus gelesen.
     1.9: Varianten für schärfere Kanten (Hochskalieren der Disparität s4 → s1), alle auf hgdef_factored:
          up_cpu           + Gewichtskopf (144 Kanäle auf s4) als Ausgang 'up_mask', Softmax/Summe/Shuffle auf dem Pi
          up_convex_s4     konvex vollständig in der HEF, Softmax je 9 Kanäle in 16 Teilsträngen, Ausgang
@@ -228,7 +232,7 @@ def contexts_from_log(text):
     m = re.findall(r'(\d+)\s+contexts?', text, flags=re.I)
     if m:
         return int(m[-1])
-    idx = [int(x) for x in re.findall(r'Context_(\d+)', text)]
+    idx = [int(x) for x in re.findall(r'[Cc]ontext[_:](\d+)', text)]          # [1.10] auch 'context_2'
     return max(idx) + 1 if idx else None
 
 
@@ -254,6 +258,11 @@ def compile_all(args):
         t0 = time.time()
         try:
             runner = ClientRunner(hw_arch='hailo8')
+            for n in list(logging.root.manager.loggerDict):                  # [1.10] erst jetzt vorhanden
+                lg = logging.getLogger(n)
+                if n.startswith('hailo') and lg not in roots:
+                    lg.addHandler(cap)
+                    roots.append(lg)
             runner.translate_onnx_model(src, 'hexapod_v5_geometry_simplified', start_node_names=list(ins),
                                         end_node_names=outs, net_input_shapes=ins)
             har_inputs, hn = s3.input_map(runner, 'geometry', strict=False)   # [1.5]
@@ -284,12 +293,14 @@ def compile_all(args):
         finally:
             for lg in roots:
                 lg.removeHandler(cap)
-        with open(os.path.join(d, 'compile.log'), 'w') as f:
-            f.write(log)
         core = 'hailo_sdk.core.log'                  # [1.2] DFC überschreibt es je Lauf → je Variante sichern
         if os.path.exists(core):
             import shutil
             shutil.copy(core, os.path.join(d, core))
+            with open(core, errors='replace') as f:                          # [1.10]
+                log += "\n\n===== hailo_sdk.core.log =====\n" + f.read()
+        with open(os.path.join(d, 'compile.log'), 'w') as f:
+            f.write(log)
         ctx = contexts_from_log(log)
         row = {'variant': name, 'ok': ok, 'contexts': ctx, 'minutes': round((time.time() - t0) / 60, 1),
                'hef_kb': round(os.path.getsize(hef) / 1024) if hef else None}

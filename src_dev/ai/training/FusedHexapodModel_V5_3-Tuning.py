@@ -3,8 +3,16 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.6 (10.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.7 (10.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.7: V5['convex_up'] (Standard False): konvexes Hochskalieren s4 → s1 (fused_hexapod_v5 1.8, Hailo-Form
+         up_convex_full). Hauptverlust dann auf voller Auflösung, Hilfsverlust L1 auf disp_s4
+         (CONFIG['convex_aux_w']), eigene Lernratengruppe 'convex'. Start von einem Checkpoint ohne den Kopf:
+         Kopf neu, beginnt wie bilinear. Auswertung zusätzlich auf voller Auflösung (ohne convex_up bilinear
+         hochskaliert wie im ai_worker): full_epe/bad1/bad3, Kanten im Nahbereich (edge_epe_near,
+         edge_bad1_near: GT-Sprung > 2 px, GT ≥ 16 px) und Tiefenfehler auf SLARC umgerechnet (fB = 23,4 px·m:
+         slarc_cm_med/p90 bis 1,5 m). Die bisherigen Kennzahlen bleiben auf dem s4-Raster (vergleichbar).
+         Worker tartan 2 → 3, tg 6 → 8 (GPU-Auslastung hatte weiter Einbrüche).
     1.6: Seg-Labels korrigiert (Befund langer Lauf 10.12.2026): ade_to_seg6_map setzte jede nicht gelistete
          ADE-Klasse auf OBSTACLE, die Fusion überschrieb damit geometrisch WALKABLE → Gehweg, Rasen, Erde wurden
          Hindernis. Jetzt: nicht gelistete Klassen 255 (keine Aussage), Boden sidewalk/runway → WALKABLE,
@@ -112,14 +120,16 @@ CONFIG = {
     'num_det_classes': 41, 'num_seg_classes': 6,
     'max_disp_pixel': 192, 'backbone_stride': 4, 'internal_disp_steps': 24,
     'batch_size': 8, 'ACCUMULATION_STEPS': 12, 'num_workers': 3,
-    'workers': {'tartan': 2, 'tg': 6, 'coco': 3}, 'prefetch_factor': 4,     # [1.4]
+    'workers': {'tartan': 3, 'tg': 8, 'coco': 3}, 'prefetch_factor': 4,     # [1.4]
     # T1 Start
     'init_checkpoint': './checkpoints/checkpoint_v5_0_swa_prefold.pth',
     'save_dir': './checkpoints_v5_3', 'log_dir': './logs/ver_5-3_tuning',
     # T12 Lernrate
     'lr': 1e-4, 'warmup_steps': 300, 'tune_steps': 12000,
-    'lr_mult': {'backbone': 0.05, 'stereo': 1.0, 'hourglass': 2.0, 'normals': 1.0, 'seg': 0.2, 'other': 0.2},
+    'lr_mult': {'backbone': 0.05, 'stereo': 1.0, 'hourglass': 2.0, 'convex': 2.0, 'normals': 1.0, 'seg': 0.2,
+                'other': 0.2},                                                                  # [1.7] convex
     # [1.5] normals, [1.6] seg (0,2 = wie bisher in 'other'; Seg-Lauf: 1,0)
+    'convex_aux_w': 0.5,              # [1.7] Hilfsverlust L1 auf disp_s4 bei convex_up
     'score': 'bad3',                  # [1.6] 'bad3' (Stereo) oder 'seg' (100 − segT_miou) für best/Stopp
     'eval_every': 500, 'eval_pairs': 128, 'save_every': 1000,                                         # [1.5] 64 → 128
     'eval_only': False,               # [1.5] nur Ausgangswerte (Lauf B, eps 1e-4 und eps 'auto'), kein Training
@@ -151,7 +161,9 @@ V5 = {
     'conf_gate': False,            # T9
     'feat_norm_eps': 'auto',       # T10 ('auto' oder Zahl; 1e-4 = wie Lauf B)
     'grad_right': True,            # T8
+    'convex_up': False,            # [1.7] konvexes Hochskalieren s4 → s1 (im Startskript T.V5['convex_up'] = True)
 }
+SLARC_FB = 0.065 * 360.0           # [1.7] Basis × fx (2,8 mm, 3,45 µm, 1440 → 640 px) ≈ 23,4 px·m
 SEG_CLASS_NAMES = fh.SEG_CLASS_NAMES
 ROBOT_CAT_IDS = fh.ROBOT_CAT_IDS
 UNKNOWN_CLASS_ID = fh.UNKNOWN_CLASS_ID
@@ -790,6 +802,10 @@ def build_model():
     print("   " + buf.getvalue().strip().replace("\n", "\n   "))
     missing = [k for k in model.state_dict() if k not in sd and 'coords' not in k and 'disp_reg' not in k]
     new = [k for k in missing if 'cost_hourglass' in k]
+    new_cu = [k for k in missing if k.startswith('convex_up.')]          # [1.7]
+    if new_cu:
+        print(f"   Konvexes Hochskalieren neu: {len(new_cu)} Tensoren (startet wie bilinear)")
+    missing = [k for k in missing if k not in new_cu]
     if len(missing) != len(new):
         print(f"   ⚠️ fehlend außer Hourglass: {[k for k in missing if k not in new][:5]}")
     print(f"   Hourglass neu: {len(new)} Tensoren" + (" (startet neutral)" if new else " – mitgeladen"))
@@ -844,7 +860,7 @@ class AlignerNoise:
 def param_groups(model):
     """[T12] Lernraten je Teil: Backbone langsam, Stereo voll, Hourglass schneller, Rest gebremst."""
     m = CONFIG['lr_mult']
-    groups = {'backbone': [], 'stereo': [], 'hourglass': [], 'normals': [], 'seg': [], 'other': []}
+    groups = {'backbone': [], 'stereo': [], 'hourglass': [], 'convex': [], 'normals': [], 'seg': [], 'other': []}
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
@@ -852,6 +868,8 @@ def param_groups(model):
             groups['backbone'].append(p)
         elif 'cost_hourglass' in name:
             groups['hourglass'].append(p)
+        elif name.startswith('convex_up.') and 'convex' in m:              # [1.7]
+            groups['convex'].append(p)
         elif name.startswith(('stereo_head.', 'geo_stem.')):
             groups['stereo'].append(p)
         elif name.startswith('normals_head.') and 'normals' in m:          # [1.5]
@@ -861,6 +879,18 @@ def param_groups(model):
         else:
             groups['other'].append(p)
     return [{'params': v, 'lr': CONFIG['lr'] * m[k], 'name': k} for k, v in groups.items() if v]
+
+
+def convex_aux_loss(criterion, d4, gt_full):
+    """[1.7] L1 auf disp_s4 (s4-px) gegen GT, mit Bereichsgewichten und ohne unerreichbare Pixel."""
+    gt_full = gt_full if gt_full.dim() == 4 else gt_full.unsqueeze(1)
+    scale = d4.shape[-1] / gt_full.shape[-1]
+    gt = F.interpolate(gt_full, size=d4.shape[-2:], mode='nearest') * scale
+    mask = (gt > 0) & (gt < CONFIG['max_disp_pixel'] * scale) & criterion.reachable(gt, scale)
+    if mask.sum() == 0:
+        return None
+    w = criterion.bin_weight(gt / scale)
+    return (torch.abs(d4 - gt) * w)[mask].sum() / w[mask].sum()
 
 
 def lr_factor(step):
@@ -908,12 +938,17 @@ def evaluate(model, items):
     errs, gts, rough = [], [], []
     angs, seg_p, seg_g, seg_t = [], [], [], []                          # [1.2] [1.3]
     gny = []                                                            # [1.5] y-Anteil der GT-Normale
+    f_err, f_edge, f_cm = [], [], []                                    # [1.7] volle Auflösung
     for b in range(0, len(items), 8):
         part = items[b:b + 8]
         l = torch.stack([p['left'] for p in part]).to(DEVICE)
         r = torch.stack([p['right'] for p in part]).to(DEVICE)
         out = model(l, r, use_normals_for_stereo=True)
-        d4 = out[0].float().cpu().numpy()[:, 0] * 4.0
+        dpred = out[0].float()                                          # [1.7] s4 (s4-px) oder voll (Vollbild-px)
+        dfull = (dpred if dpred.shape[-1] == l.shape[-1] else
+                 F.interpolate(dpred * (l.shape[-1] / dpred.shape[-1]), size=l.shape[-2:], mode='bilinear',
+                               align_corners=False)).cpu().numpy()[:, 0]
+        d4 = dfull[:, 2::4, 2::4] if dpred.shape[-1] == l.shape[-1] else dpred.cpu().numpy()[:, 0] * 4.0
         nrm = F.normalize(out[3].float(), dim=1, eps=1e-6).permute(0, 2, 3, 1).cpu().numpy()
         seg = out[1].float()
         if seg.shape[-2:] != (120, 160):
@@ -933,6 +968,20 @@ def evaluate(model, items):
             errs.append((d4[k] - g)[v]); gts.append(g[v])
             rr = lap4(d4[k])[lap4(g) < 0.25]
             rough.append(rr[np.isfinite(rr)])
+            gf = p['disp'] if isinstance(p['disp'], np.ndarray) else np.asarray(p['disp'])   # [1.7] voll
+            gf = gf.reshape(dfull.shape[-2:])
+            xs = np.arange(gf.shape[1])[None, :]
+            vf = (gf > 0) & (gf < 192) & (xs - gf >= 0)
+            ef = dfull[k] - gf
+            f_err.append(ef[vf])
+            jump = np.zeros_like(gf, dtype=bool)
+            jump[:, 1:] |= np.abs(np.diff(gf, axis=1)) > 2
+            jump[1:, :] |= np.abs(np.diff(gf, axis=0)) > 2
+            edge = cv2.dilate(jump.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            me = vf & edge & (gf >= 16)
+            f_edge.append(ef[me])
+            mc = vf & (gf >= SLARC_FB / 1.5)
+            f_cm.append(np.abs(SLARC_FB / np.maximum(dfull[k][mc], 1.0) - SLARC_FB / gf[mc]) * 100)
     e, g, rr = np.concatenate(errs), np.concatenate(gts), np.concatenate(rough)
     ae = np.abs(e)
     res = {'epe': float(ae.mean()), 'bad1': float((ae > 1).mean() * 100), 'bad3': float((ae > 3).mean() * 100),
@@ -942,6 +991,16 @@ def evaluate(model, items):
         if m.any():
             res[f'bad3_ge{lo}'] = float((ae[m] > 3).mean() * 100)
             res[f'bias_ge{lo}'] = float(e[m].mean())
+    fe = np.abs(np.concatenate(f_err))                                  # [1.7]
+    res.update({'full_epe': float(fe.mean()), 'full_bad1': float((fe > 1).mean() * 100),
+                'full_bad3': float((fe > 3).mean() * 100)})
+    ee = np.abs(np.concatenate(f_edge))
+    if ee.size:
+        res.update({'edge_epe_near': float(ee.mean()), 'edge_bad1_near': float((ee > 1).mean() * 100),
+                    'edge_share': float(ee.size / max(fe.size, 1) * 100)})
+    cm = np.concatenate(f_cm)
+    if cm.size:
+        res.update({'slarc_cm_med': float(np.median(cm)), 'slarc_cm_p90': float(np.percentile(cm, 90))})
     a = np.concatenate(angs)                                            # [1.2] Normalen
     if a.size:
         res.update({'normals_mean_deg': float(a.mean()), 'normals_median_deg': float(np.median(a)),
@@ -1018,8 +1077,10 @@ def visualize(model, step, writer, static_batches, stereo_key='tartan', tag='Mod
             gt_disp = cv2.resize(t_batch['disp'][0].squeeze().cpu().numpy(), (TW, TH), interpolation=cv2.INTER_NEAREST)
             vmax_d = np.percentile(gt_disp[gt_disp > 0], 98) if (gt_disp > 0).any() else 50
             show(axes[0, 1], gt_disp, "GT Disparity", cmap='magma', vmin=0, vmax=vmax_d)
-            p_disp = cv2.resize(t_disp[0].squeeze().float().cpu().numpy() * 4.0, (TW, TH))
-            show(axes[0, 2], p_disp, "Pred Disparity (s4→s1)", cmap='magma', vmin=0, vmax=vmax_d)
+            fac = t_l.shape[-1] / t_disp.shape[-1]                       # [1.7] 4 (s4) oder 1 (konvex)
+            p_disp = cv2.resize(t_disp[0].squeeze().float().cpu().numpy() * fac, (TW, TH))
+            show(axes[0, 2], p_disp, "Pred Disparity (konvex)" if fac == 1 else "Pred Disparity (s4→s1)",
+                 cmap='magma', vmin=0, vmax=vmax_d)
             show(axes[0, 3], np.abs(gt_disp - p_disp), "Stereo Error (px)", cmap=error_cmap, vmin=0, vmax=5)
             show(axes[0, 4], cv2.resize(t_disp8[0].squeeze().float().cpu().numpy() * 8.0, (TW, TH),
                                         interpolation=cv2.INTER_NEAREST), "Coarse Disp (s8→s1)",
@@ -1272,6 +1333,11 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
                 preds = (d4.float(), seg.float(), None, d8.float(), nrm.float())
                 loss, lg = criterion(preds, targets, left_img=l, coarse_disp=preds[3],
                                      prob=model.stereo_head.last_prob)
+                if model.convex_up is not None and model.last_disp_s4 is not None:   # [1.7] Hilfsverlust s4
+                    l_aux4 = convex_aux_loss(criterion, model.last_disp_s4.float(), targets['disp'])
+                    if l_aux4 is not None:
+                        loss = loss + CONFIG['convex_aux_w'] * l_aux4
+                        lg['Loss_Raw/stereo_aux_s4'] = l_aux4.item()
                 loss = loss / (2.0 * acc)
             scaler.scale(loss).backward()
             for k, v in lg.items():

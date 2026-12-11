@@ -1,7 +1,9 @@
 """
 step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
 
-Version 1.6 (08.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+Version 1.7 (10.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+    1.7: convex_up aus dem Checkpoint (v5_config); Geometry dann mit 4. Ausgang 'disp_full' (1×480×640,
+         Vollbild-px). hef_layout/ai_worker kennen diesen Ausgang noch nicht.
     1.1: erkennt die Stereo-Head-Variante an den Gewichten (stereo_head.slice_reduce.* = "sliced",
          Trainingslauf B / FusedHexapodModel_V5_2-Phase-1.py) und baut das Modell passend.
     1.2: --stereo-impl slices|grouped|factored (nur Lauf B): anderer, mathematisch gleicher Rechenweg der
@@ -116,7 +118,7 @@ def has_hourglass(sd):
     return any(k.startswith('stereo_head.cost_hourglass.') for k in sd)
 
 
-V5_FROM_CKPT = ('conf_gate', 'feat_norm_eps')                         # [1.6]
+V5_FROM_CKPT = ('conf_gate', 'feat_norm_eps', 'convex_up')            # [1.6] [1.7]
 
 
 def v5_extra_of(path):
@@ -213,6 +215,8 @@ def export(model, out_dir, opset, simplify):
     paths = {}
     for part, spec in PARTS.items():
         wrapper = spec['wrapper'](model).eval()
+        if part == 'geometry' and getattr(model, 'convex_up', None) is not None:     # [1.7]
+            spec = dict(spec, outputs=spec['outputs'] + ['disp_full'])
         dummy = tuple(torch.randn(*s) for _, s in spec['inputs'])
         raw = os.path.join(out_dir, f'hexapod_v5_{part}.onnx')
         with torch.no_grad():

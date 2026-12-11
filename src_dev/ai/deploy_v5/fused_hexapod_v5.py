@@ -1,7 +1,7 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.7 (08.12.2026)
+Version 1.8 (10.12.2026)
     1.1: Variante "sliced" des Stereo-Heads aus FusedHexapodModel_V5_2-Phase-1.py (Trainingslauf B,
          22.–28.05.2026, bis step 145636): je Disparitätsstufe 1×1-Conv 32→4, dann 96→96→24, statt
          einer 1×1-Conv 768→96 (Lauf A = Deploy-Notebook V5.2). Wahl über V5_CONFIG['sliced_cost_volume'];
@@ -17,6 +17,11 @@ Version 1.7 (08.12.2026)
          stereo_eval_gt.py. Export unverändert.
     1.5: optionales Hourglass im sliced-Head (cost_hourglass.py, V5_CONFIG['cost_hourglass']) zwischen
          cv_reduction und post_corr; step1 erkennt es an stereo_head.cost_hourglass.*.
+    1.8: V5_CONFIG['convex_up'] (Standard False): konvexes Hochskalieren der Disparität s4 → s1 (RAFT) in der
+         Hailo-Form von compile_test_geometry up_convex_full (DepthToSpace, eine Softmax über 9 Kanäle).
+         Mit convex_up liefert FusedHexapodModel.forward an erster Stelle die Disparität in voller Auflösung
+         (Vollbild-px, 480×640) statt disp_s4 (s4-px); disp_s4 steht in model.last_disp_s4. GeometryWrapper
+         gibt zusätzlich 'disp_full' aus. Start wie bilinear (Bias aus den bilinearen Gewichten).
     1.7: für das Tuning (training/FusedHexapodModel_V5_3-Tuning.py), Standardwerte unverändert:
          V5_CONFIG['conf_gate'] (False = kein Konfidenz-Gate im Netz), V5_CONFIG['feat_norm_eps'] (eps der
          L2-Normierung vor dem Kostenvolumen), V5_CONFIG['grad_right'] (rechter Pfad mit Gradient im Training).
@@ -230,6 +235,46 @@ class SPPF(nn.Module):
         x = self.cv1(x)
         y1, y2, y3 = self.m(x), self.m(self.m(x)), self.m(self.m(self.m(x)))
         return self.cv2(torch.cat((x, y1, y2, y3), 1))
+
+class ConvexUpsample(nn.Module):
+    """[1.8] Konvexes Hochskalieren s4 → s1: je feinem Pixel Softmax-Gewichte über die 3×3 Grob-Nachbarn.
+    Kanal des Gewichtskopfs = k·r² + oy·r + ox (Reihenfolge von pixel_shuffle), k = Nachbar (ky·3 + kx).
+    Ausgabe in Vollbild-px. Feste Teile (Nachbarn, Summe) als Buffer → auf Hailo normale Convs."""
+
+    def __init__(self, in_ch, factor=4, hidden=64):
+        super().__init__()
+        self.factor = factor
+        self.mask_head = nn.Sequential(nn.Conv2d(in_ch + 1, hidden, 3, padding=1), nn.ReLU(inplace=True),
+                                       nn.Conv2d(hidden, 9 * factor * factor, 1))
+        unf = torch.zeros(9, 1, 3, 3)
+        for k in range(9):
+            unf[k, 0, k // 3, k % 3] = float(factor)          # Nachbar-Disparität gleich in Vollbild-px
+        self.register_buffer('unfold_w', unf)
+        self.register_buffer('sum_w', torch.ones(1, 9, 1, 1))
+        self._init_bilinear()
+
+    def _init_bilinear(self):
+        last, r = self.mask_head[2], self.factor
+        nn.init.zeros_(last.weight)
+
+        def w1(o):                                            # bilinear (align_corners=False), 1D
+            p = (o + 0.5) / r - 0.5
+            return [max(-p, 0.0), 1.0 - abs(p), max(p, 0.0)]
+        b = torch.empty(9, r, r)
+        for oy in range(r):
+            for ox in range(r):
+                wy, wx = w1(oy), w1(ox)
+                for k in range(9):
+                    b[k, oy, ox] = math.log(max(wy[k // 3] * wx[k % 3], 1e-4))
+        with torch.no_grad():
+            last.bias.copy_(b.reshape(-1))
+
+    def forward(self, disp_s4, feat_s4):
+        mask = self.mask_head(torch.cat([feat_s4, disp_s4], 1))
+        w = torch.softmax(F.pixel_shuffle(mask, self.factor), dim=1)
+        nb = F.interpolate(F.conv2d(disp_s4, self.unfold_w, padding=1), scale_factor=self.factor, mode='nearest')
+        return F.conv2d(w * nb, self.sum_w)
+
 
 class GeometryStem(nn.Module):
     def __init__(self, in_ch=32, out_ch=32):
@@ -798,6 +843,8 @@ class FusedHexapodModel(nn.Module):
                                                       deploy=self.deploy_mode)
 
         self.grad_right = bool(v5.get('grad_right', False))                 # [1.7]
+        self.convex_up = ConvexUpsample(ch_s4) if v5.get('convex_up', False) else None   # [1.8]
+        self.last_disp_s4 = None
         self.normals_head = NormalsHead(ch_s4, ch_s8, deploy=self.deploy_mode)
         self.seg_head     = LRASPPHead(ch_s4, ch_s16, config['num_seg_classes'], normals_ch=3)
         self.fpn_neck     = LightFPNNeck(ch_s8, ch_s16, ch_s32, fpn_ch=FPN_CH)
@@ -827,6 +874,9 @@ class FusedHexapodModel(nn.Module):
                 features_l[1], features_r[1], features_l[0], x_left,
                 normals_s4=normals_for_stereo,
                 geo_features_l=geo_feat_l, geo_features_r=geo_feat_r)
+            if self.convex_up is not None:                                      # [1.8]
+                self.last_disp_s4 = disp_s4
+                disp_s4 = self.convex_up(disp_s4, features_l[0])                # Vollbild, Vollbild-px
         else:
             disp_s4, disp_s8 = None, None
 
@@ -1002,8 +1052,8 @@ class GeometryWrapper(nn.Module):
         self.geo_stem = m.geo_stem
         self.normals_head = m.normals_head
         self.stereo_head = m.stereo_head
-        
-    
+        self.convex_up = getattr(m, 'convex_up', None)                          # [1.8]
+
     def forward(self, f_s4_l, f_s8_l, f_s4_r, f_s8_r):
         geo_feat_l = self.geo_stem(f_s4_l)
         geo_feat_r = self.geo_stem(f_s4_r)
@@ -1012,6 +1062,8 @@ class GeometryWrapper(nn.Module):
             f_s8_l, f_s8_r, f_s4_l, None,
             normals_s4=normals_s4,
             geo_features_l=geo_feat_l, geo_features_r=geo_feat_r)
+        if self.convex_up is not None:                                          # [1.8] 4. Ausgang disp_full
+            return disp_s4, normals_s4, disp_s8, self.convex_up(disp_s4, f_s4_l)
         return disp_s4, normals_s4, disp_s8
 
 
