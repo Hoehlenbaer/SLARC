@@ -1,7 +1,8 @@
 """
 check_det_decode.py — Prüft die Dekodierung der YOLO-Köpfe gegen die FP32-Referenz (WSL)
 
-Version 1.3 (07.12.2026)
+Version 1.4 (11.12.2026)
+    1.4: OnnxChain akzeptiert getrennte Detection-Ausgänge (step1 --split-det, reg/obj/cls 4/1/41).
     1.3: getrennte Detection-Ausgänge (step1 --split-det) werden vor der Zuordnung zusammengefügt.
     1.2: Standard-HAR-Ordner im Archiv (Archive/Models_bis_V5.2/deploy/V5.2_…).
     1.1: FP32-Referenz standardmäßig aus den HAR-Dateien (Hailo-DFC, --ref har), weil die
@@ -145,7 +146,8 @@ class OnnxChain:
             else:
                 sys.exit(f"ONNX für {part} fehlt in {onnx_dir} (erwartet hexapod_v5_{part}[_simplified].onnx)")
         det_out = [o.shape for o in self.s['detection'].get_outputs()]
-        if not any(sh and sh[1] == dd.HEAD_CH for sh in det_out):
+        split = any(sh and sh[1] == hl.DETECTION_SPLIT_CH[2] for sh in det_out)   # [1.4] --split-det
+        if not split and not any(sh and sh[1] == dd.HEAD_CH for sh in det_out):
             sys.exit(f"ONNX-Detection hat keine Köpfe mit {dd.HEAD_CH} Kanälen ({det_out}) – falsches Modell?")
 
     def _run(self, part, feed):
