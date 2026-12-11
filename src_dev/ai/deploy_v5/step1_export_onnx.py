@@ -1,7 +1,8 @@
 """
 step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
 
-Version 1.8 (11.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+Version 1.9 (11.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+    1.9: --clamp-normals: Normalen-Ausgang der Geometry auf [−1, 1] begrenzt (fused_hexapod_v5 1.10).
     1.8: --stereo-impl shiftconv|shiftconv_same (fused_hexapod_v5 1.9), Voreinstellung bleibt factored.
     1.7: convex_up aus dem Checkpoint (v5_config); Geometry dann mit 4. Ausgang 'disp_full' (1×480×640,
          Vollbild-px). hef_layout/ai_worker kennen diesen Ausgang noch nicht.
@@ -304,7 +305,12 @@ def main():
     ap.add_argument('--image', help='Optional: Testbild (grau 640×480) für die Backbone-Prüfung')
     ap.add_argument('--split-det', action='store_true',
                     help='[1.5] Detection: reg/obj/cls je Skala als eigene Ausgänge (statt 46-Kanal-Concat)')
+    ap.add_argument('--clamp-normals', action='store_true',
+                    help='[1.9] Normalen auf [-1, 1] begrenzen (bessere 8-Bit-Auflösung, rechnerisch gleich)')
     args = ap.parse_args()
+    if args.clamp_normals:                                               # [1.9]
+        import functools
+        PARTS['geometry']['wrapper'] = functools.partial(fh.GeometryWrapper, clamp_normals=True)
     if args.split_det:                                                   # [1.5]
         import functools
         PARTS['detection']['wrapper'] = functools.partial(fh.DetectionWrapper, split=True)
@@ -320,6 +326,7 @@ def main():
     set_stereo_impl(model, args.stereo_impl)
     info['stereo_impl'] = args.stereo_impl
     info['split_det'] = bool(args.split_det)                             # [1.5]
+    info['clamp_normals'] = bool(args.clamp_normals)                     # [1.9]
     if args.split_det:
         print("   Detection: getrennte Ausgänge reg/obj/cls je Skala")
     if args.stereo_impl != 'slices':

@@ -1,7 +1,7 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.9 (11.12.2026)
+Version 1.10 (11.12.2026)
     1.1: Variante "sliced" des Stereo-Heads aus FusedHexapodModel_V5_2-Phase-1.py (Trainingslauf B,
          22.–28.05.2026, bis step 145636): je Disparitätsstufe 1×1-Conv 32→4, dann 96→96→24, statt
          einer 1×1-Conv 768→96 (Lauf A = Deploy-Notebook V5.2). Wahl über V5_CONFIG['sliced_cost_volume'];
@@ -17,6 +17,9 @@ Version 1.9 (11.12.2026)
          stereo_eval_gt.py. Export unverändert.
     1.5: optionales Hourglass im sliced-Head (cost_hourglass.py, V5_CONFIG['cost_hourglass']) zwischen
          cv_reduction und post_corr; step1 erkennt es an stereo_head.cost_hourglass.*.
+    1.10: GeometryWrapper(clamp_normals=True) begrenzt die Normalen auf [−1, 1] (nur Export; Einheitsvektoren,
+          rechnerisch gleich). V5.3T-Pipeline: Normalen-Ausgang kalibriert auf [−4,0; 6,1], 205 von 256 Codes
+          außerhalb ±1 → nur ≈ 50 Codes für den genutzten Bereich.
     1.9: impl 'shiftconv' / 'shiftconv_same' (nur Export, gleiche Gewichte): die 23 Verschiebungen von 'factored'
          (je Pad + Slice, auf Hailo je eine Schicht mit Steuerkosten) in EINE Conv auf R eingerechnet – Kern
          1×D, Gruppe d nur in Spalte D−1−d belegt (W_R[d]). 'shiftconv': Pad links D−1 + Conv ohne Padding,
@@ -1064,8 +1067,9 @@ class BackboneWrapper(nn.Module):
 
 
 class GeometryWrapper(nn.Module):
-    def __init__(self, m):
+    def __init__(self, m, clamp_normals=False):
         super().__init__()
+        self.clamp_normals = clamp_normals                                      # [1.10]
         self.geo_stem = m.geo_stem
         self.normals_head = m.normals_head
         self.stereo_head = m.stereo_head
@@ -1075,6 +1079,8 @@ class GeometryWrapper(nn.Module):
         geo_feat_l = self.geo_stem(f_s4_l)
         geo_feat_r = self.geo_stem(f_s4_r)
         normals_s4 = self.normals_head(f_s4_l, f_s8_l, None, geo_features=geo_feat_l)
+        if self.clamp_normals:                                                  # [1.10] vor beiden Verwendungen
+            normals_s4 = torch.clamp(normals_s4, -1.0, 1.0)
         disp_s4, disp_s8 = self.stereo_head(
             f_s8_l, f_s8_r, f_s4_l, None,
             normals_s4=normals_s4,
