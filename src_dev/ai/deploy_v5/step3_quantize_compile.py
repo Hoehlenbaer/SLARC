@@ -1,7 +1,7 @@
 """
 step3_quantize_compile.py — Schritt 3: ONNX → HAR → Quantisierung → HEF (Hailo-8)
 
-Version 1.7 (11.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
+Version 1.8 (11.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
 
 Ersetzt quantizer_split_v5-1.py. Unterschiede, mit Grund:
     - Kalibrierdaten für Geometry/Detection rechnet die FP32-ONNX-Kette aus Schritt 1 (onnxruntime),
@@ -21,6 +21,8 @@ Kontexte nur mit hailortcli parse-hef prüfen, die Log-Zeilen „partition to N 
     1.1: Schalter --compiler-level (überschreibt den Wert je Teil, ohne Angabe gilt die Tabelle PARTS).
     1.2: Tabelle PARTS wieder wie V5.2 (max/max/2); 1.1 hatte fälschlich die DFC-Voreinstellung als Standard.
     1.4: input_map(strict=False) für den Compile-Test.
+    1.8: --max-control U: max_control_utilization im resources_param (Standard 0,7). Compile-Test 1.11:
+         shiftconv + 0,9 → Geometry 1 Kontext, Pi 221 FPS (hailortcli) statt 65 FPS bei 3 Kontexten.
     1.7: --qft-epochs N: post_quantization_optimization(finetune, epochs=N, dataset_size=n_calib) im Model-Script
          (Distill-Loss fiel bei V5.3T nach 4 Epochen noch; Geometry-Quantisierung kostet 1,7 Punkte bad3).
     1.6: Endknoten aus den Ausgängen der ONNX-Datei (für getrennte Detection-Ausgänge, step1 --split-det).
@@ -191,7 +193,7 @@ def output_feeders(hn):
 
 
 def write_alls(path, part, hn, har_inputs, opt, calibset_size, compiler_level=None, clip=None,
-               clip_layers='outputs', qft_epochs=None, qft_dataset=None):
+               clip_layers='outputs', qft_epochs=None, qft_dataset=None, max_control=None):
     cfg = PARTS[part]
     level = compiler_level if compiler_level is not None else cfg['compiler_level']   # [1.1]
     pools = {}
@@ -206,6 +208,9 @@ def write_alls(path, part, hn, har_inputs, opt, calibset_size, compiler_level=No
     for e in cfg.get('extra', []):                                                      # [1.3]
         if e.startswith('resources_param') and str(level) not in ('0', '1'):
             continue                                  # laut quantizer_split_v5-2.py nicht mit Level 2/max
+        if max_control and e.startswith('resources_param'):                             # [1.8]
+            assert 'max_control_utilization=0.7' in e, e
+            e = e.replace('max_control_utilization=0.7', f'max_control_utilization={max_control}')
         lines.append(e)
     if calibset_size:
         lines.append(f"model_optimization_config(calibration, batch_size=4, calibset_size={calibset_size})")
@@ -299,7 +304,7 @@ def process(part, args, feats):
     print(f"② Eingänge: {', '.join(f'{k} → {hl.short(v)}' for k, v in har_inputs.items())}")
     alls = os.path.join(out, f'{part}_script.alls')
     lines = write_alls(alls, part, hn, har_inputs, args.opt, args.calibset_size, args.compiler_level,
-                       args.clip, args.clip_layers, args.qft_epochs, args.n_calib)
+                       args.clip, args.clip_layers, args.qft_epochs, args.n_calib, args.max_control)
     print("③ Model-Script:\n      " + "\n      ".join(lines))
 
     print(f"④ Kalibrierdaten")
@@ -362,6 +367,8 @@ def main():
     ap.add_argument('--calibset-size', type=int, default=0,
                     help='Bilder für die Kalibrierung im DFC (0 = DFC-Standard 64)')
     ap.add_argument('--out-dir', help='[1.5] Ausgaben hierhin statt nach --dir (Eingaben bleiben in --dir)')
+    ap.add_argument('--max-control', type=float,
+                    help='[1.8] max_control_utilization für Teile mit resources_param (Geometry), Standard 0.7')
     ap.add_argument('--qft-epochs', type=int, help='[1.7] QFT-Epochen (Standard des DFC bei Level 2: 4)')
     ap.add_argument('--quantize-only', action='store_true', help='[1.5] nur quantisieren, HAR speichern, kein Compile')
     ap.add_argument('--clip', type=float, help='[1.5] activation_clipping, oberes Perzentil (z. B. 99.99)')
