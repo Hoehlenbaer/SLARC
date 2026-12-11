@@ -1,7 +1,8 @@
 """
 step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
 
-Version 1.7 (10.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+Version 1.8 (11.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+    1.8: --stereo-impl shiftconv|shiftconv_same (fused_hexapod_v5 1.9), Voreinstellung bleibt factored.
     1.7: convex_up aus dem Checkpoint (v5_config); Geometry dann mit 4. Ausgang 'disp_full' (1×480×640,
          Vollbild-px). hef_layout/ai_worker kennen diesen Ausgang noch nicht.
     1.1: erkennt die Stereo-Head-Variante an den Gewichten (stereo_head.slice_reduce.* = "sliced",
@@ -298,7 +299,7 @@ def main():
     ap.add_argument('--out', default=os.path.expanduser('~/slarc_models/V5.3'))
     ap.add_argument('--opset', type=int, default=13)
     ap.add_argument('--no-simplify', action='store_true')
-    ap.add_argument('--stereo-impl', choices=['slices', 'grouped', 'factored'], default='factored',
+    ap.add_argument('--stereo-impl', choices=['slices', 'grouped', 'factored', 'shiftconv', 'shiftconv_same'], default='factored',
                     help="Nur Lauf B: Rechenweg der Slice-Reduktion im Export (mathematisch gleich)")
     ap.add_argument('--image', help='Optional: Testbild (grau 640×480) für die Backbone-Prüfung')
     ap.add_argument('--split-det', action='store_true',

@@ -1,7 +1,15 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.10 (11.12.2026)
+Version 1.11 (11.12.2026)
+    1.11: Steuerlast senken (Control-Utilization war begrenzend, Compute 8–49 %). Varianten mit dem echten
+          Modellkopf convex_up (fused_hexapod_v5 1.8 = Form, die trainiert wird), Grundlage hgdef_factored:
+          cx_ref            wie trainiert (factored, Control 0,7) – entspricht up_convex_full
+          cx_ctrl80/90      resources_param max_control_utilization 0,8 / 0,9
+          cx_shift          impl 'shiftconv': 23 Verschiebungen (Pad+Slice) als eine Conv 1×24
+          cx_shift_same     impl 'shiftconv_same': Conv 1×47 mit symmetrischem Padding (ohne Pad-Schicht)
+          cx_shift_ctrl90   shiftconv + Control 0,9
+          Ausgänge: disp_s4, normals_s4, disp_s8, disp_full.
     1.10: compile.log war leer: die hailo-Logger entstehen erst mit ClientRunner (vorher nicht gefunden) und
           schreiben über eigene Handler, an redirect_stdout vorbei. Jetzt Logger nach dem Anlegen des Runners
           erneut einsammeln, und compile.log enthält zusätzlich hailo_sdk.core.log dieses Laufs; Kontexte
@@ -45,6 +53,9 @@ Compiler wie Schritt 3 (Geometry Level 1 + context_switch + resources_param 0.7,
 --compiler-level zum Vergleich:
     python compile_test_geometry.py compile --out ~/slarc_models/compile_test
     → je Variante <var>/geometry.hef, <var>/compile.log; Tabelle mit Kontexten (aus dem Compile-Log gelesen)
+[1.11] Steuerlast (Vergleich gegen up_convex_full, bereits erfolgreich kompiliert):
+    python compile_test_geometry.py export  --out ~/slarc_models/compile_test_ctrl --variants up_convex_full cx_ref cx_ctrl80 cx_ctrl90 cx_shift cx_shift_same cx_shift_ctrl90
+    python compile_test_geometry.py compile --out ~/slarc_models/compile_test_ctrl --variants up_convex_full cx_ref cx_ctrl80 cx_ctrl90 cx_shift cx_shift_same cx_shift_ctrl90
 [1.9] Hochskalier-Varianten (Vergleich gegen hgdef_factored = heutiger Stand):
     python compile_test_geometry.py export  --out ~/slarc_models/compile_test_up --variants hgdef_factored up_cpu up_convex_s4 up_convex_full up_refine
     python compile_test_geometry.py compile --out ~/slarc_models/compile_test_up --variants hgdef_factored up_cpu up_convex_s4 up_convex_full up_refine
@@ -94,6 +105,13 @@ VARIANTS = {
     'up_convex_s4':    dict(hourglass=True, impl='factored', up='convex_s4'),
     'up_convex_full':  dict(hourglass=True, impl='factored', up='convex_full'),
     'up_refine':       dict(hourglass=True, impl='factored', up='refine'),
+    # [1.11] echter convex_up-Kopf, Steuerlast
+    'cx_ref':          dict(hourglass=True, impl='factored', cx=True),
+    'cx_ctrl80':       dict(hourglass=True, impl='factored', cx=True, ctrl=0.8),
+    'cx_ctrl90':       dict(hourglass=True, impl='factored', cx=True, ctrl=0.9),
+    'cx_shift':        dict(hourglass=True, impl='shiftconv', cx=True),
+    'cx_shift_same':   dict(hourglass=True, impl='shiftconv_same', cx=True),
+    'cx_shift_ctrl90': dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.9),
 }
 GEO_INPUTS = {'f_s4_l': [1, 64, 120, 160], 'f_s8_l': [1, 128, 60, 80],
               'f_s4_r': [1, 64, 120, 160], 'f_s8_r': [1, 128, 60, 80]}
@@ -108,6 +126,8 @@ UP_IO = {                                                  # [1.9] zusätzliche 
 
 def io_of(v):
     """[1.9] Eingänge und Ausgänge einer Variante."""
+    if v.get('cx'):                                                          # [1.11]
+        return dict(GEO_INPUTS), GEO_OUTPUTS + ['disp_full']
     extra_in, extra_out = UP_IO.get(v.get('up'), ({}, []))
     return {**GEO_INPUTS, **extra_in}, GEO_OUTPUTS + extra_out
 
@@ -180,7 +200,11 @@ def export(args):
     torch.manual_seed(args.seed)
     for name in args.variants:
         v = VARIANTS[name]
-        model = s1.build_model(sliced=v.get('sliced', True), hourglass=v['hourglass'])
+        model = s1.build_model(sliced=v.get('sliced', True), hourglass=v['hourglass'],
+                               extra={'convex_up': True} if v.get('cx') else None)        # [1.11]
+        if v.get('cx'):
+            for p in model.convex_up.mask_head.parameters():                    # Zufall statt bilinear-Start
+                torch.nn.init.normal_(p, std=0.05)
         if v['hourglass']:                       # Zufallswerte statt Null-Start, damit nichts wegoptimiert wird
             if v.get('hg'):                                                         # [1.4]
                 from cost_hourglass import CostHourglass
@@ -273,6 +297,13 @@ def compile_all(args):
                             har_inputs[o] = lname
             alls = os.path.join(d, 'geometry_script.alls')
             s3.write_alls(alls, 'geometry', hn, har_inputs, args.opt, args.n_calib, args.compiler_level)
+            ctrl = VARIANTS[name].get('ctrl')                                    # [1.11]
+            if ctrl:
+                with open(alls) as f:
+                    txt = f.read()
+                assert 'max_control_utilization=0.7' in txt, "resources_param fehlt im Model-Script"
+                with open(alls, 'w') as f:
+                    f.write(txt.replace('max_control_utilization=0.7', f'max_control_utilization={ctrl}'))
             calib = {}
             for onnx_name, layer in har_inputs.items():
                 n, c, h, w = ins[onnx_name]

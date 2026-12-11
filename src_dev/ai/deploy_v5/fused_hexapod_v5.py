@@ -1,7 +1,7 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.8 (10.12.2026)
+Version 1.9 (11.12.2026)
     1.1: Variante "sliced" des Stereo-Heads aus FusedHexapodModel_V5_2-Phase-1.py (Trainingslauf B,
          22.–28.05.2026, bis step 145636): je Disparitätsstufe 1×1-Conv 32→4, dann 96→96→24, statt
          einer 1×1-Conv 768→96 (Lauf A = Deploy-Notebook V5.2). Wahl über V5_CONFIG['sliced_cost_volume'];
@@ -17,6 +17,10 @@ Version 1.8 (10.12.2026)
          stereo_eval_gt.py. Export unverändert.
     1.5: optionales Hourglass im sliced-Head (cost_hourglass.py, V5_CONFIG['cost_hourglass']) zwischen
          cv_reduction und post_corr; step1 erkennt es an stereo_head.cost_hourglass.*.
+    1.9: impl 'shiftconv' / 'shiftconv_same' (nur Export, gleiche Gewichte): die 23 Verschiebungen von 'factored'
+         (je Pad + Slice, auf Hailo je eine Schicht mit Steuerkosten) in EINE Conv auf R eingerechnet – Kern
+         1×D, Gruppe d nur in Spalte D−1−d belegt (W_R[d]). 'shiftconv': Pad links D−1 + Conv ohne Padding,
+         'shiftconv_same': Kern 1×(2D−1) mit symmetrischem Padding (kein separates Pad, doppelte Rechenmenge).
     1.8: V5_CONFIG['convex_up'] (Standard False): konvexes Hochskalieren der Disparität s4 → s1 (RAFT) in der
          Hailo-Form von compile_test_geometry up_convex_full (DepthToSpace, eine Softmax über 9 Kanäle).
          Mit convex_up liefert FusedHexapodModel.forward an erster Stelle die Disparität in voller Auflösung
@@ -611,6 +615,19 @@ class CorrelationStereoHeadSliced(nn.Module):
             parts = [p[:, :k]] + [F.pad(p[:, d * k:(d + 1) * k], (d, 0, 0, 0))[:, :, :, :-d]
                                   for d in range(1, D)]
             return F.relu6(q + torch.cat(parts, dim=1))
+        if self.impl in ('shiftconv', 'shiftconv_same'):                     # [1.9]
+            q = F.conv2d(feat_l, w[:, :C])
+            k = w.shape[0] // D
+            wr = w[:, C:, 0, 0]                                              # [4·D, C]
+            kw = D if self.impl == 'shiftconv' else 2 * D - 1
+            ker = wr.new_zeros(w.shape[0], C, 1, kw)
+            for d in range(D):
+                ker[d * k:(d + 1) * k, :, 0, D - 1 - d] = wr[d * k:(d + 1) * k]
+            if self.impl == 'shiftconv':
+                p = F.conv2d(F.pad(feat_r, (D - 1, 0, 0, 0)), ker)
+            else:
+                p = F.conv2d(feat_r, ker, padding=(0, D - 1))
+            return F.relu6(q + p)
         raise ValueError(f"unbekannte impl {self.impl!r}")
 
     def forward(self, l_s8, r_s8, l_s4, l_img_raw, normals_s4=None, geo_features_l=None, geo_features_r=None):
