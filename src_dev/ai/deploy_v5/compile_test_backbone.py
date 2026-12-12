@@ -1,8 +1,14 @@
 """
 compile_test_backbone.py — Compile-Test Backbone-Kandidaten für den Hailo-8 (Zufallsgewichte)
 
-Version 1.0 (12.12.2026)          Environments: Teil 1 stereo_wsl (torch, timm, onnx, onnxsim),
+Version 1.1 (12.12.2026)          Environments: Teil 1 stereo_wsl (torch, timm, onnx, onnxsim),
                                                 Teil 2 hailo8_dfc (hailo_sdk_client)
+
+1.1 (12.12.2026, Befund erster Lauf): (a) ChannelAligner setzt bei gleicher Kanalzahl nn.Identity ein
+    (resnet18, regnetx_008: s4 = 64, s8 = 128) – dann fehlen die Endknoten '/aligner/align_sX/Conv' →
+    MisspellNodeError. Jetzt immer eine 1×1-Conv je Stufe wie im echten Netz. (b) Endknoten werden aus dem
+    ONNX gelesen (Knoten, der den Ausgang erzeugt). (c) compile_test.json nach jeder Variante geschrieben.
+    regnetx_004: „model output is not the same after the optimization“ – offen, siehe compile.log.
 
 Frage (Marco, 12.12.2026): Begrenzt MobileNetV2 das Netz? Der Backbone braucht in der Pipeline 23 von 43,5 ms
 (V5.3S), obwohl er am wenigsten rechnet; Depthwise-Faltungen lasten auf dem Hailo vor allem die Steuerung aus.
@@ -79,6 +85,9 @@ def build(name):
             super().__init__()
             self.backbone = m
             self.aligner = ChannelAligner(*ch, *TARGET)
+            for k, (ci, co) in zip(('align_s4', 'align_s8', 'align_s16', 'align_s32'), zip(ch, TARGET)):
+                if isinstance(getattr(self.aligner, k), nn.Identity):            # [1.1] immer eine Conv
+                    setattr(self.aligner, k, nn.Conv2d(ci, co, 1, bias=False))
 
         def forward(self, x):
             f = self.aligner(self.backbone(x))
@@ -135,6 +144,14 @@ def export(args):
         json.dump(rows, f, indent=2)
 
 
+def end_nodes(path):
+    """[1.1] Namen der Knoten, die die Ausgänge f_s4 … f_s32 erzeugen (Reihenfolge wie OUTS)."""
+    import onnx
+    g = onnx.load(path).graph
+    prod = {o: n.name for n in g.node for o in n.output}
+    return [prod[o] for o in OUTS]
+
+
 def compile_all(args):
     from hailo_sdk_client import ClientRunner
     import step3_quantize_compile as s3
@@ -171,8 +188,10 @@ def compile_all(args):
                     roots.append(logging.getLogger(n))
             for lg in roots:
                 lg.addHandler(cap)
+            ends = end_nodes(src)                                                # [1.1]
+            print(f"   Endknoten: {ends}")
             runner.translate_onnx_model(src, 'hexapod_v5_backbone_simplified', start_node_names=['input_layer1'],
-                                        end_node_names=OUTS, net_input_shapes={'input_layer1': [1, 1, 480, 640]})
+                                        end_node_names=ends, net_input_shapes={'input_layer1': [1, 1, 480, 640]})
             har_inputs, hn = s3.input_map(runner, 'backbone', strict=False)
             alls = os.path.join(d, 'backbone_script.alls')
             s3.write_alls(alls, 'backbone', hn, har_inputs, args.opt, args.n_calib, args.compiler_level)
@@ -204,6 +223,8 @@ def compile_all(args):
                'gmac': info.get(name, {}).get('gmac'), 'params_m': info.get(name, {}).get('params_m')}
         rows.append(row)
         print(f"   → {'✅' if ok else '❌'} Kontexte {row['contexts']}, HEF {row['hef_kb']} KB, {row['minutes']} min")
+        with open(os.path.join(args.out, 'compile_test.json'), 'w') as f:      # [1.1] nach jeder Variante
+            json.dump(rows, f, indent=2)
     print("\nVariante       ok  Kontexte  GMAC  Param M  HEF KB  min")
     for r in rows:
         print(f"{r['variant']:14} {'✅' if r['ok'] else '❌'}  {str(r['contexts']):>8}  {str(r['gmac']):>5}  "
