@@ -1,7 +1,7 @@
 """
 compile_test_backbone.py — Compile-Test Backbone-Kandidaten für den Hailo-8 (Zufallsgewichte)
 
-Version 1.1 (12.12.2026)          Environments: Teil 1 stereo_wsl (torch, timm, onnx, onnxsim),
+Version 1.2 (12.12.2026)          Environments: Teil 1 stereo_wsl (torch, timm, onnx, onnxsim),
                                                 Teil 2 hailo8_dfc (hailo_sdk_client)
 
 1.1 (12.12.2026, Befund erster Lauf): (a) ChannelAligner setzt bei gleicher Kanalzahl nn.Identity ein
@@ -9,6 +9,12 @@ Version 1.1 (12.12.2026)          Environments: Teil 1 stereo_wsl (torch, timm, 
     MisspellNodeError. Jetzt immer eine 1×1-Conv je Stufe wie im echten Netz. (b) Endknoten werden aus dem
     ONNX gelesen (Knoten, der den Ausgang erzeugt). (c) compile_test.json nach jeder Variante geschrieben.
     regnetx_004: „model output is not the same after the optimization“ – offen, siehe compile.log.
+1.2 (12.12.2026, Befund zweiter Lauf): resnet18/regnetx_008 brachen nach „Remove layer … has no effect“ ab.
+    Ursache: timm initialisiert das letzte BN-Gamma jedes Residualblocks mit 0 (zero_init_last). Nach dem
+    BN-Falten sind die Gewichte des Zweigs null, der DFC entfernt Conv und ew_add (resnet18: 8, regnetx_008:
+    16 Blöcke) – vermutlich auch die Ursache bei regnetx_004. Jetzt werden alle BN-Parameter zufällig
+    ungleich null gesetzt (wie bei trainierten Gewichten). Optional --pretrained (ImageNet, Download über timm).
+    Fehlermeldung jetzt auch in der Konsole; Kontexte nur bei Erfolg.
 
 Frage (Marco, 12.12.2026): Begrenzt MobileNetV2 das Netz? Der Backbone braucht in der Pipeline 23 von 43,5 ms
 (V5.3S), obwohl er am wenigsten rechnet; Depthwise-Faltungen lasten auf dem Hailo vor allem die Steuerung aus.
@@ -62,7 +68,8 @@ VARIANTS = {
 OUTS = ['f_s4', 'f_s8', 'f_s16', 'f_s32']
 
 
-def build(name):
+def build(name, pretrained=False):
+    import torch
     import torch.nn as nn
     if VARIANTS[name] == 'ref':
         with contextlib.redirect_stdout(io.StringIO()):
@@ -74,7 +81,16 @@ def build(name):
     m = timm.create_model(VARIANTS[name], pretrained=False, features_only=True, in_chans=1)
     red = m.feature_info.reduction()
     idx = [red.index(s) for s in (4, 8, 16, 32)]
-    m = timm.create_model(VARIANTS[name], pretrained=False, features_only=True, in_chans=1, out_indices=idx)
+    m = timm.create_model(VARIANTS[name], pretrained=pretrained, features_only=True, in_chans=1, out_indices=idx)
+    if not pretrained:                                          # [1.2] kein Gamma = 0 (zero_init_last)
+        g = torch.Generator().manual_seed(0)
+        for bn in m.modules():
+            if isinstance(bn, nn.modules.batchnorm._BatchNorm):
+                n = bn.num_features
+                bn.weight.data = torch.rand(n, generator=g) + 0.5
+                bn.bias.data = torch.randn(n, generator=g) * 0.1
+                bn.running_mean.data = torch.randn(n, generator=g) * 0.1
+                bn.running_var.data = torch.rand(n, generator=g) + 0.5
     if 'repvgg' in name:                                        # Deploy-Form: nur 3×3-Conv + ReLU
         from timm.utils.model import reparameterize_model
         m = reparameterize_model(m)
@@ -124,7 +140,7 @@ def export(args):
     for name in args.variants:
         d = os.path.join(args.out, name)
         os.makedirs(d, exist_ok=True)
-        w = build(name)
+        w = build(name, args.pretrained)
         x = torch.randn(1, 1, 480, 640)
         g = gmac(w, x)
         params = sum(p.numel() for p in w.parameters()) / 1e6
@@ -206,6 +222,7 @@ def compile_all(args):
             log, ok = "\n".join(cap.lines) + "\n" + stdout.getvalue(), True
         except Exception as e:
             log, ok = "\n".join(cap.lines) + f"\nFEHLER: {e!r}", False
+            print(f"   FEHLER: {e!r}"[:400])                                    # [1.2]
         finally:
             for lg in roots:
                 lg.removeHandler(cap)
@@ -217,7 +234,7 @@ def compile_all(args):
                 log += "\n\n===== hailo_sdk.core.log =====\n" + f.read()
         with open(os.path.join(d, 'compile.log'), 'w') as f:
             f.write(log)
-        row = {'variant': name, 'ok': ok, 'contexts': contexts_from_log(log),
+        row = {'variant': name, 'ok': ok, 'contexts': contexts_from_log(log) if ok else None,   # [1.2]
                'minutes': round((time.time() - t0) / 60, 1),
                'hef_kb': round(os.path.getsize(hef) / 1024) if hef else None,
                'gmac': info.get(name, {}).get('gmac'), 'params_m': info.get(name, {}).get('params_m')}
@@ -244,6 +261,7 @@ def main():
     ap.add_argument('--n-calib', type=int, default=64)
     ap.add_argument('--calib-dir', help='Ordner mit calib_left.npy (step2) statt Zufallsbildern')
     ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--pretrained', action='store_true', help='[1.2] ImageNet-Gewichte über timm (Download)')
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     export(args) if args.step == 'export' else compile_all(args)
