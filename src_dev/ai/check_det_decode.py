@@ -1,7 +1,8 @@
 """
 check_det_decode.py — Prüft die Dekodierung der YOLO-Köpfe gegen die FP32-Referenz (WSL)
 
-Version 1.5 (12.12.2026)
+Version 1.6 (12.12.2026)
+    1.6: Geometry-Tabelle am Schlüssel erkannt statt über die Objekt-Identität (disp_full wurde sonst nicht zugeordnet).
     1.5: optionaler Geometry-Ausgang disp_full (convex_up) wird zugeordnet und durchgereicht.
     1.4: OnnxChain akzeptiert getrennte Detection-Ausgänge (step1 --split-det, reg/obj/cls 4/1/41).
     1.3: getrennte Detection-Ausgänge (step1 --split-det) werden vor der Zuordnung zusammengefügt.
@@ -110,7 +111,7 @@ def collect_images(args):
 def _to_roles(hwc_arrays, table):
     """Liste von Arrays (N,H,W,C) → Dict Rolle → Array, Zuordnung über die Form."""
     out = {}
-    full = {**table, **hl.GEOMETRY_OPT_SHAPES} if table is hl.GEOMETRY_OUT_SHAPES else table   # [1.5]
+    full = {**table, **hl.GEOMETRY_OPT_SHAPES} if 'disp_s4' in table else table   # [1.5] [1.6] nicht über 'is'
     for a in hl.merge_split_det(hwc_arrays):                          # [1.3]
         role = hl.role_by_shape(a.shape[1:], full)
         if role is None or role in out:
