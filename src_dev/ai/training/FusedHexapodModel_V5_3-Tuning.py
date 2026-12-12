@@ -3,8 +3,16 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.7 (10.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.9 (12.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.9: V5['convex_up_s4'] (konvexes Hochskalieren s8 → s4 vor der Refiner-Korrektur, braucht fused_hexapod_v5
+         1.11), Lernratengruppe 'convex' auch dafür, neue Tensoren beim Laden gemeldet. CONFIG['refine_nearest']:
+         Refiner zieht disp_s8 nearest hoch wie im Export bis fused_hexapod_v5 1.10 (nur Messung, mit eval_only).
+    1.8: STEP-Label für Stufenstirnen und Bordsteine (Befund Seg-Lauf 11.12.2026: Bordsteinkanten wurden WALL).
+         Senkrechte Flächen (WALL) in einer Bildspalte, deren Höhe 3–25 cm im SLARC-Maßstab beträgt und die
+         oben und unten an Boden grenzen (WALKABLE/TERRAIN/STEP innerhalb von 4 px), werden STEP. Höhe aus
+         Tiefe und fy (Kamera-y). TartanGround zeigt die SLARC-Ansicht vergrößert (Kamerahöhe ≈ 0,67 statt
+         0,175 m) → Höhengrenzen dort × CONFIG['tg_scene_scale'] (3,8). CONFIG['step_h_range'], 'step_riser'.
     1.7: V5['convex_up'] (Standard False): konvexes Hochskalieren s4 → s1 (fused_hexapod_v5 1.8, Hailo-Form
          up_convex_full). Hauptverlust dann auf voller Auflösung, Hilfsverlust L1 auf disp_s4
          (CONFIG['convex_aux_w']), eigene Lernratengruppe 'convex'. Start von einem Checkpoint ohne den Kopf:
@@ -129,6 +137,7 @@ CONFIG = {
     'lr_mult': {'backbone': 0.05, 'stereo': 1.0, 'hourglass': 2.0, 'convex': 2.0, 'normals': 1.0, 'seg': 0.2,
                 'other': 0.2},                                                                  # [1.7] convex
     # [1.5] normals, [1.6] seg (0,2 = wie bisher in 'other'; Seg-Lauf: 1,0)
+    'refine_nearest': False,          # [1.9] Refiner nearest wie im bisherigen Export (nur Messung)
     'convex_aux_w': 0.5,              # [1.7] Hilfsverlust L1 auf disp_s4 bei convex_up
     'score': 'bad3',                  # [1.6] 'bad3' (Stereo) oder 'seg' (100 − segT_miou) für best/Stopp
     'eval_every': 500, 'eval_pairs': 128, 'save_every': 1000,                                         # [1.5] 64 → 128
@@ -143,6 +152,9 @@ CONFIG = {
     'tg_root': f'{HOME}/datasets/TartanGround',             # T6; leer/fehlend → nur TartanAir
     'tg_ratio': 0.6, 'tg_holdout_every': 7,                 # jede 7. Umgebung (sortiert) nur zur Auswertung
     'tartan_fx': 320.0, 'tartan_fy': 320.0, 'tartan_baseline': 0.25,
+    'step_riser': True,                                     # [1.8] Stufenstirnen/Bordsteine → STEP
+    'step_h_range': (0.03, 0.25),                           # [1.8] Höhe einer Stufe in m, SLARC-Maßstab
+    'tg_scene_scale': 3.8,                                  # [1.8] TG-Kamera 0,67 m / SLARC 0,175 m
     'tg_crop': (568, 426),                                  # → fx = 320·640/568 ≈ 360,6 (SLARC)
     # T7 Augmentierung
     'zoom_prob': 0.5, 'zoom_range': (1.0, 1.6), 'photo_prob': 0.8,
@@ -162,6 +174,7 @@ V5 = {
     'feat_norm_eps': 'auto',       # T10 ('auto' oder Zahl; 1e-4 = wie Lauf B)
     'grad_right': True,            # T8
     'convex_up': False,            # [1.7] konvexes Hochskalieren s4 → s1 (im Startskript T.V5['convex_up'] = True)
+    'convex_up_s4': False,         # [1.9] konvexes Hochskalieren s8 → s4 vor dem Refiner
 }
 SLARC_FB = 0.065 * 360.0           # [1.7] Basis × fx (2,8 mm, 3,45 µm, 1440 → 640 px) ≈ 23,4 px·m
 SEG_CLASS_NAMES = fh.SEG_CLASS_NAMES
@@ -216,6 +229,40 @@ def compute_seg6_from_depth_normals(depth, normals):
     return seg
 
 
+def step_from_risers(seg, depth, fy, h_range, max_gap=4):
+    """[1.8] WALL-Abschnitte je Bildspalte mit Boden darüber und darunter und Höhe in h_range → STEP (1).
+    Höhe = |Y_unten − Y_oben| mit Y = (v − cy)·Z/fy (Kamera-y). Vektorisiert über alle Abschnitte."""
+    H, W = seg.shape
+    wall = seg == 2
+    pad = np.zeros((1, W), bool)
+    d = np.diff(np.vstack([pad, wall, pad]).astype(np.int8), axis=0)       # (H+1, W)
+    sr, sc = np.nonzero(d.T == 1)                                           # Spalte, Startzeile
+    er, ec = np.nonzero(d.T == -1)                                          # Spalte, Endzeile (exkl.)
+    if sr.size == 0:
+        return seg
+    col, top, bot = sr, sc, ec - 1                                          # gleiche Reihenfolge (spaltenweise)
+    floorish = np.isin(seg, (0, 1, 5))
+    above = np.zeros(col.size, bool)
+    below = np.zeros(col.size, bool)
+    for k in range(1, max_gap + 1):
+        ta, tb = top - k, bot + k
+        ia, ib = ta >= 0, tb < H
+        above[ia] |= floorish[ta[ia], col[ia]]
+        below[ib] |= floorish[tb[ib], col[ib]]
+    cy = (H - 1) / 2.0
+    zt, zb = depth[top, col], depth[bot, col]
+    h = np.abs((bot - cy) * zb - (top - cy) * zt) / fy
+    ok = above & below & (zt > 1e-3) & (zb > 1e-3) & (h >= h_range[0]) & (h <= h_range[1])
+    if not ok.any():
+        return seg
+    mark = np.zeros((H + 1, W), np.int32)
+    np.add.at(mark, (top[ok], col[ok]), 1)
+    np.add.at(mark, (bot[ok] + 1, col[ok]), -1)
+    out = seg.copy()
+    out[np.cumsum(mark, axis=0)[:H] > 0] = 1
+    return out
+
+
 def read_depth_png(path):
     """TartanGround: float32 als RGBA-PNG (tartanairpy reader.read_depth)."""
     a = cv2.imread(path, cv2.IMREAD_UNCHANGED)
@@ -240,7 +287,7 @@ def photometric(gray):
     return np.clip(g, 0, 1).astype(np.float32)
 
 
-def stereo_sample(img_l, img_r, depth, fx, fB, augment=True):
+def stereo_sample(img_l, img_r, depth, fx, fB, augment=True, scene_scale=1.0):
     """
     Gemeinsame Aufbereitung TartanAir/TartanGround. img_* BGR 640×480, depth z in m (640×480), fx in px,
     fB = fx·B in px·m. Zoom [T7]: gleicher Faktor s und Ausschnitt für L/R → Disparität ×s, fx ×s.
@@ -270,6 +317,9 @@ def stereo_sample(img_l, img_r, depth, fx, fB, augment=True):
     disp = np.clip(disp, 0, CONFIG['max_disp_pixel'])
     normals, normals_valid = depth_to_normals_np(depth, fx * s, fx * s)
     geo_seg = compute_seg6_from_depth_normals(depth, normals)
+    if CONFIG.get('step_riser', False):                                 # [1.8]
+        lo, hi = CONFIG['step_h_range']
+        geo_seg = step_from_risers(geo_seg, depth, fx * s, (lo * scene_scale, hi * scene_scale))
 
     rgb = torch.from_numpy(cv2.cvtColor(img_l, cv2.COLOR_BGR2RGB)).permute(2, 0, 1).float() / 255.0
     return {
@@ -380,7 +430,7 @@ class TartanGroundDS(Dataset):
             return self[(i + 1) % len(self)]
         l, r = self._crop(l, cv2.INTER_LINEAR), self._crop(r, cv2.INTER_LINEAR)
         depth = self._crop(depth, cv2.INTER_NEAREST)
-        out = stereo_sample(l, r, depth, self.fx, self.fB, self.augment)
+        out = stereo_sample(l, r, depth, self.fx, self.fB, self.augment, CONFIG['tg_scene_scale'])   # [1.8]
         out['src'] = 'tg'
         return out
 
@@ -805,6 +855,10 @@ def build_model():
     new_cu = [k for k in missing if k.startswith('convex_up.')]          # [1.7]
     if new_cu:
         print(f"   Konvexes Hochskalieren neu: {len(new_cu)} Tensoren (startet wie bilinear)")
+    new_c4 = [k for k in missing if '.convex.' in k]                     # [1.9]
+    if new_c4:
+        print(f"   Konvexes Hochskalieren s8→s4 neu: {len(new_c4)} Tensoren (startet wie bilinear)")
+    new_cu = new_cu + new_c4
     missing = [k for k in missing if k not in new_cu]
     if len(missing) != len(new):
         print(f"   ⚠️ fehlend außer Hourglass: {[k for k in missing if k not in new][:5]}")
@@ -815,6 +869,9 @@ def build_model():
         model.eps_from_checkpoint = True
         print(f"   eps aus dem Checkpoint: {model.stereo_head.feat_norm_eps:.4f}")
     model.stereo_head.impl = 'factored'                                 # [1.3] exakt wie slices, schneller
+    if CONFIG.get('refine_nearest'):                                    # [1.9]
+        model.stereo_head.stereo_refine_s4.deploy = True
+        print("   Refiner: nearest (wie Export bis fused_hexapod_v5 1.10)")
     return model.to(DEVICE)
 
 
@@ -868,7 +925,7 @@ def param_groups(model):
             groups['backbone'].append(p)
         elif 'cost_hourglass' in name:
             groups['hourglass'].append(p)
-        elif name.startswith('convex_up.') and 'convex' in m:              # [1.7]
+        elif (name.startswith('convex_up.') or '.convex.' in name) and 'convex' in m:   # [1.7] [1.9]
             groups['convex'].append(p)
         elif name.startswith(('stereo_head.', 'geo_stem.')):
             groups['stereo'].append(p)
