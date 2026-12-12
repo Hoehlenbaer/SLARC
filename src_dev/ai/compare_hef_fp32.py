@@ -1,7 +1,9 @@
 """
 compare_hef_fp32.py — Quantisierungsverlust der HEFs gegenüber FP32 (WSL)
 
-Version 1.2 (07.12.2026)
+Version 1.3 (12.12.2026)
+    1.3: mit convex_up (Geometry-Ausgang disp_full): zusätzlich Fehler auf voller Auflösung gegen FP32
+         ('disp_full') und gegen GT ('gt_full', alle gültigen Pixel 480×640). Bisherige Kennzahlen auf disp_s4.
     1.2: Emulation im Stapel: je Teil ein infer_context für alle Bilder (DFC rechnet intern in Stapeln von
          --batch) statt ein Aufruf je Bild. Ergebnisse unverändert, nur schneller.
     1.1: ohne Pi: Bilder statt Dump (--pairs/--mono wie benchmark_hailo_V6.py, --tartan mit --holdout-file
@@ -157,6 +159,8 @@ def roles(geo, det, i=0):
     r = {k: det[k][i] for k in YOLO + ('seg',)}
     r['normals'] = geo['normals_s4'][i]
     r['disp'] = geo['disp_s4'][i]
+    if 'disp_full' in geo:                                                  # [1.3]
+        r['disp_full'] = geo['disp_full'][i]
     return r
 
 
@@ -338,6 +342,21 @@ def compare(acc, var, ref, test, stereo, gt, args):
         acc.add(var, 'rough', lap4(dt)[plane])
     else:
         acc.add(var, 'rough', lap4(dt))
+    if 'disp_full' in ref and 'disp_full' in test:                          # [1.3]
+        fr, ft = ref['disp_full'][..., 0], test['disp_full'][..., 0]
+        acc.add(var, 'full_err', ft - fr)
+        if gt is not None:
+            xs = np.arange(gt.shape[1])[None, :]
+            vf = (gt > 0) & (gt < 192) & (xs - gt >= 0)
+            acc.add(var, 'gt_full_err', (ft - gt)[vf])
+
+
+def gt_full_fp32(acc, ref, gt):
+    """[1.3] FP32 disp_full gegen GT."""
+    if 'disp_full' in ref and gt is not None:
+        xs = np.arange(gt.shape[1])[None, :]
+        vf = (gt > 0) & (gt < 192) & (xs - gt >= 0)
+        acc.add('fp32', 'gt_full_err', (ref['disp_full'][..., 0] - gt)[vf])
 
 
 def report(acc, variants, has_gt):
@@ -401,6 +420,21 @@ def report(acc, variants, has_gt):
                 res.setdefault(var, {})['gt'] = s
                 print(f"   {var:<9} EPE {s['epe']:.2f}  bad1 {s['bad1']:.1f} %  bad3 {s['bad3']:.1f} %  "
                       f"Bias {s['bias']:+.2f}  (n {s['n']})")
+        first = True
+        for var in ['fp32'] + list(variants):                                  # [1.3] volle Auflösung
+            s = err_stats(acc.cat(var, 'gt_full_err'))
+            if s:
+                if first:
+                    print("\n== disp_full (konvex, 480×640) gegen Ground Truth")
+                    first = False
+                res.setdefault(var, {})['gt_full'] = s
+                print(f"   {var:<9} EPE {s['epe']:.2f}  bad1 {s['bad1']:.1f} %  bad3 {s['bad3']:.1f} %  "
+                      f"Bias {s['bias']:+.2f}  (n {s['n']})")
+    for var in variants:                                                       # [1.3]
+        s = err_stats(acc.cat(var, 'full_err'))
+        if s:
+            res.setdefault(var, {})['disp_full'] = s
+            print(f"   {var:<9} disp_full gegen FP32: EPE {s['epe']:.2f}  bad1 {s['bad1']:.1f} %  bad3 {s['bad3']:.1f} %")
     return res
 
 
@@ -478,6 +512,7 @@ def main():
             valid = (g > 0) & (g < 192) & (xs4 - g >= 0)
             acc.add('fp32', 'gt_err', (ref['disp'][..., 0] * 4.0 - g)[valid])
             acc.add('fp32', 'rough', lap4(ref['disp'][..., 0] * 4.0)[lap4(g) < 0.25])
+            gt_full_fp32(acc, ref, gt)                                       # [1.3]
         elif stereo:
             acc.add('fp32', 'rough', lap4(ref['disp'][..., 0] * 4.0))
         if dump:

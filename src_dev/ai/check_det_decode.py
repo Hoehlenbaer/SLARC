@@ -1,7 +1,8 @@
 """
 check_det_decode.py — Prüft die Dekodierung der YOLO-Köpfe gegen die FP32-Referenz (WSL)
 
-Version 1.4 (11.12.2026)
+Version 1.5 (12.12.2026)
+    1.5: optionaler Geometry-Ausgang disp_full (convex_up) wird zugeordnet und durchgereicht.
     1.4: OnnxChain akzeptiert getrennte Detection-Ausgänge (step1 --split-det, reg/obj/cls 4/1/41).
     1.3: getrennte Detection-Ausgänge (step1 --split-det) werden vor der Zuordnung zusammengefügt.
     1.2: Standard-HAR-Ordner im Archiv (Archive/Models_bis_V5.2/deploy/V5.2_…).
@@ -61,7 +62,7 @@ DEFAULT_ONNX_DIR = os.path.join(DEFAULT_HAR_DIR, 'onnx_split')
 NORM_MEAN, NORM_STD = hl.NORM_MEAN, hl.NORM_STD   # backbone_script.alls: normalization
 IMG_EXT = ('.png', '.jpg', '.jpeg')
 ROLES_BY_SHAPE = {(60, 80, 46): 'yolo_s8', (30, 40, 46): 'yolo_s16', (15, 20, 46): 'yolo_s32',
-                  (120, 160, 6): 'seg', (120, 160, 3): 'normals'}
+                  (120, 160, 6): 'seg', (120, 160, 3): 'normals', (480, 640, 1): 'disp_full'}   # [1.5]
 
 
 # =====================================================================
@@ -109,8 +110,9 @@ def collect_images(args):
 def _to_roles(hwc_arrays, table):
     """Liste von Arrays (N,H,W,C) → Dict Rolle → Array, Zuordnung über die Form."""
     out = {}
+    full = {**table, **hl.GEOMETRY_OPT_SHAPES} if table is hl.GEOMETRY_OUT_SHAPES else table   # [1.5]
     for a in hl.merge_split_det(hwc_arrays):                          # [1.3]
-        role = hl.role_by_shape(a.shape[1:], table)
+        role = hl.role_by_shape(a.shape[1:], full)
         if role is None or role in out:
             sys.exit(f"Ausgang mit Form {a.shape[1:]} nicht eindeutig zuzuordnen ({sorted(table)})")
         out[role] = a.astype(np.float32)

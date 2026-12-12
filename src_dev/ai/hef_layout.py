@@ -1,7 +1,8 @@
 """
 hef_layout.py — Feste Zuordnung der Ein- und Ausgänge der 3-HEF-Pipeline (FusedHexapodModel V5.x)
 
-Version 1.1 (07.12.2026)
+Version 1.2 (12.12.2026)
+    1.2: GEOMETRY_OPT_SHAPES: optionaler Ausgang 'disp_full' (480×640×1, Vollbild-px) mit convex_up.
     1.1: Detection optional mit getrennten Ausgängen je Skala (reg 4 | obj 1 | cls 41, step1 --split-det):
          merge_split_det() fügt sie wieder zu 46 Kanälen zusammen.
 
@@ -33,6 +34,7 @@ BACKBONE_OUT_SHAPES = {
     'f_s4': (120, 160, 64), 'f_s8': (60, 80, 128), 'f_s16': (30, 40, 128), 'f_s32': (15, 20, 256),
 }
 GEOMETRY_OUT_SHAPES = {'disp_s4': (120, 160, 1), 'normals_s4': (120, 160, 3), 'disp_s8': (60, 80, 1)}
+GEOMETRY_OPT_SHAPES = {'disp_full': (480, 640, 1)}                  # [1.2] nur mit convex_up
 DETECTION_OUT_SHAPES = {'seg': (120, 160, 6), 'yolo_s8': (60, 80, 46), 'yolo_s16': (30, 40, 46),
                         'yolo_s32': (15, 20, 46)}
 
