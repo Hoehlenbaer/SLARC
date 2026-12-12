@@ -1,7 +1,9 @@
 """
 step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
 
-Version 1.9 (11.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+Version 1.10 (12.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+    1.10: convex_up_s4 und refine_bilinear aus dem Checkpoint; --refine-bilinear erzwingt bilineares Hochskalieren
+          im Refiner auch im Export (vorher nearest, Training bilinear – fused_hexapod_v5 1.11).
     1.9: --clamp-normals: Normalen-Ausgang der Geometry auf [−1, 1] begrenzt (fused_hexapod_v5 1.10).
     1.8: --stereo-impl shiftconv|shiftconv_same (fused_hexapod_v5 1.9), Voreinstellung bleibt factored.
     1.7: convex_up aus dem Checkpoint (v5_config); Geometry dann mit 4. Ausgang 'disp_full' (1×480×640,
@@ -120,7 +122,7 @@ def has_hourglass(sd):
     return any(k.startswith('stereo_head.cost_hourglass.') for k in sd)
 
 
-V5_FROM_CKPT = ('conf_gate', 'feat_norm_eps', 'convex_up')            # [1.6] [1.7]
+V5_FROM_CKPT = ('conf_gate', 'feat_norm_eps', 'convex_up', 'convex_up_s4', 'refine_bilinear')   # [1.6] [1.7] [1.10]
 
 
 def v5_extra_of(path):
@@ -145,6 +147,8 @@ def load_weights(args):
     sliced, hourglass = is_sliced(sd0), has_hourglass(sd0)
     del sd0
     extra = v5_extra_of(first)                                            # [1.6]
+    if getattr(args, 'refine_bilinear', False):                           # [1.10]
+        extra = dict(extra or {}, refine_bilinear=True)
     if extra:
         print(f"   Einstellungen aus dem Checkpoint: {extra}")
     print(f"   Stereo-Head: {'sliced (Lauf B, Trainingsskript V5_2)' if sliced else 'ein 1×1-Conv 768→96 (Lauf A, Notebook V5.2)'}"
@@ -305,6 +309,8 @@ def main():
     ap.add_argument('--image', help='Optional: Testbild (grau 640×480) für die Backbone-Prüfung')
     ap.add_argument('--split-det', action='store_true',
                     help='[1.5] Detection: reg/obj/cls je Skala als eigene Ausgänge (statt 46-Kanal-Concat)')
+    ap.add_argument('--refine-bilinear', action='store_true',
+                    help='[1.10] Refiner zieht disp_s8 auch im Export bilinear hoch (wie im Training)')
     ap.add_argument('--clamp-normals', action='store_true',
                     help='[1.9] Normalen auf [-1, 1] begrenzen (bessere 8-Bit-Auflösung, rechnerisch gleich)')
     args = ap.parse_args()
