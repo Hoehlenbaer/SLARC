@@ -1,7 +1,7 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.10 (11.12.2026)
+Version 1.11 (12.12.2026)
     1.1: Variante "sliced" des Stereo-Heads aus FusedHexapodModel_V5_2-Phase-1.py (Trainingslauf B,
          22.–28.05.2026, bis step 145636): je Disparitätsstufe 1×1-Conv 32→4, dann 96→96→24, statt
          einer 1×1-Conv 768→96 (Lauf A = Deploy-Notebook V5.2). Wahl über V5_CONFIG['sliced_cost_volume'];
@@ -17,6 +17,12 @@ Version 1.10 (11.12.2026)
          stereo_eval_gt.py. Export unverändert.
     1.5: optionales Hourglass im sliced-Head (cost_hourglass.py, V5_CONFIG['cost_hourglass']) zwischen
          cv_reduction und post_corr; step1 erkennt es an stereo_head.cost_hourglass.*.
+    1.11: RefinementStage: (a) Befund: im Export (deploy=True) zog sie disp_s8 nearest hoch, im Training bilinear –
+          die HEF rechnete an dieser Stelle anders als trainiert. Neu Attribut bilinear_deploy (V5_CONFIG
+          'refine_bilinear', Standard False = altes Verhalten): bilinear auch im Export. (b) V5_CONFIG
+          'convex_up_s4' (Standard False): konvexes Hochskalieren s8 → s4 vor der Refiner-Korrektur
+          (ConvexUpsampleS4, ergänzt, ersetzt die Korrektur nicht). Gewichte aus den s4-Führungsmerkmalen,
+          Teilpixel-Lage über eine feste One-Hot-Parität (4 Kanäle); Start = bilinear.
     1.10: GeometryWrapper(clamp_normals=True) begrenzt die Normalen auf [−1, 1] (nur Export; Einheitsvektoren,
           rechnerisch gleich). V5.3T-Pipeline: Normalen-Ausgang kalibriert auf [−4,0; 6,1], 205 von 256 Codes
           außerhalb ±1 → nur ≈ 50 Codes für den genutzten Bereich.
@@ -295,10 +301,57 @@ class GeometryStem(nn.Module):
 # ─────────────────────────────────────────────────────────────────────
 # STEREO HEADS
 # ─────────────────────────────────────────────────────────────────────
+class ConvexUpsampleS4(nn.Module):
+    """[1.11] Konvexes Hochskalieren um Faktor 2 (s8 → s4). Je s4-Pixel 9 Softmax-Gewichte über die 3×3
+    s8-Nachbarn, berechnet aus den s4-Führungsmerkmalen, der nearest hochgezogenen Disparität und der
+    Teilpixel-Lage (One-Hot der Parität, fester Buffer). Ausgabe in s4-px. Start = bilinear (align_corners=False)."""
+
+    def __init__(self, guide_ch, h=120, w=160, hidden=32, factor=2):
+        super().__init__()
+        self.factor = factor
+        self.body = nn.Sequential(nn.Conv2d(guide_ch + 1, hidden, 3, padding=1), nn.ReLU(inplace=True))
+        self.head = nn.Conv2d(hidden + 4, 9, 1)
+        par = torch.zeros(1, 4, h, w)
+        yy, xx = torch.meshgrid(torch.arange(h), torch.arange(w), indexing='ij')
+        par[0, (yy % 2) * 2 + (xx % 2), yy, xx] = 1.0
+        self.register_buffer('parity', par)
+        unf = torch.zeros(9, 1, 3, 3)
+        for k in range(9):
+            unf[k, 0, k // 3, k % 3] = float(factor)
+        self.register_buffer('unfold_w', unf)
+        self.register_buffer('sum_w', torch.ones(1, 9, 1, 1))
+        self._init_bilinear()
+
+    def _init_bilinear(self):
+        r = self.factor
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
+
+        def w1(o):
+            p = (o + 0.5) / r - 0.5
+            return [max(-p, 0.0), 1.0 - abs(p), max(p, 0.0)]
+        hid = self.head.weight.shape[1] - 4
+        with torch.no_grad():
+            for oy in range(r):
+                for ox in range(r):
+                    wy, wx = w1(oy), w1(ox)
+                    for k in range(9):
+                        self.head.weight[k, hid + oy * 2 + ox, 0, 0] = math.log(max(wy[k // 3] * wx[k % 3], 1e-4))
+
+    def forward(self, disp_s8, guide_s4):
+        up = F.interpolate(disp_s8, scale_factor=self.factor, mode='nearest')
+        par = self.parity.expand(disp_s8.shape[0], -1, -1, -1)
+        w = torch.softmax(self.head(torch.cat([self.body(torch.cat([guide_s4, up], 1)), par], 1)), dim=1)
+        nb = F.interpolate(F.conv2d(disp_s8, self.unfold_w, padding=1), scale_factor=self.factor, mode='nearest')
+        return F.conv2d(w * nb, self.sum_w)
+
+
 class RefinementStage(nn.Module):
     def __init__(self, guidance_channels, scale_factor, use_edge_guidance=False, deploy=False):
         super().__init__()
         self.deploy = deploy
+        self.bilinear_deploy = False                                         # [1.11]
+        self.convex = None                                                   # [1.11] ConvexUpsampleS4
         self.scale_factor = scale_factor
         self.use_edge_guidance = use_edge_guidance
         extra = 1 if use_edge_guidance else 0
@@ -315,10 +368,13 @@ class RefinementStage(nn.Module):
         return torch.abs(F.conv2d(img, self.kx, padding=1)) + torch.abs(F.conv2d(img, self.ky, padding=1))
 
     def forward(self, disparity_low, guidance, max_disp, gray_img=None):
-        mode = 'nearest' if self.deploy else 'bilinear'
-        disparity_up = F.interpolate(
-            disparity_low, scale_factor=self.scale_factor, mode=mode,
-            align_corners=False if mode == 'bilinear' else None) * self.scale_factor
+        mode = 'nearest' if (self.deploy and not self.bilinear_deploy) else 'bilinear'   # [1.11]
+        if self.convex is not None:                                          # [1.11] konvex statt Interpolation
+            disparity_up = self.convex(disparity_low, guidance)
+        else:
+            disparity_up = F.interpolate(
+                disparity_low, scale_factor=self.scale_factor, mode=mode,
+                align_corners=False if mode == 'bilinear' else None) * self.scale_factor
         norm_disp = disparity_up / max_disp
         inp = [norm_disp, guidance]
         if self.use_edge_guidance:
@@ -855,6 +911,10 @@ class FusedHexapodModel(nn.Module):
                                                             use_hourglass=v5.get('cost_hourglass', False),
                                                             feat_norm_eps=v5.get('feat_norm_eps', 1e-4),
                                                             conf_gate=v5.get('conf_gate', True))
+            ref = self.stereo_head.stereo_refine_s4                            # [1.11]
+            ref.bilinear_deploy = bool(v5.get('refine_bilinear', False))
+            if v5.get('convex_up_s4', False):
+                ref.convex = ConvexUpsampleS4(16)
         elif v5.get('use_correlation_stereo', False):
             self.stereo_head = CorrelationStereoHead(ch_s8, ch_s4, max_disp_s8=disp_steps,
                                                       deploy=self.deploy_mode)

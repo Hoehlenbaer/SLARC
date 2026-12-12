@@ -1,7 +1,12 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.11 (11.12.2026)
+Version 1.12 (12.12.2026)
+    1.12: Kanten auf s4 (Basis cx_shift_ctrl90 = V5.3S-Form mit convex_up):
+          cx_s           Referenz (= cx_shift_ctrl90)
+          cx_bil         Refiner im Export bilinear statt nearest (wie im Training)
+          cx2            zweites konvexes Hochskalieren s8 → s4 vor der Refiner-Korrektur (convex_up_s4)
+          cx2_ctrl95     cx2 mit Control 0,95
     1.11: Steuerlast senken (Control-Utilization war begrenzend, Compute 8–49 %). Varianten mit dem echten
           Modellkopf convex_up (fused_hexapod_v5 1.8 = Form, die trainiert wird), Grundlage hgdef_factored:
           cx_ref            wie trainiert (factored, Control 0,7) – entspricht up_convex_full
@@ -53,6 +58,9 @@ Compiler wie Schritt 3 (Geometry Level 1 + context_switch + resources_param 0.7,
 --compiler-level zum Vergleich:
     python compile_test_geometry.py compile --out ~/slarc_models/compile_test
     → je Variante <var>/geometry.hef, <var>/compile.log; Tabelle mit Kontexten (aus dem Compile-Log gelesen)
+[1.12] Kanten auf s4 (Vergleich gegen cx_s = heutige V5.3S-Form):
+    python compile_test_geometry.py export  --out ~/slarc_models/compile_test_cx2 --variants cx_s cx_bil cx2 cx2_ctrl95
+    python compile_test_geometry.py compile --out ~/slarc_models/compile_test_cx2 --variants cx_s cx_bil cx2 cx2_ctrl95
 [1.11] Steuerlast (Vergleich gegen up_convex_full, bereits erfolgreich kompiliert):
     python compile_test_geometry.py export  --out ~/slarc_models/compile_test_ctrl --variants up_convex_full cx_ref cx_ctrl80 cx_ctrl90 cx_shift cx_shift_same cx_shift_ctrl90
     python compile_test_geometry.py compile --out ~/slarc_models/compile_test_ctrl --variants up_convex_full cx_ref cx_ctrl80 cx_ctrl90 cx_shift cx_shift_same cx_shift_ctrl90
@@ -112,6 +120,11 @@ VARIANTS = {
     'cx_shift':        dict(hourglass=True, impl='shiftconv', cx=True),
     'cx_shift_same':   dict(hourglass=True, impl='shiftconv_same', cx=True),
     'cx_shift_ctrl90': dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.9),
+    # [1.12] Kanten auf s4
+    'cx_s':            dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.9),
+    'cx_bil':          dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.9, v5x={'refine_bilinear': True}),
+    'cx2':             dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.9, v5x={'convex_up_s4': True}),
+    'cx2_ctrl95':      dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.95, v5x={'convex_up_s4': True}),
 }
 GEO_INPUTS = {'f_s4_l': [1, 64, 120, 160], 'f_s8_l': [1, 128, 60, 80],
               'f_s4_r': [1, 64, 120, 160], 'f_s8_r': [1, 128, 60, 80]}
@@ -200,8 +213,12 @@ def export(args):
     torch.manual_seed(args.seed)
     for name in args.variants:
         v = VARIANTS[name]
-        model = s1.build_model(sliced=v.get('sliced', True), hourglass=v['hourglass'],
-                               extra={'convex_up': True} if v.get('cx') else None)        # [1.11]
+        extra = dict({'convex_up': True} if v.get('cx') else {}, **v.get('v5x', {}))       # [1.11] [1.12]
+        model = s1.build_model(sliced=v.get('sliced', True), hourglass=v['hourglass'], extra=extra or None)
+        ref = getattr(model.stereo_head, 'stereo_refine_s4', None)
+        if ref is not None and getattr(ref, 'convex', None) is not None:              # [1.12] Zufall statt bilinear
+            for p in list(ref.convex.body.parameters()) + list(ref.convex.head.parameters()):
+                torch.nn.init.normal_(p, std=0.05)
         if v.get('cx'):
             for p in model.convex_up.mask_head.parameters():                    # Zufall statt bilinear-Start
                 torch.nn.init.normal_(p, std=0.05)
