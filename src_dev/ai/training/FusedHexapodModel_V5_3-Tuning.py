@@ -3,8 +3,13 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.7 (10.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.8 (12.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.8: STEP-Label für Stufenstirnen und Bordsteine (Befund Seg-Lauf 11.12.2026: Bordsteinkanten wurden WALL).
+         Senkrechte Flächen (WALL) in einer Bildspalte, deren Höhe 3–25 cm im SLARC-Maßstab beträgt und die
+         oben und unten an Boden grenzen (WALKABLE/TERRAIN/STEP innerhalb von 4 px), werden STEP. Höhe aus
+         Tiefe und fy (Kamera-y). TartanGround zeigt die SLARC-Ansicht vergrößert (Kamerahöhe ≈ 0,67 statt
+         0,175 m) → Höhengrenzen dort × CONFIG['tg_scene_scale'] (3,8). CONFIG['step_h_range'], 'step_riser'.
     1.7: V5['convex_up'] (Standard False): konvexes Hochskalieren s4 → s1 (fused_hexapod_v5 1.8, Hailo-Form
          up_convex_full). Hauptverlust dann auf voller Auflösung, Hilfsverlust L1 auf disp_s4
          (CONFIG['convex_aux_w']), eigene Lernratengruppe 'convex'. Start von einem Checkpoint ohne den Kopf:
@@ -143,6 +148,9 @@ CONFIG = {
     'tg_root': f'{HOME}/datasets/TartanGround',             # T6; leer/fehlend → nur TartanAir
     'tg_ratio': 0.6, 'tg_holdout_every': 7,                 # jede 7. Umgebung (sortiert) nur zur Auswertung
     'tartan_fx': 320.0, 'tartan_fy': 320.0, 'tartan_baseline': 0.25,
+    'step_riser': True,                                     # [1.8] Stufenstirnen/Bordsteine → STEP
+    'step_h_range': (0.03, 0.25),                           # [1.8] Höhe einer Stufe in m, SLARC-Maßstab
+    'tg_scene_scale': 3.8,                                  # [1.8] TG-Kamera 0,67 m / SLARC 0,175 m
     'tg_crop': (568, 426),                                  # → fx = 320·640/568 ≈ 360,6 (SLARC)
     # T7 Augmentierung
     'zoom_prob': 0.5, 'zoom_range': (1.0, 1.6), 'photo_prob': 0.8,
@@ -216,6 +224,40 @@ def compute_seg6_from_depth_normals(depth, normals):
     return seg
 
 
+def step_from_risers(seg, depth, fy, h_range, max_gap=4):
+    """[1.8] WALL-Abschnitte je Bildspalte mit Boden darüber und darunter und Höhe in h_range → STEP (1).
+    Höhe = |Y_unten − Y_oben| mit Y = (v − cy)·Z/fy (Kamera-y). Vektorisiert über alle Abschnitte."""
+    H, W = seg.shape
+    wall = seg == 2
+    pad = np.zeros((1, W), bool)
+    d = np.diff(np.vstack([pad, wall, pad]).astype(np.int8), axis=0)       # (H+1, W)
+    sr, sc = np.nonzero(d.T == 1)                                           # Spalte, Startzeile
+    er, ec = np.nonzero(d.T == -1)                                          # Spalte, Endzeile (exkl.)
+    if sr.size == 0:
+        return seg
+    col, top, bot = sr, sc, ec - 1                                          # gleiche Reihenfolge (spaltenweise)
+    floorish = np.isin(seg, (0, 1, 5))
+    above = np.zeros(col.size, bool)
+    below = np.zeros(col.size, bool)
+    for k in range(1, max_gap + 1):
+        ta, tb = top - k, bot + k
+        ia, ib = ta >= 0, tb < H
+        above[ia] |= floorish[ta[ia], col[ia]]
+        below[ib] |= floorish[tb[ib], col[ib]]
+    cy = (H - 1) / 2.0
+    zt, zb = depth[top, col], depth[bot, col]
+    h = np.abs((bot - cy) * zb - (top - cy) * zt) / fy
+    ok = above & below & (zt > 1e-3) & (zb > 1e-3) & (h >= h_range[0]) & (h <= h_range[1])
+    if not ok.any():
+        return seg
+    mark = np.zeros((H + 1, W), np.int32)
+    np.add.at(mark, (top[ok], col[ok]), 1)
+    np.add.at(mark, (bot[ok] + 1, col[ok]), -1)
+    out = seg.copy()
+    out[np.cumsum(mark, axis=0)[:H] > 0] = 1
+    return out
+
+
 def read_depth_png(path):
     """TartanGround: float32 als RGBA-PNG (tartanairpy reader.read_depth)."""
     a = cv2.imread(path, cv2.IMREAD_UNCHANGED)
@@ -240,7 +282,7 @@ def photometric(gray):
     return np.clip(g, 0, 1).astype(np.float32)
 
 
-def stereo_sample(img_l, img_r, depth, fx, fB, augment=True):
+def stereo_sample(img_l, img_r, depth, fx, fB, augment=True, scene_scale=1.0):
     """
     Gemeinsame Aufbereitung TartanAir/TartanGround. img_* BGR 640×480, depth z in m (640×480), fx in px,
     fB = fx·B in px·m. Zoom [T7]: gleicher Faktor s und Ausschnitt für L/R → Disparität ×s, fx ×s.
@@ -270,6 +312,9 @@ def stereo_sample(img_l, img_r, depth, fx, fB, augment=True):
     disp = np.clip(disp, 0, CONFIG['max_disp_pixel'])
     normals, normals_valid = depth_to_normals_np(depth, fx * s, fx * s)
     geo_seg = compute_seg6_from_depth_normals(depth, normals)
+    if CONFIG.get('step_riser', False):                                 # [1.8]
+        lo, hi = CONFIG['step_h_range']
+        geo_seg = step_from_risers(geo_seg, depth, fx * s, (lo * scene_scale, hi * scene_scale))
 
     rgb = torch.from_numpy(cv2.cvtColor(img_l, cv2.COLOR_BGR2RGB)).permute(2, 0, 1).float() / 255.0
     return {
@@ -380,7 +425,7 @@ class TartanGroundDS(Dataset):
             return self[(i + 1) % len(self)]
         l, r = self._crop(l, cv2.INTER_LINEAR), self._crop(r, cv2.INTER_LINEAR)
         depth = self._crop(depth, cv2.INTER_NEAREST)
-        out = stereo_sample(l, r, depth, self.fx, self.fB, self.augment)
+        out = stereo_sample(l, r, depth, self.fx, self.fB, self.augment, CONFIG['tg_scene_scale'])   # [1.8]
         out['src'] = 'tg'
         return out
 
