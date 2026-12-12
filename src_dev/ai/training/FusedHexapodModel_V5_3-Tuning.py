@@ -3,8 +3,11 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.8 (12.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.9 (12.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.9: V5['convex_up_s4'] (konvexes Hochskalieren s8 → s4 vor der Refiner-Korrektur, braucht fused_hexapod_v5
+         1.11), Lernratengruppe 'convex' auch dafür, neue Tensoren beim Laden gemeldet. CONFIG['refine_nearest']:
+         Refiner zieht disp_s8 nearest hoch wie im Export bis fused_hexapod_v5 1.10 (nur Messung, mit eval_only).
     1.8: STEP-Label für Stufenstirnen und Bordsteine (Befund Seg-Lauf 11.12.2026: Bordsteinkanten wurden WALL).
          Senkrechte Flächen (WALL) in einer Bildspalte, deren Höhe 3–25 cm im SLARC-Maßstab beträgt und die
          oben und unten an Boden grenzen (WALKABLE/TERRAIN/STEP innerhalb von 4 px), werden STEP. Höhe aus
@@ -134,6 +137,7 @@ CONFIG = {
     'lr_mult': {'backbone': 0.05, 'stereo': 1.0, 'hourglass': 2.0, 'convex': 2.0, 'normals': 1.0, 'seg': 0.2,
                 'other': 0.2},                                                                  # [1.7] convex
     # [1.5] normals, [1.6] seg (0,2 = wie bisher in 'other'; Seg-Lauf: 1,0)
+    'refine_nearest': False,          # [1.9] Refiner nearest wie im bisherigen Export (nur Messung)
     'convex_aux_w': 0.5,              # [1.7] Hilfsverlust L1 auf disp_s4 bei convex_up
     'score': 'bad3',                  # [1.6] 'bad3' (Stereo) oder 'seg' (100 − segT_miou) für best/Stopp
     'eval_every': 500, 'eval_pairs': 128, 'save_every': 1000,                                         # [1.5] 64 → 128
@@ -170,6 +174,7 @@ V5 = {
     'feat_norm_eps': 'auto',       # T10 ('auto' oder Zahl; 1e-4 = wie Lauf B)
     'grad_right': True,            # T8
     'convex_up': False,            # [1.7] konvexes Hochskalieren s4 → s1 (im Startskript T.V5['convex_up'] = True)
+    'convex_up_s4': False,         # [1.9] konvexes Hochskalieren s8 → s4 vor dem Refiner
 }
 SLARC_FB = 0.065 * 360.0           # [1.7] Basis × fx (2,8 mm, 3,45 µm, 1440 → 640 px) ≈ 23,4 px·m
 SEG_CLASS_NAMES = fh.SEG_CLASS_NAMES
@@ -850,6 +855,10 @@ def build_model():
     new_cu = [k for k in missing if k.startswith('convex_up.')]          # [1.7]
     if new_cu:
         print(f"   Konvexes Hochskalieren neu: {len(new_cu)} Tensoren (startet wie bilinear)")
+    new_c4 = [k for k in missing if '.convex.' in k]                     # [1.9]
+    if new_c4:
+        print(f"   Konvexes Hochskalieren s8→s4 neu: {len(new_c4)} Tensoren (startet wie bilinear)")
+    new_cu = new_cu + new_c4
     missing = [k for k in missing if k not in new_cu]
     if len(missing) != len(new):
         print(f"   ⚠️ fehlend außer Hourglass: {[k for k in missing if k not in new][:5]}")
@@ -860,6 +869,9 @@ def build_model():
         model.eps_from_checkpoint = True
         print(f"   eps aus dem Checkpoint: {model.stereo_head.feat_norm_eps:.4f}")
     model.stereo_head.impl = 'factored'                                 # [1.3] exakt wie slices, schneller
+    if CONFIG.get('refine_nearest'):                                    # [1.9]
+        model.stereo_head.stereo_refine_s4.deploy = True
+        print("   Refiner: nearest (wie Export bis fused_hexapod_v5 1.10)")
     return model.to(DEVICE)
 
 
@@ -913,7 +925,7 @@ def param_groups(model):
             groups['backbone'].append(p)
         elif 'cost_hourglass' in name:
             groups['hourglass'].append(p)
-        elif name.startswith('convex_up.') and 'convex' in m:              # [1.7]
+        elif (name.startswith('convex_up.') or '.convex.' in name) and 'convex' in m:   # [1.7] [1.9]
             groups['convex'].append(p)
         elif name.startswith(('stereo_head.', 'geo_stem.')):
             groups['stereo'].append(p)
