@@ -1,7 +1,7 @@
 """
 step3_quantize_compile.py — Schritt 3: ONNX → HAR → Quantisierung → HEF (Hailo-8)
 
-Version 1.9 (13.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
+Version 1.10 (13.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
 
 Ersetzt quantizer_split_v5-1.py. Unterschiede, mit Grund:
     - Kalibrierdaten für Geometry/Detection rechnet die FP32-ONNX-Kette aus Schritt 1 (onnxruntime),
@@ -21,6 +21,9 @@ Kontexte nur mit hailortcli parse-hef prüfen, die Log-Zeilen „partition to N 
     1.1: Schalter --compiler-level (überschreibt den Wert je Teil, ohne Angabe gilt die Tabelle PARTS).
     1.2: Tabelle PARTS wieder wie V5.2 (max/max/2); 1.1 hatte fälschlich die DFC-Voreinstellung als Standard.
     1.4: input_map(strict=False) für den Compile-Test.
+    1.10: --w4-ratio R: model_optimization_config(compression_params, auto_4bit_weights_ratio=R). Der DFC setzt
+         --compression bei Netzen unter 20 M Parametern still auf 0 („Reducing compression ratio to 0 …“, V5.3C,
+         13.12.2026); erzwingen geht nur so. R = Anteil der Gewichte in 4 Bit (0,2 ≈ Stufe 1).
     1.9: --compression N: compression_level im model_optimization_flavor (Standard 0 wie bisher; DFC-Voreinstellung
          wäre 1). Ab 1 legt der DFC Gewichte großer Schichten in 4 Bit ab („Ratio of weights in 4bit“ im Log).
          Anlass: Pipeline-Messung 13.12.2026 – der Scheduler lädt bei jedem HEF-Wechsel die Gewichte neu,
@@ -198,7 +201,8 @@ def output_feeders(hn):
 
 
 def write_alls(path, part, hn, har_inputs, opt, calibset_size, compiler_level=None, clip=None,
-               clip_layers='outputs', qft_epochs=None, qft_dataset=None, max_control=None, compression=0):
+               clip_layers='outputs', qft_epochs=None, qft_dataset=None, max_control=None, compression=0,
+               w4_ratio=None):
     cfg = PARTS[part]
     level = compiler_level if compiler_level is not None else cfg['compiler_level']   # [1.1]
     pools = {}
@@ -218,6 +222,8 @@ def write_alls(path, part, hn, har_inputs, opt, calibset_size, compiler_level=No
             assert 'max_control_utilization=0.7' in e, e
             e = e.replace('max_control_utilization=0.7', f'max_control_utilization={max_control}')
         lines.append(e)
+    if w4_ratio is not None:                                                            # [1.10]
+        lines.append(f"model_optimization_config(compression_params, auto_4bit_weights_ratio={w4_ratio:.3f})")
     if calibset_size:
         lines.append(f"model_optimization_config(calibration, batch_size=4, calibset_size={calibset_size})")
     if cfg['normalize']:
@@ -311,7 +317,7 @@ def process(part, args, feats):
     alls = os.path.join(out, f'{part}_script.alls')
     lines = write_alls(alls, part, hn, har_inputs, args.opt, args.calibset_size, args.compiler_level,
                        args.clip, args.clip_layers, args.qft_epochs, args.n_calib, args.max_control,
-                       args.compression)
+                       args.compression, args.w4_ratio)
     print("③ Model-Script:\n      " + "\n      ".join(lines))
 
     print(f"④ Kalibrierdaten")
@@ -378,6 +384,8 @@ def main():
                     help='[1.8] max_control_utilization für Teile mit resources_param (Geometry), Standard 0.7')
     ap.add_argument('--compression', type=int, default=0, choices=range(6),
                     help='[1.9] compression_level 0–5 (Anteil 4-Bit-Gewichte, 0 = aus)')
+    ap.add_argument('--w4-ratio', type=float,
+                    help='[1.10] Anteil 4-Bit-Gewichte erzwingen (z. B. 0.2), auch unter 20 M Parametern')
     ap.add_argument('--qft-epochs', type=int, help='[1.7] QFT-Epochen (Standard des DFC bei Level 2: 4)')
     ap.add_argument('--quantize-only', action='store_true', help='[1.5] nur quantisieren, HAR speichern, kein Compile')
     ap.add_argument('--clip', type=float, help='[1.5] activation_clipping, oberes Perzentil (z. B. 99.99)')
