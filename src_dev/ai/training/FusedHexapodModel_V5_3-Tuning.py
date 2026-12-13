@@ -3,8 +3,14 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.9 (12.12.2026)          Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.10 (13.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.10: Backbone tauschen (fused_hexapod_v5 1.12): V5['backbone'] ('mnv2_140' | 'resnet18' | 'regnetx_008').
+         CONFIG['backbone_reset'] = True: Backbone und Aligner NICHT aus init_checkpoint, sondern Backbone mit
+         ImageNet-Gewichten und Aligner neu; Heads und Rest aus init_checkpoint. Für den fairen Vergleich
+         (Proxy-Training) auch mit 'mnv2_140' möglich (= gleiches Netz, Backbone frisch von ImageNet).
+         Optional eigene Lernratengruppe 'aligner' (nur wenn CONFIG['lr_mult'] sie enthält; sonst wie bisher
+         in 'other').
     1.9: V5['convex_up_s4'] (konvexes Hochskalieren s8 → s4 vor der Refiner-Korrektur, braucht fused_hexapod_v5
          1.11), Lernratengruppe 'convex' auch dafür, neue Tensoren beim Laden gemeldet. CONFIG['refine_nearest']:
          Refiner zieht disp_s8 nearest hoch wie im Export bis fused_hexapod_v5 1.10 (nur Messung, mit eval_only).
@@ -137,6 +143,7 @@ CONFIG = {
     'lr_mult': {'backbone': 0.05, 'stereo': 1.0, 'hourglass': 2.0, 'convex': 2.0, 'normals': 1.0, 'seg': 0.2,
                 'other': 0.2},                                                                  # [1.7] convex
     # [1.5] normals, [1.6] seg (0,2 = wie bisher in 'other'; Seg-Lauf: 1,0)
+    'backbone_reset': False,          # [1.10] Backbone von ImageNet, Aligner neu (Proxy-Training)
     'refine_nearest': False,          # [1.9] Refiner nearest wie im bisherigen Export (nur Messung)
     'convex_aux_w': 0.5,              # [1.7] Hilfsverlust L1 auf disp_s4 bei convex_up
     'score': 'bad3',                  # [1.6] 'bad3' (Stereo) oder 'seg' (100 − segT_miou) für best/Stopp
@@ -175,6 +182,7 @@ V5 = {
     'grad_right': True,            # T8
     'convex_up': False,            # [1.7] konvexes Hochskalieren s4 → s1 (im Startskript T.V5['convex_up'] = True)
     'convex_up_s4': False,         # [1.9] konvexes Hochskalieren s8 → s4 vor dem Refiner
+    'backbone': 'mnv2_140',        # [1.10] 'mnv2_140' | 'resnet18' | 'regnetx_008' (fused_hexapod_v5.BACKBONES)
 }
 SLARC_FB = 0.065 * 360.0           # [1.7] Basis × fx (2,8 mm, 3,45 µm, 1440 → 640 px) ≈ 23,4 px·m
 SEG_CLASS_NAMES = fh.SEG_CLASS_NAMES
@@ -840,17 +848,24 @@ class V53HexapodLoss(nn.Module):
 
 # %% Modell, Gewichte, T10, T11
 def build_model():
+    reset = bool(CONFIG.get('backbone_reset'))                          # [1.10]
     cfg = {**fh.CONFIG, 'deploy': False, 'v5': {**V5, 'feat_norm_eps': 1e-4 if V5['feat_norm_eps'] == 'auto'
-                                                       else float(V5['feat_norm_eps'])}}
+                                                       else float(V5['feat_norm_eps']),
+                                                'backbone_pretrained': reset}}
     with contextlib.redirect_stdout(io.StringIO()):
         model = fh.FusedHexapodModel(cfg)
     ck = torch.load(CONFIG['init_checkpoint'], map_location='cpu', weights_only=False)
     sd = ck.get('model_state_dict', ck.get('model_state', ck))
+    if reset:                                                           # [1.10] Backbone/Aligner nicht laden
+        sd = {k: v for k, v in sd.items() if not k.startswith(('backbone.', 'aligner.'))}
+        print(f"   Backbone {V5.get('backbone', 'mnv2_140')} ({fh.BACKBONES[V5.get('backbone', 'mnv2_140')]}) "
+              f"mit ImageNet-Gewichten, Aligner neu: {model.aligner}")
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         fh.load_state_smart(model, sd)
     print("   " + buf.getvalue().strip().replace("\n", "\n   "))
-    missing = [k for k in model.state_dict() if k not in sd and 'coords' not in k and 'disp_reg' not in k]
+    missing = [k for k in model.state_dict() if k not in sd and 'coords' not in k and 'disp_reg' not in k
+               and not (reset and k.startswith(('backbone.', 'aligner.')))]                  # [1.10]
     new = [k for k in missing if 'cost_hourglass' in k]
     new_cu = [k for k in missing if k.startswith('convex_up.')]          # [1.7]
     if new_cu:
@@ -917,12 +932,15 @@ class AlignerNoise:
 def param_groups(model):
     """[T12] Lernraten je Teil: Backbone langsam, Stereo voll, Hourglass schneller, Rest gebremst."""
     m = CONFIG['lr_mult']
-    groups = {'backbone': [], 'stereo': [], 'hourglass': [], 'convex': [], 'normals': [], 'seg': [], 'other': []}
+    groups = {'backbone': [], 'aligner': [], 'stereo': [], 'hourglass': [], 'convex': [], 'normals': [], 'seg': [],
+              'other': []}
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         if name.startswith('backbone.'):
             groups['backbone'].append(p)
+        elif name.startswith('aligner.') and 'aligner' in m:              # [1.10]
+            groups['aligner'].append(p)
         elif 'cost_hourglass' in name:
             groups['hourglass'].append(p)
         elif (name.startswith('convex_up.') or '.convex.' in name) and 'convex' in m:   # [1.7] [1.9]
