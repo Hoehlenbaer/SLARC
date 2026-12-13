@@ -172,6 +172,7 @@ Arbeitsweise mit Claude: jede Änderung auf eigenem Branch + PR, Marco merged. N
 - FusedHexapodModel V5.0, 3 HEFs, **1+3+1 Kontexte, 16,5 FPS**.
 - INT8-Check: EPE FP32 1,134 px / INT8 1,121 px.
 - Schwäche Himmel → Nachtraining mit echten SLARC-Bildern.
+- **Ziel Bildrate (13.12.2026, bestätigt): ≥ 15 FPS reine Inferenz auf dem Pi (≤ 66,7 ms je Bildpaar).** Plausibilisiert: Tripod in der Ebene ≈ 0,43 m/s laut Sim (V10.17, `--no-stairs --auto 4800 --gait tripod`, cmd_vx 1,0, Mittel über 4800 Frames bei 240 Hz; ob die echten ST3215 unter Last so schnell sind, ist offen), Klettern im Mittel 1–2 cm/s. Bei 15 FPS bewegt sich SLARC ≈ 3 cm je Bild; vom Ereignis bis zum Ergebnis der Perzeption vergehen höchstens ≈ 130 ms (ein Bildtakt warten + Inferenz), weniger als die menschliche Reaktionszeit (≈ 200–250 ms). Die ganze Kette (Brain, ESP32, Servo) kommt dazu und liegt damit etwa in der Größenordnung des Menschen, nicht deutlich darunter. Stand V5.3C: 44,7 ms / 22,4 FPS (uint8:scheduler) – ≈ 22 ms Reserve, die für Qualität (z. B. stärkere Backbone) genutzt werden darf; Rest für CPU-Arbeit nebenher (Rektifizierung, Dekodierung, Tiefe) nicht ganz verplanen.
 
 ### 9b. Wiedererkennen von Objekten und Personen (08.11.2026, fest)
 
