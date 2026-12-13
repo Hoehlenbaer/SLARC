@@ -1,7 +1,7 @@
 """
 step3_quantize_compile.py — Schritt 3: ONNX → HAR → Quantisierung → HEF (Hailo-8)
 
-Version 1.8 (11.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
+Version 1.9 (13.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
 
 Ersetzt quantizer_split_v5-1.py. Unterschiede, mit Grund:
     - Kalibrierdaten für Geometry/Detection rechnet die FP32-ONNX-Kette aus Schritt 1 (onnxruntime),
@@ -21,6 +21,11 @@ Kontexte nur mit hailortcli parse-hef prüfen, die Log-Zeilen „partition to N 
     1.1: Schalter --compiler-level (überschreibt den Wert je Teil, ohne Angabe gilt die Tabelle PARTS).
     1.2: Tabelle PARTS wieder wie V5.2 (max/max/2); 1.1 hatte fälschlich die DFC-Voreinstellung als Standard.
     1.4: input_map(strict=False) für den Compile-Test.
+    1.9: --compression N: compression_level im model_optimization_flavor (Standard 0 wie bisher; DFC-Voreinstellung
+         wäre 1). Ab 1 legt der DFC Gewichte großer Schichten in 4 Bit ab („Ratio of weights in 4bit“ im Log).
+         Anlass: Pipeline-Messung 13.12.2026 – der Scheduler lädt bei jedem HEF-Wechsel die Gewichte neu,
+         ≈ 1,1 ms je MB HEF, zusammen ≈ 14 ms je Frame. Kleinere HEFs sollen das verkürzen; Qualität mit
+         --quantize-only + compare_hef_fp32 prüfen.
     1.8: --max-control U: max_control_utilization im resources_param (Standard 0,7). Compile-Test 1.11:
          shiftconv + 0,9 → Geometry 1 Kontext, Pi 221 FPS (hailortcli) statt 65 FPS bei 3 Kontexten.
     1.7: --qft-epochs N: post_quantization_optimization(finetune, epochs=N, dataset_size=n_calib) im Model-Script
@@ -193,7 +198,7 @@ def output_feeders(hn):
 
 
 def write_alls(path, part, hn, har_inputs, opt, calibset_size, compiler_level=None, clip=None,
-               clip_layers='outputs', qft_epochs=None, qft_dataset=None, max_control=None):
+               clip_layers='outputs', qft_epochs=None, qft_dataset=None, max_control=None, compression=0):
     cfg = PARTS[part]
     level = compiler_level if compiler_level is not None else cfg['compiler_level']   # [1.1]
     pools = {}
@@ -202,7 +207,8 @@ def write_alls(path, part, hn, har_inputs, opt, calibset_size, compiler_level=No
         if 'pool' in t and 'avg' in t:
             k = layer.get('params', {}).get('kernel_shape', [0, 0])[1]
             pools.setdefault(k, []).append(name)
-    lines = [f"model_optimization_flavor(optimization_level={opt}, compression_level=0, batch_size=4)"]
+    lines = [f"model_optimization_flavor(optimization_level={opt}, compression_level={compression}, "   # [1.9]
+             f"batch_size=4)"]
     if level is not None:
         lines.append(f"performance_param(compiler_optimization_level={level})")
     for e in cfg.get('extra', []):                                                      # [1.3]
@@ -304,7 +310,8 @@ def process(part, args, feats):
     print(f"② Eingänge: {', '.join(f'{k} → {hl.short(v)}' for k, v in har_inputs.items())}")
     alls = os.path.join(out, f'{part}_script.alls')
     lines = write_alls(alls, part, hn, har_inputs, args.opt, args.calibset_size, args.compiler_level,
-                       args.clip, args.clip_layers, args.qft_epochs, args.n_calib, args.max_control)
+                       args.clip, args.clip_layers, args.qft_epochs, args.n_calib, args.max_control,
+                       args.compression)
     print("③ Model-Script:\n      " + "\n      ".join(lines))
 
     print(f"④ Kalibrierdaten")
@@ -369,6 +376,8 @@ def main():
     ap.add_argument('--out-dir', help='[1.5] Ausgaben hierhin statt nach --dir (Eingaben bleiben in --dir)')
     ap.add_argument('--max-control', type=float,
                     help='[1.8] max_control_utilization für Teile mit resources_param (Geometry), Standard 0.7')
+    ap.add_argument('--compression', type=int, default=0, choices=range(6),
+                    help='[1.9] compression_level 0–5 (Anteil 4-Bit-Gewichte, 0 = aus)')
     ap.add_argument('--qft-epochs', type=int, help='[1.7] QFT-Epochen (Standard des DFC bei Level 2: 4)')
     ap.add_argument('--quantize-only', action='store_true', help='[1.5] nur quantisieren, HAR speichern, kein Compile')
     ap.add_argument('--clip', type=float, help='[1.5] activation_clipping, oberes Perzentil (z. B. 99.99)')
