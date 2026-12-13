@@ -1,7 +1,13 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.11 (12.12.2026)
+Version 1.12 (13.12.2026)
+    1.12: V5_CONFIG['backbone'] (Standard 'mnv2_140' = bisheriges Netz) und 'backbone_pretrained' (ImageNet-
+          Gewichte laden, nur für den Start eines Trainings). Andere Backbones über timm (features_only,
+          in_chans=1 = RGB-Gewichte summiert, Strides 4/8/16/32): 'resnet18', 'regnetx_008' (BACKBONES).
+          Bei ihnen hat der Aligner immer 1×1-Convs, auch bei gleicher Kanalzahl (resnet18 s4/s8): eigener
+          Lernschritt für die Heads und Endknoten für den DFC (compile_test_backbone 1.1). Anlass:
+          Backbone-Vergleich 12./13.12.2026 (Stand_und_Entscheidungen Punkt 21).
     1.1: Variante "sliced" des Stereo-Heads aus FusedHexapodModel_V5_2-Phase-1.py (Trainingslauf B,
          22.–28.05.2026, bis step 145636): je Disparitätsstufe 1×1-Conv 32→4, dann 96→96→24, statt
          einer 1×1-Conv 768→96 (Lauf A = Deploy-Notebook V5.2). Wahl über V5_CONFIG['sliced_cost_volume'];
@@ -91,6 +97,13 @@ CONFIG = {
 V5_CONFIG = {
     'use_correlation_stereo': True,
     'channel_alignment': 'stereo_focused',  # 64/128/128/256
+}
+
+# [1.12] Backbones (timm-Namen mit ImageNet-Gewichten); 'mnv2_140' = bisheriges Netz
+BACKBONES = {
+    'mnv2_140':    'mobilenetv2_140.ra_in1k',
+    'resnet18':    'resnet18.a1_in1k',
+    'regnetx_008': 'regnetx_008.pycls_in1k',
 }
 
 CONFIG['v5'] = V5_CONFIG
@@ -751,12 +764,13 @@ class CorrelationStereoHeadSliced(nn.Module):
 
 class ChannelAligner(nn.Module):
     def __init__(self, ch_s4, ch_s8, ch_s16, ch_s32,
-                 target_s4=32, target_s8=64, target_s16=128, target_s32=256):
+                 target_s4=32, target_s8=64, target_s16=128, target_s32=256, force_conv=False):
         super().__init__()
-        self.align_s4  = nn.Conv2d(ch_s4,  target_s4,  1, bias=False) if ch_s4  != target_s4  else nn.Identity()
-        self.align_s8  = nn.Conv2d(ch_s8,  target_s8,  1, bias=False) if ch_s8  != target_s8  else nn.Identity()
-        self.align_s16 = nn.Conv2d(ch_s16, target_s16, 1, bias=False) if ch_s16 != target_s16 else nn.Identity()
-        self.align_s32 = nn.Conv2d(ch_s32, target_s32, 1, bias=False) if ch_s32 != target_s32 else nn.Identity()
+        f = force_conv                                                          # [1.12]
+        self.align_s4  = nn.Conv2d(ch_s4,  target_s4,  1, bias=False) if f or ch_s4  != target_s4  else nn.Identity()
+        self.align_s8  = nn.Conv2d(ch_s8,  target_s8,  1, bias=False) if f or ch_s8  != target_s8  else nn.Identity()
+        self.align_s16 = nn.Conv2d(ch_s16, target_s16, 1, bias=False) if f or ch_s16 != target_s16 else nn.Identity()
+        self.align_s32 = nn.Conv2d(ch_s32, target_s32, 1, bias=False) if f or ch_s32 != target_s32 else nn.Identity()
         self.out_channels = (target_s4, target_s8, target_s16, target_s32)
     def forward(self, features):
         return (self.align_s4(features[0]), self.align_s8(features[1]),
@@ -875,18 +889,31 @@ class FusedHexapodModel(nn.Module):
         self.deploy_mode = config.get('deploy', False)
         v5 = config.get('v5', V5_CONFIG)
 
-        self.backbone = timm.create_model('mobilenetv2_140.ra_in1k', pretrained=False,
-                                          features_only=True, out_indices=(1,2,3,4))
+        bb_name = v5.get('backbone', 'mnv2_140')                               # [1.12]
+        pretrained = bool(v5.get('backbone_pretrained', False))
+        if bb_name not in BACKBONES:
+            raise ValueError(f"V5_CONFIG['backbone'] = {bb_name!r}, bekannt: {list(BACKBONES)}")
+        if bb_name == 'mnv2_140':
+            self.backbone = timm.create_model(BACKBONES[bb_name], pretrained=pretrained,
+                                              features_only=True, out_indices=(1,2,3,4))
+            # 3ch → 1ch grayscale stem
+            old_conv = self.backbone.conv_stem
+            new_conv = nn.Conv2d(1, old_conv.out_channels, kernel_size=old_conv.kernel_size,
+                                 stride=old_conv.stride, padding=old_conv.padding, bias=False)
+            with torch.no_grad():
+                w = old_conv.weight.data
+                new_conv.weight.data = w[:,0:1]*0.299 + w[:,1:2]*0.587 + w[:,2:3]*0.114
+            self.backbone.conv_stem = new_conv
+        else:                                                                   # [1.12] timm, Graueingang
+            probe = timm.create_model(BACKBONES[bb_name], pretrained=False, features_only=True, in_chans=1)
+            red = probe.feature_info.reduction()
+            idx = tuple(red.index(st) for st in (4, 8, 16, 32))
+            del probe
+            self.backbone = timm.create_model(BACKBONES[bb_name], pretrained=pretrained, features_only=True,
+                                              in_chans=1, out_indices=idx)
+        self.backbone_name = bb_name
+        force = bb_name != 'mnv2_140'
         ch_s4, ch_s8, ch_s16, ch_s32 = self.backbone.feature_info.channels()
-
-        # 3ch → 1ch grayscale stem
-        old_conv = self.backbone.conv_stem
-        new_conv = nn.Conv2d(1, old_conv.out_channels, kernel_size=old_conv.kernel_size,
-                             stride=old_conv.stride, padding=old_conv.padding, bias=False)
-        with torch.no_grad():
-            w = old_conv.weight.data
-            new_conv.weight.data = w[:,0:1]*0.299 + w[:,1:2]*0.587 + w[:,2:3]*0.114
-        self.backbone.conv_stem = new_conv
 
         # Channel Aligner
         alignment = v5.get('channel_alignment', 'none')
@@ -897,7 +924,7 @@ class FusedHexapodModel(nn.Module):
             self.aligner = ChannelAligner(ch_s4, ch_s8, ch_s16, ch_s32, 64, 128, 256, 512)
             ch_s4, ch_s8, ch_s16, ch_s32 = self.aligner.out_channels
         elif alignment == 'stereo_focused':
-            self.aligner = ChannelAligner(ch_s4, ch_s8, ch_s16, ch_s32, 64, 128, 128, 256)
+            self.aligner = ChannelAligner(ch_s4, ch_s8, ch_s16, ch_s32, 64, 128, 128, 256, force_conv=force)
             ch_s4, ch_s8, ch_s16, ch_s32 = self.aligner.out_channels
         else:
             self.aligner = None

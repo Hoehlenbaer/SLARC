@@ -1,7 +1,8 @@
 """
 step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
 
-Version 1.10 (12.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+Version 1.11 (13.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+    1.11: Backbone aus dem Checkpoint (v5_config 'backbone', fused_hexapod_v5 1.12), z. B. resnet18.
     1.10: convex_up_s4 und refine_bilinear aus dem Checkpoint; --refine-bilinear erzwingt bilineares Hochskalieren
           im Refiner auch im Export (vorher nearest, Training bilinear – fused_hexapod_v5 1.11).
     1.9: --clamp-normals: Normalen-Ausgang der Geometry auf [−1, 1] begrenzt (fused_hexapod_v5 1.10).
@@ -122,7 +123,8 @@ def has_hourglass(sd):
     return any(k.startswith('stereo_head.cost_hourglass.') for k in sd)
 
 
-V5_FROM_CKPT = ('conf_gate', 'feat_norm_eps', 'convex_up', 'convex_up_s4', 'refine_bilinear')   # [1.6] [1.7] [1.10]
+V5_FROM_CKPT = ('conf_gate', 'feat_norm_eps', 'convex_up', 'convex_up_s4', 'refine_bilinear',   # [1.6] [1.7] [1.10]
+                'backbone')                                                                   # [1.11]
 
 
 def v5_extra_of(path):
