@@ -1,7 +1,15 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.13 (14.12.2026)
+Version 1.14 (14.12.2026)
+    1.14: Kostenvolumen ausbauen im Rahmen von zwei Kontexten (Entscheidung Marco 14.12.2026: convex_up_s4
+          bleibt, 16 Bit auf cv_reduction.1, zwei Kontexte akzeptiert; Ziel maximale Stereo-Qualität).
+          Basis = cx2_a16_100 (2 Kontexte, 6851 kB, Pi-Pipeline 51,2 ms). fused_hexapod_v5 1.13.
+          cv_d32      32 statt 24 Disparitätsstufen (bis 256 px)
+          cv_gwc4     + Korrelationsvolumen, 4 Gruppen (GwcNet-Art), 96 + 96 Kanäle in cv_reduction
+          cv_gwc8     + Korrelationsvolumen, 8 Gruppen (96 + 192)
+          cv_hg2      Hourglass mit zweiter Ebene (s32), früher map::at (factored) – mit shiftconv neu prüfen
+          cv_d32_gwc4 Kombination
     1.13: 16 Bit für cv_reduction.1 (step3 1.12, über den ONNX-Namen) ohne/mit convex_up_s4 – passt die
           Geometry dann noch in einen Kontext? Echter Compile px_mnv2 (convex_up_s4 + 16 Bit, Control 1,0) ergab
           2 Kontexte (14.12.2026).
@@ -136,6 +144,17 @@ VARIANTS = {
     'cx_s_a16_100':    dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True),
     'cx2_a16_100':     dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
                             v5x={'convex_up_s4': True}),
+    # [1.14] Kostenvolumen ausbauen (Basis cx2_a16_100)
+    'cv_d32':          dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
+                            v5x={'convex_up_s4': True, 'disp_steps': 32}),
+    'cv_gwc4':         dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
+                            v5x={'convex_up_s4': True, 'gwc_groups': 4}),
+    'cv_gwc8':         dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
+                            v5x={'convex_up_s4': True, 'gwc_groups': 8}),
+    'cv_hg2':          dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
+                            v5x={'convex_up_s4': True}, hg=dict(levels=2, dil16=(2, 4))),
+    'cv_d32_gwc4':     dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
+                            v5x={'convex_up_s4': True, 'disp_steps': 32, 'gwc_groups': 4}),
 }
 GEO_INPUTS = {'f_s4_l': [1, 64, 120, 160], 'f_s8_l': [1, 128, 60, 80],
               'f_s4_r': [1, 64, 120, 160], 'f_s8_r': [1, 128, 60, 80]}

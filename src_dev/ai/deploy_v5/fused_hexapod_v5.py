@@ -1,7 +1,16 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.12 (13.12.2026)
+Version 1.13 (14.12.2026)
+    1.13: Kostenvolumen ausbaubar (Standardwerte unverändert):
+          V5_CONFIG['disp_steps'] – Disparitätsstufen auf s8 (Standard CONFIG internal_disp_steps = 24;
+              32 → bis 256 px). Training: max_disp_pixel = 8 · disp_steps.
+          V5_CONFIG['gwc_groups'] – zusätzliches Korrelationsvolumen wie GwcNet: je Stufe und Gruppe das
+              mittlere Produkt der normierten 16-Kanal-Merkmale (G Werte je Stufe), an das gelernte Volumen
+              angehängt (cv_reduction bekommt 4·D + G·D Eingänge). Rechenweg ohne Schleife über d: R per fester
+              Conv 1×D in C·D Kanäle verschieben, L per fester 1×1 vervielfachen, elementweise multiplizieren,
+              feste 1×1 summiert je Gruppe – gleich in Training und Export. Feste Gewichte als Buffer
+              (persistent=False, nicht im Checkpoint).
     1.12: V5_CONFIG['backbone'] (Standard 'mnv2_140' = bisheriges Netz) und 'backbone_pretrained' (ImageNet-
           Gewichte laden, nur für den Start eines Trainings). Andere Backbones über timm (features_only,
           in_chans=1 = RGB-Gewichte summiert, Strides 4/8/16/32): 'resnet18', 'regnetx_008' (BACKBONES).
@@ -613,8 +622,9 @@ class HailoCostVolumeSliced(nn.Module):
 class CorrelationStereoHeadSliced(nn.Module):
     """V5.0 Stereo Head: Hailo-optimiertes flaches CostVolume + 1x1 Reduktion."""
     def __init__(self, ch_s8, ch_s4, max_disp_s8, use_normals=True, deploy=False, use_hourglass=False,
-                 feat_norm_eps=1e-4, conf_gate=True):
+                 feat_norm_eps=1e-4, conf_gate=True, gwc_groups=0):
         super().__init__()
+        self.gwc_groups = int(gwc_groups)                                   # [1.13]
         self.feat_norm_eps = float(feat_norm_eps)                           # [1.7]
         self.conf_gate = bool(conf_gate)                                    # [1.7]
         self.max_disp_s8 = max_disp_s8
@@ -645,8 +655,23 @@ class CorrelationStereoHeadSliced(nn.Module):
         self.slice_reduce = nn.ModuleList([
             nn.Conv2d(32, 4, 1, bias=False) for _ in range(max_disp_s8)
         ])
+        cv_in = 4 * max_disp_s8 + self.gwc_groups * max_disp_s8           # [1.13]
+        if self.gwc_groups:
+            C, D, G = 16, max_disp_s8, self.gwc_groups
+            assert C % G == 0, f"gwc_groups {G} muss 16 teilen"
+            shift = torch.zeros(C * D, C, 1, D)                              # R um d verschieben (wie shiftconv)
+            rep = torch.zeros(C * D, C, 1, 1)                                # L D-mal vervielfachen
+            gsum = torch.zeros(G * D, C * D, 1, 1)                           # Mittel je Gruppe und Stufe
+            for d in range(D):
+                for c in range(C):
+                    shift[d * C + c, c, 0, D - 1 - d] = 1.0
+                    rep[d * C + c, c, 0, 0] = 1.0
+                    gsum[d * G + c // (C // G), d * C + c, 0, 0] = G / C
+            self.register_buffer('gwc_shift', shift, persistent=False)
+            self.register_buffer('gwc_rep', rep, persistent=False)
+            self.register_buffer('gwc_sum', gsum, persistent=False)
         self.cv_reduction = nn.Sequential(
-            nn.Conv2d(4 * max_disp_s8, 4 * max_disp_s8, 1, bias=False),  # 96→96 Cross-Slice
+            nn.Conv2d(cv_in, 4 * max_disp_s8, 1, bias=False),               # 96→96 Cross-Slice (+ G·D Korrelation)
             nn.ReLU6(inplace=True),
             nn.Conv2d(4 * max_disp_s8, max_disp_s8, 1, bias=False),       # 96→24
         )
@@ -728,6 +753,11 @@ class CorrelationStereoHeadSliced(nn.Module):
         feat_r_norm = F.normalize(feat_r_s8, p=2, dim=1, eps=self.feat_norm_eps)
 
         reduced = self.slice_features(feat_l_norm, feat_r_norm)   # [B, 96, 60, 80]  [1.2]
+        if self.gwc_groups:                                                 # [1.13] Korrelationsvolumen
+            D = self.max_disp_s8
+            p = F.conv2d(F.pad(feat_r_norm, (D - 1, 0, 0, 0)), self.gwc_shift)
+            q = F.conv2d(feat_l_norm, self.gwc_rep)
+            reduced = torch.cat([reduced, F.conv2d(q * p, self.gwc_sum)], dim=1)
         corr = self.cv_reduction(reduced)
         if self.cost_hourglass is not None:                                 # [1.5]
             corr = self.cost_hourglass(corr, feat_l_s8)
@@ -931,13 +961,14 @@ class FusedHexapodModel(nn.Module):
 
         self.sppf = SPPF(c1=ch_s32, c2=ch_s32, k=5)
 
-        disp_steps = config.get('internal_disp_steps', 24)
+        disp_steps = int(v5.get('disp_steps') or config.get('internal_disp_steps', 24))   # [1.13]
         if v5.get('use_correlation_stereo', False) and v5.get('sliced_cost_volume', False):   # [1.1]
             self.stereo_head = CorrelationStereoHeadSliced(ch_s8, ch_s4, max_disp_s8=disp_steps,
                                                             deploy=self.deploy_mode,
                                                             use_hourglass=v5.get('cost_hourglass', False),
                                                             feat_norm_eps=v5.get('feat_norm_eps', 1e-4),
-                                                            conf_gate=v5.get('conf_gate', True))
+                                                            conf_gate=v5.get('conf_gate', True),
+                                                            gwc_groups=v5.get('gwc_groups', 0))   # [1.13]
             ref = self.stereo_head.stereo_refine_s4                            # [1.11]
             ref.bilinear_deploy = bool(v5.get('refine_bilinear', False))
             if v5.get('convex_up_s4', False):
