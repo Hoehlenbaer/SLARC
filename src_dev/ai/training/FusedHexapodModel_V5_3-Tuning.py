@@ -3,8 +3,23 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.11 (14.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.13 (14.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.13: CONFIG['viz_every'] (Standard 0 = nur bei Auswertungen): Dashboards in TensorBoard unabhängig von
+         der Auswertung, z. B. alle 250 Schritte bei eval_every 2000.
+    1.13: CONFIG['lr_schedule'] = 'plateau_eval' (Entscheidung Marco 14.12.2026): nach dem Anlauf volle
+         Lernrate, bis die Bewertung (Holdout, nicht der Trainings-Loss) plateau_patience_evals Auswertungen
+         lang nicht um plateau_min_delta Pp besser wird; dann Cosinus-Abnahme über decay_steps auf
+         min_lr_factor, danach Ende. Spätestens bei tune_steps − decay_steps beginnt die Abnahme (tune_steps =
+         Obergrenze). Der Startschritt der Abnahme steht im Checkpoint (train_state decay_start), Fortsetzen
+         setzt die Kurve fort. early_stop_evals gilt bei diesem Verfahren nicht. Standard bleibt 'cosine'.
+    1.12: Neutraining und neue Bausteine (fused_hexapod_v5 1.13/1.14):
+         CONFIG['init_checkpoint'] = None → Start ohne Checkpoint: Backbone mit ImageNet-Gewichten, alles
+         andere zufällig (Neutraining; lange tune_steps und höhere Lernraten im Startskript setzen).
+         V5['normals_raw'] → Normalen ungenormt; NormalsLoss normiert die Vorhersage selbst (für genormte
+         Vorhersagen ohne Wirkung), dazu Hilfsverlust CONFIG['normals_norm_w'] · mean((‖n‖ − 1)²).
+         V5['disp_steps'] (z. B. 32) → max_disp_pixel = 8 · disp_steps, letzter bin_weights-Bereich bis dahin.
+         V5['gwc_groups'] → Korrelationsvolumen (nur Modell).
     1.11: TartanGround meldet gefundene und verworfene Trajektorien (fehlende Unterordner) und warnt bei
          weniger als 10 Trajektorien. Anlass (14.12.2026): tg_root zeigte auf ~/datasets/TartanGround mit nur
          5 vollständigen Trajektorien, die 113 auf /mnt/h/datasets/TartanGround wurden still ignoriert.
@@ -149,13 +164,20 @@ CONFIG = {
     'backbone_reset': False,          # [1.10] Backbone von ImageNet, Aligner neu (Proxy-Training)
     'refine_nearest': False,          # [1.9] Refiner nearest wie im bisherigen Export (nur Messung)
     'convex_aux_w': 0.5,              # [1.7] Hilfsverlust L1 auf disp_s4 bei convex_up
+    'normals_norm_w': 0.1,            # [1.12] bei V5 normals_raw: Länge der Normalen nahe 1 halten
     'score': 'bad3',                  # [1.6] 'bad3' (Stereo) oder 'seg' (100 − segT_miou) für best/Stopp
     'eval_every': 500, 'eval_pairs': 128, 'save_every': 1000,                                         # [1.5] 64 → 128
+    'viz_every': 0,                   # [1.13] Dashboards zusätzlich alle N Schritte (0 = nur bei Auswertungen)
     'eval_only': False,               # [1.5] nur Ausgangswerte (Lauf B, eps 1e-4 und eps 'auto'), kein Training
     'best_from_baseline': True,       # [1.5] 'best' erst, wenn besser als Lauf B
     'resume': 'auto',                 # [1.1] 'auto', Pfad oder None (immer neu ab init_checkpoint)
     'early_stop_evals': 4,            # [1.1] 0 = aus; 4 Auswertungen = 2000 Schritte ohne Fortschritt
     'early_stop_min_delta': 0.1,      # [1.1] Prozentpunkte bad3
+    'lr_schedule': 'cosine',          # [1.13] 'cosine' (fest über tune_steps) | 'plateau_eval'
+    'plateau_patience_evals': 4,      # [1.13] Auswertungen ohne Fortschritt bis zur Abnahme
+    'plateau_min_delta': 0.1,         # [1.13] Pp der Bewertung
+    'decay_steps': 20000,             # [1.13] Länge der Cosinus-Abnahme
+    'min_lr_factor': 0.02,            # [1.13] Lernrate am Ende relativ zur vollen
     # Daten
     'tartan_root': f'{HOME}/datasets/TartanAir', 'tartan_eval_root': f'{HOME}/datasets/TartanAir_eval',
     'coco_root': f'{HOME}/datasets/coco',
@@ -186,6 +208,9 @@ V5 = {
     'convex_up': False,            # [1.7] konvexes Hochskalieren s4 → s1 (im Startskript T.V5['convex_up'] = True)
     'convex_up_s4': False,         # [1.9] konvexes Hochskalieren s8 → s4 vor dem Refiner
     'backbone': 'mnv2_140',        # [1.10] 'mnv2_140' | 'resnet18' | 'regnetx_008' (fused_hexapod_v5.BACKBONES)
+    'normals_raw': False,          # [1.12] Normalen ungenormt aus dem Netz, Norm auf dem Pi
+    'disp_steps': None,            # [1.12] Disparitätsstufen s8 (None = 24)
+    'gwc_groups': 0,               # [1.12] Korrelationsvolumen (0 = aus)
 }
 SLARC_FB = 0.065 * 360.0           # [1.7] Basis × fx (2,8 mm, 3,45 µm, 1440 → 640 px) ≈ 23,4 px·m
 SEG_CLASS_NAMES = fh.SEG_CLASS_NAMES
@@ -671,6 +696,7 @@ class NormalsLoss(nn.Module):
         gt = F.interpolate(F.interpolate(gt, scale_factor=0.25, mode='area'), size=(H, W), mode='bilinear',
                            align_corners=False)
         gt = F.normalize(gt, dim=1, eps=1e-6)
+        pred = F.normalize(pred, dim=1, eps=1e-6)                       # [1.12] auch für normals_raw
         cos = torch.clamp((pred * gt).sum(dim=1, keepdim=True), -1.0 + 1e-6, 1.0 - 1e-6)
         return (torch.acos(cos) * valid_mask).sum() / (valid_mask.sum() + 1e-6)
 
@@ -826,6 +852,10 @@ class V53HexapodLoss(nn.Module):
                                                align_corners=False), dim=1, eps=1e-6)
                 vm = F.interpolate(vm, size=normals_pred.shape[-2:], mode='nearest')
             ln = self.normals_loss(normals_pred, gn, vm)
+            if V5.get('normals_raw'):                                   # [1.12] Länge nahe 1
+                lnorm = ((normals_pred.float().norm(dim=1) - 1.0) ** 2).mean()
+                logs['Loss_Raw/normals_norm'] = lnorm.item()
+                ln = ln + CONFIG['normals_norm_w'] * lnorm
             task['normals'] = ln
             logs['Loss_Raw/normals'] = ln.item()
         if seg_pred is not None and targets.get('seg') is not None:
@@ -861,13 +891,35 @@ class V53HexapodLoss(nn.Module):
 
 
 # %% Modell, Gewichte, T10, T11
+def apply_disp_steps():
+    """[1.12] max_disp_pixel und bin_weights an V5['disp_steps'] anpassen (vor allem anderen)."""
+    D = V5.get('disp_steps')
+    if not D or int(D) == 24:
+        return
+    CONFIG['internal_disp_steps'] = int(D)
+    CONFIG['max_disp_pixel'] = 8 * int(D)
+    bw = list(CONFIG['bin_weights'])
+    lo, _, w = bw[-1]
+    bw[-1] = (lo, 8 * int(D) + 1, w)
+    CONFIG['bin_weights'] = bw
+    print(f"   Disparitätsstufen {D}: max_disp_pixel {CONFIG['max_disp_pixel']}, letzter Bereich {bw[-1]}")
+
+
 def build_model():
-    reset = bool(CONFIG.get('backbone_reset'))                          # [1.10]
+    apply_disp_steps()                                                  # [1.12]
+    scratch = not CONFIG.get('init_checkpoint')                         # [1.12] Neutraining
+    reset = bool(CONFIG.get('backbone_reset')) or scratch               # [1.10]
     cfg = {**fh.CONFIG, 'deploy': False, 'v5': {**V5, 'feat_norm_eps': 1e-4 if V5['feat_norm_eps'] == 'auto'
                                                        else float(V5['feat_norm_eps']),
                                                 'backbone_pretrained': reset}}
+    cfg['internal_disp_steps'] = CONFIG['internal_disp_steps']        # [1.12]
     with contextlib.redirect_stdout(io.StringIO()):
         model = fh.FusedHexapodModel(cfg)
+    if scratch:                                                         # [1.12]
+        print(f"   Neutraining: Backbone {V5.get('backbone', 'mnv2_140')} mit ImageNet-Gewichten, "
+              f"alles andere zufällig ({sum(p.numel() for p in model.parameters()) / 1e6:.1f} M Parameter)")
+        model.stereo_head.impl = 'factored'
+        return model.to(DEVICE)
     ck = torch.load(CONFIG['init_checkpoint'], map_location='cpu', weights_only=False)
     sd = ck.get('model_state_dict', ck.get('model_state', ck))
     if reset:                                                           # [1.10] Backbone/Aligner nicht laden
@@ -982,11 +1034,30 @@ def convex_aux_loss(criterion, d4, gt_full):
     return (torch.abs(d4 - gt) * w)[mask].sum() / w[mask].sum()
 
 
+DECAY = {'start': None}                                                 # [1.13] Startschritt der Abnahme
+
+
 def lr_factor(step):
     w, n = CONFIG['warmup_steps'], CONFIG['tune_steps']
     if step < w:
         return (step + 1) / w
+    if CONFIG.get('lr_schedule') == 'plateau_eval':                     # [1.13]
+        dn = CONFIG['decay_steps']
+        if DECAY['start'] is None and step >= n - dn:                   # spätestens hier, Ende = tune_steps
+            DECAY['start'] = n - dn
+            print(f"   📉 Abnahme der Lernrate ab Schritt {DECAY['start']} (Obergrenze tune_steps)")
+        if DECAY['start'] is None:
+            return 1.0
+        t = min(1.0, (step - DECAY['start']) / max(1, dn))
+        lo = CONFIG['min_lr_factor']
+        return lo + (1 - lo) * 0.5 * (1 + math.cos(math.pi * t))
     return 0.5 * (1 + math.cos(math.pi * min(1.0, (step - w) / max(1, n - w))))
+
+
+def decay_done(step):
+    """[1.13] Abnahme vollständig → Training beenden."""
+    return (CONFIG.get('lr_schedule') == 'plateau_eval' and DECAY['start'] is not None
+            and step >= DECAY['start'] + CONFIG['decay_steps'])
 
 
 # %% Auswertung (T12)
@@ -1316,6 +1387,7 @@ def main():
         start_step = int(ck['global_step'])
         ts = ck.get('train_state', {})
         best_score, no_improve = ts.get('best_score', float('inf')), ts.get('no_improve', 0)
+        DECAY['start'] = ts.get('decay_start')                                         # [1.13]
         print(f"   ↻ Fortsetzen: {rp}, Schritt {start_step}, eps {model.stereo_head.feat_norm_eps:.4f}, "
               f"bester Wert {best_score:.2f} %, ohne Fortschritt {no_improve}")
         del ck
@@ -1351,7 +1423,7 @@ def main():
 
 def baseline(model, eval_sets, writer, static, teacher, tartan):
     """Ausgangswerte = Lauf B; danach eps [T10]."""
-    print(f"③ Ausgangswerte (Start = {os.path.basename(CONFIG['init_checkpoint'])}, eps {model.stereo_head.feat_norm_eps:g})")
+    print(f"③ Ausgangswerte (Start = {os.path.basename(CONFIG['init_checkpoint'] or 'neu')}, eps {model.stereo_head.feat_norm_eps:g})")
     base = eval_log(model, eval_sets, writer, '')
     visualize(model, 0, writer, static, 'tartan', 'Model_Progress/Dashboard', teacher)
     if 'tg' in static:
@@ -1404,6 +1476,9 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
     t0 = time.time()
     stopped = False
     for step in range(start_step, CONFIG['tune_steps']):
+        if decay_done(step):                                                       # [1.13]
+            print(f"⏹ Abnahme abgeschlossen (Start {DECAY['start']}, {CONFIG['decay_steps']} Schritte)")
+            break
         f = lr_factor(step)
         for g in optimizer.param_groups:
             g['lr'] = g['initial_lr'] * f
@@ -1457,7 +1532,13 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
                   f"dist {logs.get('Loss_Raw/stereo_dist', 0):.3f}  Y {logs.get('Loss_Raw/yolo', 0):.2f}  "
                   f"bad3 {logs.get('Metrics/Stereo_Bad_3px_Ratio', 0) * 100:.1f}%  "
                   f"lr×{f:.3f}  {(time.time() - t0) / (step + 1 - start_step):.1f} s/step", flush=True)
-        if (step + 1) % CONFIG['eval_every'] == 0 or step + 1 == CONFIG['tune_steps']:
+        is_eval = (step + 1) % CONFIG['eval_every'] == 0 or step + 1 == CONFIG['tune_steps']
+        if CONFIG.get('viz_every') and (step + 1) % CONFIG['viz_every'] == 0 and not is_eval:   # [1.13]
+            visualize(model, step + 1, writer, static, 'tartan', 'Model_Progress/Dashboard', teacher)
+            if 'tg' in static:
+                visualize(model, step + 1, writer, static, 'tg', 'Model_Progress/Dashboard_TG', teacher)
+            writer.flush()
+        if is_eval:
             res = {k: evaluate(model, items) for k, items in eval_sets.items()}
             for k, r in res.items():
                 for a, b in r.items():
@@ -1469,11 +1550,17 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
             visualize(model, step + 1, writer, static, 'tartan', 'Model_Progress/Dashboard', teacher)
             if 'tg' in static:
                 visualize(model, step + 1, writer, static, 'tg', 'Model_Progress/Dashboard_TG', teacher)
-            no_improve = 0 if score < best_score - CONFIG['early_stop_min_delta'] else no_improve + 1   # [1.1]
+            plateau = CONFIG.get('lr_schedule') == 'plateau_eval'                    # [1.13]
+            delta = CONFIG['plateau_min_delta'] if plateau else CONFIG['early_stop_min_delta']
+            no_improve = 0 if score < best_score - delta else no_improve + 1           # [1.1]
+            if plateau and DECAY['start'] is None and no_improve >= CONFIG['plateau_patience_evals']:
+                DECAY['start'] = step + 1
+                print(f"   📉 Plateau der Bewertung ({no_improve} Auswertungen) – Abnahme der Lernrate ab "
+                      f"Schritt {DECAY['start']} über {CONFIG['decay_steps']} Schritte")
             if score < best_score:
                 best_score = score
                 save_checkpoint(model, optimizer, scaler, step + 1, res, 'checkpoint_v5_3_best.pth')
-            state = {'best_score': best_score, 'no_improve': no_improve}
+            state = {'best_score': best_score, 'no_improve': no_improve, 'decay_start': DECAY['start']}
             save_checkpoint(model, optimizer, scaler, step + 1, res, 'checkpoint_v5_3_last.pth', state)
             writer.add_scalar('Eval/score_bad3_mean', score, step + 1)
             writer.add_scalar('Eval/no_improve', no_improve, step + 1)
@@ -1482,13 +1569,13 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
             writer.flush()
             if DEVICE.type == 'cuda':
                 torch.cuda.empty_cache()
-            if CONFIG['early_stop_evals'] and no_improve >= CONFIG['early_stop_evals']:
+            if not plateau and CONFIG['early_stop_evals'] and no_improve >= CONFIG['early_stop_evals']:
                 print(f"⏹ Stopp nach Auswertung: {no_improve} Auswertungen ohne Fortschritt ≥ "
                       f"{CONFIG['early_stop_min_delta']} Pp – bester Stand: checkpoint_v5_3_best.pth")
                 stopped = True
         if (step + 1) % CONFIG['save_every'] == 0:
             save_checkpoint(model, optimizer, scaler, step + 1, {}, f'checkpoint_v5_3_step_{step + 1}.pth',
-                            {'best_score': best_score, 'no_improve': no_improve})
+                            {'best_score': best_score, 'no_improve': no_improve, 'decay_start': DECAY['start']})
         if stopped:
             break
     noise.handle and noise.handle.remove()
