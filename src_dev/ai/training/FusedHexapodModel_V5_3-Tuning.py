@@ -3,8 +3,11 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.10 (13.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.11 (14.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.11: TartanGround meldet gefundene und verworfene Trajektorien (fehlende Unterordner) und warnt bei
+         weniger als 10 Trajektorien. Anlass (14.12.2026): tg_root zeigte auf ~/datasets/TartanGround mit nur
+         5 vollständigen Trajektorien, die 113 auf /mnt/h/datasets/TartanGround wurden still ignoriert.
     1.10: Backbone tauschen (fused_hexapod_v5 1.12): V5['backbone'] ('mnv2_140' | 'resnet18' | 'regnetx_008').
          CONFIG['backbone_reset'] = True: Backbone und Aligner NICHT aus init_checkpoint, sondern Backbone mit
          ImageNet-Gewichten und Aligner neu; Heads und Rest aus init_checkpoint. Für den fairen Vergleich
@@ -390,13 +393,24 @@ def frame_index(folder):
     return res
 
 
-def tg_trajectories(root):
-    """[T6] (Umgebung, Ordner) aller geladenen TartanGround-Trajektorien mit L/R/Tiefe."""
-    out = []
+def tg_trajectories(root, report=False):
+    """[T6] (Umgebung, Ordner) aller geladenen TartanGround-Trajektorien mit L/R/Tiefe.
+    [1.11] report=True: gefundene/verworfene Trajektorien ausgeben, Warnung bei < 10."""
+    out, skipped = [], []
     for d in sorted(glob.glob(os.path.join(root, '*', 'Data_*', 'P*'))):
         subs = {k: os.path.join(d, k) for k in ('image_lcam_front', 'image_rcam_front', 'depth_lcam_front')}
         if all(os.path.isdir(p) for p in subs.values()):
             out.append((os.path.relpath(d, root).split(os.sep)[0], d))
+        else:
+            skipped.append((os.path.relpath(d, root), [k for k, p in subs.items() if not os.path.isdir(p)]))
+    if report:
+        print(f"   TartanGround {root}: {len(out)} vollständige Trajektorien in "
+              f"{len({e for e, _ in out})} Umgebungen, {len(skipped)} verworfen")
+        for rel, miss in skipped[:5]:
+            print(f"      verworfen: {rel} (fehlt: {', '.join(miss)})")
+        if len(out) < 10:
+            print(f"   ⚠️ Nur {len(out)} TartanGround-Trajektorien – tg_root prüfen "
+                  f"(z. B. /mnt/h/datasets/TartanGround)")
     return out
 
 
@@ -404,7 +418,7 @@ class TartanGroundDS(Dataset):
     """[T6] 640×640, 90°, B = 0,25 m → Mitte cw×ch → 640×480 (fx = 320·640/cw)."""
 
     def __init__(self, root, holdout, augment=True):
-        trajs = tg_trajectories(root) if root and os.path.isdir(root) else []
+        trajs = tg_trajectories(root, report=not holdout) if root and os.path.isdir(root) else []   # [1.11]
         envs = sorted({e for e, _ in trajs})
         hold = {e for i, e in enumerate(envs) if i % CONFIG['tg_holdout_every'] == 0}
         use = [(e, d) for e, d in trajs if (e in hold) == holdout]
