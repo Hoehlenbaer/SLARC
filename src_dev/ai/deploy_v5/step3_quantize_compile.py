@@ -1,7 +1,7 @@
 """
 step3_quantize_compile.py — Schritt 3: ONNX → HAR → Quantisierung → HEF (Hailo-8)
 
-Version 1.10 (13.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
+Version 1.11 (14.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
 
 Ersetzt quantizer_split_v5-1.py. Unterschiede, mit Grund:
     - Kalibrierdaten für Geometry/Detection rechnet die FP32-ONNX-Kette aus Schritt 1 (onnxruntime),
@@ -21,6 +21,10 @@ Kontexte nur mit hailortcli parse-hef prüfen, die Log-Zeilen „partition to N 
     1.1: Schalter --compiler-level (überschreibt den Wert je Teil, ohne Angabe gilt die Tabelle PARTS).
     1.2: Tabelle PARTS wieder wie V5.2 (max/max/2); 1.1 hatte fälschlich die DFC-Voreinstellung als Standard.
     1.4: input_map(strict=False) für den Compile-Test.
+    1.11: --alls-extra ZEILE (mehrfach): zusätzliche Model-Script-Zeilen, wörtlich angehängt, z. B.
+         "quantization_param(conv13, precision_mode=a16_w16)" für 16 Bit in einzelnen Schichten. Gilt für
+         alle Teile des Aufrufs – deshalb mit Teilangabe aufrufen (z. B. nur geometry). Anlass:
+         Rauschanalyse 14.12.2026 (noise_analysis 1.1), cv_reduction.2 partial SNR 2–5 dB.
     1.10: --w4-ratio R: model_optimization_config(compression_params, auto_4bit_weights_ratio=R). Der DFC setzt
          --compression bei Netzen unter 20 M Parametern still auf 0 („Reducing compression ratio to 0 …“, V5.3C,
          13.12.2026); erzwingen geht nur so. R = Anteil der Gewichte in 4 Bit (0,2 ≈ Stufe 1).
@@ -318,6 +322,10 @@ def process(part, args, feats):
     lines = write_alls(alls, part, hn, har_inputs, args.opt, args.calibset_size, args.compiler_level,
                        args.clip, args.clip_layers, args.qft_epochs, args.n_calib, args.max_control,
                        args.compression, args.w4_ratio)
+    if args.alls_extra:                                                                 # [1.11]
+        lines = lines + list(args.alls_extra)
+        with open(alls, 'w') as f:
+            f.write('\n'.join(lines) + '\n')
     print("③ Model-Script:\n      " + "\n      ".join(lines))
 
     print(f"④ Kalibrierdaten")
@@ -384,6 +392,8 @@ def main():
                     help='[1.8] max_control_utilization für Teile mit resources_param (Geometry), Standard 0.7')
     ap.add_argument('--compression', type=int, default=0, choices=range(6),
                     help='[1.9] compression_level 0–5 (Anteil 4-Bit-Gewichte, 0 = aus)')
+    ap.add_argument('--alls-extra', action='append', default=[], metavar='ZEILE',
+                    help='[1.11] zusätzliche Model-Script-Zeile (mehrfach), z. B. 16 Bit für einzelne Schichten')
     ap.add_argument('--w4-ratio', type=float,
                     help='[1.10] Anteil 4-Bit-Gewichte erzwingen (z. B. 0.2), auch unter 20 M Parametern')
     ap.add_argument('--qft-epochs', type=int, help='[1.7] QFT-Epochen (Standard des DFC bei Level 2: 4)')
