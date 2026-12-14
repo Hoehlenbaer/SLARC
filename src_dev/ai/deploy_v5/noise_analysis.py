@@ -183,10 +183,6 @@ def main():
         print(f"⚠️ Keine SNR-Werte in den Statistiken gefunden ({len(stats)} Schlüssel, Auszug in noise_{args.part}.json).\n"
               f"   Werte im Browser: hailo profiler {noise_har}")
         return
-    print(f"\nSchichten mit dem kleinsten SNR (dB; je Ausgang, falls mehrere Werte):")
-    for r in snr_rows[:args.top]:
-        vals = ' / '.join(f'{v:.1f}' for v in r['values'][:6])
-        print(f"   {r['min']:6.1f}  {r['key']:70}  [{vals}]")
     print(f"\n→ noise_{args.part}.json; Details: hailo profiler {noise_har}")
 
 
