@@ -3,8 +3,14 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.12 (14.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.13 (14.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.13: CONFIG['lr_schedule'] = 'plateau_eval' (Entscheidung Marco 14.12.2026): nach dem Anlauf volle
+         Lernrate, bis die Bewertung (Holdout, nicht der Trainings-Loss) plateau_patience_evals Auswertungen
+         lang nicht um plateau_min_delta Pp besser wird; dann Cosinus-Abnahme über decay_steps auf
+         min_lr_factor, danach Ende. Spätestens bei tune_steps − decay_steps beginnt die Abnahme (tune_steps =
+         Obergrenze). Der Startschritt der Abnahme steht im Checkpoint (train_state decay_start), Fortsetzen
+         setzt die Kurve fort. early_stop_evals gilt bei diesem Verfahren nicht. Standard bleibt 'cosine'.
     1.12: Neutraining und neue Bausteine (fused_hexapod_v5 1.13/1.14):
          CONFIG['init_checkpoint'] = None → Start ohne Checkpoint: Backbone mit ImageNet-Gewichten, alles
          andere zufällig (Neutraining; lange tune_steps und höhere Lernraten im Startskript setzen).
@@ -164,6 +170,11 @@ CONFIG = {
     'resume': 'auto',                 # [1.1] 'auto', Pfad oder None (immer neu ab init_checkpoint)
     'early_stop_evals': 4,            # [1.1] 0 = aus; 4 Auswertungen = 2000 Schritte ohne Fortschritt
     'early_stop_min_delta': 0.1,      # [1.1] Prozentpunkte bad3
+    'lr_schedule': 'cosine',          # [1.13] 'cosine' (fest über tune_steps) | 'plateau_eval'
+    'plateau_patience_evals': 4,      # [1.13] Auswertungen ohne Fortschritt bis zur Abnahme
+    'plateau_min_delta': 0.1,         # [1.13] Pp der Bewertung
+    'decay_steps': 20000,             # [1.13] Länge der Cosinus-Abnahme
+    'min_lr_factor': 0.02,            # [1.13] Lernrate am Ende relativ zur vollen
     # Daten
     'tartan_root': f'{HOME}/datasets/TartanAir', 'tartan_eval_root': f'{HOME}/datasets/TartanAir_eval',
     'coco_root': f'{HOME}/datasets/coco',
@@ -1020,11 +1031,30 @@ def convex_aux_loss(criterion, d4, gt_full):
     return (torch.abs(d4 - gt) * w)[mask].sum() / w[mask].sum()
 
 
+DECAY = {'start': None}                                                 # [1.13] Startschritt der Abnahme
+
+
 def lr_factor(step):
     w, n = CONFIG['warmup_steps'], CONFIG['tune_steps']
     if step < w:
         return (step + 1) / w
+    if CONFIG.get('lr_schedule') == 'plateau_eval':                     # [1.13]
+        dn = CONFIG['decay_steps']
+        if DECAY['start'] is None and step >= n - dn:                   # spätestens hier, Ende = tune_steps
+            DECAY['start'] = n - dn
+            print(f"   📉 Abnahme der Lernrate ab Schritt {DECAY['start']} (Obergrenze tune_steps)")
+        if DECAY['start'] is None:
+            return 1.0
+        t = min(1.0, (step - DECAY['start']) / max(1, dn))
+        lo = CONFIG['min_lr_factor']
+        return lo + (1 - lo) * 0.5 * (1 + math.cos(math.pi * t))
     return 0.5 * (1 + math.cos(math.pi * min(1.0, (step - w) / max(1, n - w))))
+
+
+def decay_done(step):
+    """[1.13] Abnahme vollständig → Training beenden."""
+    return (CONFIG.get('lr_schedule') == 'plateau_eval' and DECAY['start'] is not None
+            and step >= DECAY['start'] + CONFIG['decay_steps'])
 
 
 # %% Auswertung (T12)
@@ -1354,6 +1384,7 @@ def main():
         start_step = int(ck['global_step'])
         ts = ck.get('train_state', {})
         best_score, no_improve = ts.get('best_score', float('inf')), ts.get('no_improve', 0)
+        DECAY['start'] = ts.get('decay_start')                                         # [1.13]
         print(f"   ↻ Fortsetzen: {rp}, Schritt {start_step}, eps {model.stereo_head.feat_norm_eps:.4f}, "
               f"bester Wert {best_score:.2f} %, ohne Fortschritt {no_improve}")
         del ck
@@ -1442,6 +1473,9 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
     t0 = time.time()
     stopped = False
     for step in range(start_step, CONFIG['tune_steps']):
+        if decay_done(step):                                                       # [1.13]
+            print(f"⏹ Abnahme abgeschlossen (Start {DECAY['start']}, {CONFIG['decay_steps']} Schritte)")
+            break
         f = lr_factor(step)
         for g in optimizer.param_groups:
             g['lr'] = g['initial_lr'] * f
@@ -1507,11 +1541,17 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
             visualize(model, step + 1, writer, static, 'tartan', 'Model_Progress/Dashboard', teacher)
             if 'tg' in static:
                 visualize(model, step + 1, writer, static, 'tg', 'Model_Progress/Dashboard_TG', teacher)
-            no_improve = 0 if score < best_score - CONFIG['early_stop_min_delta'] else no_improve + 1   # [1.1]
+            plateau = CONFIG.get('lr_schedule') == 'plateau_eval'                    # [1.13]
+            delta = CONFIG['plateau_min_delta'] if plateau else CONFIG['early_stop_min_delta']
+            no_improve = 0 if score < best_score - delta else no_improve + 1           # [1.1]
+            if plateau and DECAY['start'] is None and no_improve >= CONFIG['plateau_patience_evals']:
+                DECAY['start'] = step + 1
+                print(f"   📉 Plateau der Bewertung ({no_improve} Auswertungen) – Abnahme der Lernrate ab "
+                      f"Schritt {DECAY['start']} über {CONFIG['decay_steps']} Schritte")
             if score < best_score:
                 best_score = score
                 save_checkpoint(model, optimizer, scaler, step + 1, res, 'checkpoint_v5_3_best.pth')
-            state = {'best_score': best_score, 'no_improve': no_improve}
+            state = {'best_score': best_score, 'no_improve': no_improve, 'decay_start': DECAY['start']}
             save_checkpoint(model, optimizer, scaler, step + 1, res, 'checkpoint_v5_3_last.pth', state)
             writer.add_scalar('Eval/score_bad3_mean', score, step + 1)
             writer.add_scalar('Eval/no_improve', no_improve, step + 1)
@@ -1520,13 +1560,13 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
             writer.flush()
             if DEVICE.type == 'cuda':
                 torch.cuda.empty_cache()
-            if CONFIG['early_stop_evals'] and no_improve >= CONFIG['early_stop_evals']:
+            if not plateau and CONFIG['early_stop_evals'] and no_improve >= CONFIG['early_stop_evals']:
                 print(f"⏹ Stopp nach Auswertung: {no_improve} Auswertungen ohne Fortschritt ≥ "
                       f"{CONFIG['early_stop_min_delta']} Pp – bester Stand: checkpoint_v5_3_best.pth")
                 stopped = True
         if (step + 1) % CONFIG['save_every'] == 0:
             save_checkpoint(model, optimizer, scaler, step + 1, {}, f'checkpoint_v5_3_step_{step + 1}.pth',
-                            {'best_score': best_score, 'no_improve': no_improve})
+                            {'best_score': best_score, 'no_improve': no_improve, 'decay_start': DECAY['start']})
         if stopped:
             break
     noise.handle and noise.handle.remove()
