@@ -1,7 +1,13 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.12 (12.12.2026)
+Version 1.13 (14.12.2026)
+    1.13: 16 Bit für cv_reduction.1 (step3 1.12, über den ONNX-Namen) ohne/mit convex_up_s4 – passt die
+          Geometry dann noch in einen Kontext? Echter Compile px_mnv2 (convex_up_s4 + 16 Bit, Control 1,0) ergab
+          2 Kontexte (14.12.2026).
+          cx_s_a16_95    cx_s (ohne convex_up_s4) + 16 Bit, Control 0,95
+          cx_s_a16_100   dasselbe mit Control 1,0
+          cx2_a16_100    cx2 (mit convex_up_s4) + 16 Bit, Control 1,0 – Gegenprobe zum echten Compile
     1.12: Kanten auf s4 (Basis cx_shift_ctrl90 = V5.3S-Form mit convex_up):
           cx_s           Referenz (= cx_shift_ctrl90)
           cx_bil         Refiner im Export bilinear statt nearest (wie im Training)
@@ -125,6 +131,11 @@ VARIANTS = {
     'cx_bil':          dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.9, v5x={'refine_bilinear': True}),
     'cx2':             dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.9, v5x={'convex_up_s4': True}),
     'cx2_ctrl95':      dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.95, v5x={'convex_up_s4': True}),
+    # [1.13] 16 Bit cv_reduction.1
+    'cx_s_a16_95':     dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.95, a16=True),
+    'cx_s_a16_100':    dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True),
+    'cx2_a16_100':     dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
+                            v5x={'convex_up_s4': True}),
 }
 GEO_INPUTS = {'f_s4_l': [1, 64, 120, 160], 'f_s8_l': [1, 128, 60, 80],
               'f_s4_r': [1, 64, 120, 160], 'f_s8_r': [1, 128, 60, 80]}
@@ -321,6 +332,13 @@ def compile_all(args):
                 assert 'max_control_utilization=0.7' in txt, "resources_param fehlt im Model-Script"
                 with open(alls, 'w') as f:
                     f.write(txt.replace('max_control_utilization=0.7', f'max_control_utilization={ctrl}'))
+            if VARIANTS[name].get('a16'):                                        # [1.13]
+                lines, found = s3.a16_lines(hn, [s3.A16_CV_REDUCTION])
+                if not found:
+                    raise RuntimeError(f"16 Bit: {s3.A16_CV_REDUCTION} nicht im HN gefunden")
+                print(f"   16 Bit: {', '.join(found)}")
+                with open(alls, 'a') as f:
+                    f.write('\n'.join(lines) + '\n')
             calib = {}
             for onnx_name, layer in har_inputs.items():
                 n, c, h, w = ins[onnx_name]

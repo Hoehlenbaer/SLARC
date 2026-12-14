@@ -1,7 +1,7 @@
 """
 step3_quantize_compile.py — Schritt 3: ONNX → HAR → Quantisierung → HEF (Hailo-8)
 
-Version 1.11 (14.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
+Version 1.12 (14.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
 
 Ersetzt quantizer_split_v5-1.py. Unterschiede, mit Grund:
     - Kalibrierdaten für Geometry/Detection rechnet die FP32-ONNX-Kette aus Schritt 1 (onnxruntime),
@@ -21,6 +21,11 @@ Kontexte nur mit hailortcli parse-hef prüfen, die Log-Zeilen „partition to N 
     1.1: Schalter --compiler-level (überschreibt den Wert je Teil, ohne Angabe gilt die Tabelle PARTS).
     1.2: Tabelle PARTS wieder wie V5.2 (max/max/2); 1.1 hatte fälschlich die DFC-Voreinstellung als Standard.
     1.4: input_map(strict=False) für den Compile-Test.
+    1.12: --a16-onnx NAME (mehrfach): 16 Bit (a16_w16) für die Schicht(en), deren original_names den
+         ONNX-Namen enthalten – unabhängig von der DFC-Nummerierung (conv12 …). Teile ohne Treffer bleiben
+         unverändert, deshalb auch für alle Teile in einem Aufruf nutzbar. Befund 14.12.2026: 16 Bit nur für
+         /stereo_head/cv_reduction/cv_reduction.1/Clip senkt den Geometry-Verlust von 7,2 auf 0,5 Punkte bad3
+         (A16_CV_REDUCTION).
     1.11: --alls-extra ZEILE (mehrfach): zusätzliche Model-Script-Zeilen, wörtlich angehängt, z. B.
          "quantization_param(conv13, precision_mode=a16_w16)" für 16 Bit in einzelnen Schichten. Gilt für
          alle Teile des Aufrufs – deshalb mit Teilangabe aufrufen (z. B. nur geometry). Anlass:
@@ -204,6 +209,27 @@ def output_feeders(hn):
     return sorted(set(res))
 
 
+A16_CV_REDUCTION = '/stereo_head/cv_reduction/cv_reduction.1/Clip'                    # [1.12]
+
+
+def layers_by_onnx(hn, onnx_names):
+    """[1.12] HN-Schichten (voller Name), deren original_names einen der ONNX-Namen enthalten."""
+    res = []
+    for name, layer in hn['layers'].items():
+        orig = layer.get('original_names') or []
+        if any(o in orig for o in onnx_names) and layer.get('type') not in ('input_layer', 'output_layer'):
+            res.append(name)
+    return sorted(set(res))
+
+
+def a16_lines(hn, onnx_names):
+    """[1.12] Model-Script-Zeilen für 16 Bit; gibt (Zeilen, gefundene Schichten) zurück."""
+    layers = layers_by_onnx(hn, onnx_names) if onnx_names else []
+    if not layers:
+        return [], []
+    return [f"quantization_param([{','.join(layers)}], precision_mode=a16_w16)"], layers
+
+
 def write_alls(path, part, hn, har_inputs, opt, calibset_size, compiler_level=None, clip=None,
                clip_layers='outputs', qft_epochs=None, qft_dataset=None, max_control=None, compression=0,
                w4_ratio=None):
@@ -322,8 +348,13 @@ def process(part, args, feats):
     lines = write_alls(alls, part, hn, har_inputs, args.opt, args.calibset_size, args.compiler_level,
                        args.clip, args.clip_layers, args.qft_epochs, args.n_calib, args.max_control,
                        args.compression, args.w4_ratio)
-    if args.alls_extra:                                                                 # [1.11]
-        lines = lines + list(args.alls_extra)
+    extra = list(args.alls_extra)                                                       # [1.11]
+    if args.a16_onnx:                                                                   # [1.12]
+        a16, found = a16_lines(hn, args.a16_onnx)
+        print(f"   16 Bit ({part}): {', '.join(hl.short(l) for l in found) if found else 'keine Schicht passt'}")
+        extra += a16
+    if extra:
+        lines = lines + extra
         with open(alls, 'w') as f:
             f.write('\n'.join(lines) + '\n')
     print("③ Model-Script:\n      " + "\n      ".join(lines))
@@ -392,6 +423,8 @@ def main():
                     help='[1.8] max_control_utilization für Teile mit resources_param (Geometry), Standard 0.7')
     ap.add_argument('--compression', type=int, default=0, choices=range(6),
                     help='[1.9] compression_level 0–5 (Anteil 4-Bit-Gewichte, 0 = aus)')
+    ap.add_argument('--a16-onnx', action='append', default=[], metavar='ONNX_NAME',
+                    help=f'[1.12] 16 Bit für diese ONNX-Schicht (mehrfach), z. B. {A16_CV_REDUCTION}')
     ap.add_argument('--alls-extra', action='append', default=[], metavar='ZEILE',
                     help='[1.11] zusätzliche Model-Script-Zeile (mehrfach), z. B. 16 Bit für einzelne Schichten')
     ap.add_argument('--w4-ratio', type=float,
