@@ -3,8 +3,15 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.11 (14.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.12 (14.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.12: Neutraining und neue Bausteine (fused_hexapod_v5 1.13/1.14):
+         CONFIG['init_checkpoint'] = None → Start ohne Checkpoint: Backbone mit ImageNet-Gewichten, alles
+         andere zufällig (Neutraining; lange tune_steps und höhere Lernraten im Startskript setzen).
+         V5['normals_raw'] → Normalen ungenormt; NormalsLoss normiert die Vorhersage selbst (für genormte
+         Vorhersagen ohne Wirkung), dazu Hilfsverlust CONFIG['normals_norm_w'] · mean((‖n‖ − 1)²).
+         V5['disp_steps'] (z. B. 32) → max_disp_pixel = 8 · disp_steps, letzter bin_weights-Bereich bis dahin.
+         V5['gwc_groups'] → Korrelationsvolumen (nur Modell).
     1.11: TartanGround meldet gefundene und verworfene Trajektorien (fehlende Unterordner) und warnt bei
          weniger als 10 Trajektorien. Anlass (14.12.2026): tg_root zeigte auf ~/datasets/TartanGround mit nur
          5 vollständigen Trajektorien, die 113 auf /mnt/h/datasets/TartanGround wurden still ignoriert.
@@ -149,6 +156,7 @@ CONFIG = {
     'backbone_reset': False,          # [1.10] Backbone von ImageNet, Aligner neu (Proxy-Training)
     'refine_nearest': False,          # [1.9] Refiner nearest wie im bisherigen Export (nur Messung)
     'convex_aux_w': 0.5,              # [1.7] Hilfsverlust L1 auf disp_s4 bei convex_up
+    'normals_norm_w': 0.1,            # [1.12] bei V5 normals_raw: Länge der Normalen nahe 1 halten
     'score': 'bad3',                  # [1.6] 'bad3' (Stereo) oder 'seg' (100 − segT_miou) für best/Stopp
     'eval_every': 500, 'eval_pairs': 128, 'save_every': 1000,                                         # [1.5] 64 → 128
     'eval_only': False,               # [1.5] nur Ausgangswerte (Lauf B, eps 1e-4 und eps 'auto'), kein Training
@@ -186,6 +194,9 @@ V5 = {
     'convex_up': False,            # [1.7] konvexes Hochskalieren s4 → s1 (im Startskript T.V5['convex_up'] = True)
     'convex_up_s4': False,         # [1.9] konvexes Hochskalieren s8 → s4 vor dem Refiner
     'backbone': 'mnv2_140',        # [1.10] 'mnv2_140' | 'resnet18' | 'regnetx_008' (fused_hexapod_v5.BACKBONES)
+    'normals_raw': False,          # [1.12] Normalen ungenormt aus dem Netz, Norm auf dem Pi
+    'disp_steps': None,            # [1.12] Disparitätsstufen s8 (None = 24)
+    'gwc_groups': 0,               # [1.12] Korrelationsvolumen (0 = aus)
 }
 SLARC_FB = 0.065 * 360.0           # [1.7] Basis × fx (2,8 mm, 3,45 µm, 1440 → 640 px) ≈ 23,4 px·m
 SEG_CLASS_NAMES = fh.SEG_CLASS_NAMES
@@ -671,6 +682,7 @@ class NormalsLoss(nn.Module):
         gt = F.interpolate(F.interpolate(gt, scale_factor=0.25, mode='area'), size=(H, W), mode='bilinear',
                            align_corners=False)
         gt = F.normalize(gt, dim=1, eps=1e-6)
+        pred = F.normalize(pred, dim=1, eps=1e-6)                       # [1.12] auch für normals_raw
         cos = torch.clamp((pred * gt).sum(dim=1, keepdim=True), -1.0 + 1e-6, 1.0 - 1e-6)
         return (torch.acos(cos) * valid_mask).sum() / (valid_mask.sum() + 1e-6)
 
@@ -826,6 +838,10 @@ class V53HexapodLoss(nn.Module):
                                                align_corners=False), dim=1, eps=1e-6)
                 vm = F.interpolate(vm, size=normals_pred.shape[-2:], mode='nearest')
             ln = self.normals_loss(normals_pred, gn, vm)
+            if V5.get('normals_raw'):                                   # [1.12] Länge nahe 1
+                lnorm = ((normals_pred.float().norm(dim=1) - 1.0) ** 2).mean()
+                logs['Loss_Raw/normals_norm'] = lnorm.item()
+                ln = ln + CONFIG['normals_norm_w'] * lnorm
             task['normals'] = ln
             logs['Loss_Raw/normals'] = ln.item()
         if seg_pred is not None and targets.get('seg') is not None:
@@ -861,13 +877,35 @@ class V53HexapodLoss(nn.Module):
 
 
 # %% Modell, Gewichte, T10, T11
+def apply_disp_steps():
+    """[1.12] max_disp_pixel und bin_weights an V5['disp_steps'] anpassen (vor allem anderen)."""
+    D = V5.get('disp_steps')
+    if not D or int(D) == 24:
+        return
+    CONFIG['internal_disp_steps'] = int(D)
+    CONFIG['max_disp_pixel'] = 8 * int(D)
+    bw = list(CONFIG['bin_weights'])
+    lo, _, w = bw[-1]
+    bw[-1] = (lo, 8 * int(D) + 1, w)
+    CONFIG['bin_weights'] = bw
+    print(f"   Disparitätsstufen {D}: max_disp_pixel {CONFIG['max_disp_pixel']}, letzter Bereich {bw[-1]}")
+
+
 def build_model():
-    reset = bool(CONFIG.get('backbone_reset'))                          # [1.10]
+    apply_disp_steps()                                                  # [1.12]
+    scratch = not CONFIG.get('init_checkpoint')                         # [1.12] Neutraining
+    reset = bool(CONFIG.get('backbone_reset')) or scratch               # [1.10]
     cfg = {**fh.CONFIG, 'deploy': False, 'v5': {**V5, 'feat_norm_eps': 1e-4 if V5['feat_norm_eps'] == 'auto'
                                                        else float(V5['feat_norm_eps']),
                                                 'backbone_pretrained': reset}}
+    cfg['internal_disp_steps'] = CONFIG['internal_disp_steps']        # [1.12]
     with contextlib.redirect_stdout(io.StringIO()):
         model = fh.FusedHexapodModel(cfg)
+    if scratch:                                                         # [1.12]
+        print(f"   Neutraining: Backbone {V5.get('backbone', 'mnv2_140')} mit ImageNet-Gewichten, "
+              f"alles andere zufällig ({sum(p.numel() for p in model.parameters()) / 1e6:.1f} M Parameter)")
+        model.stereo_head.impl = 'factored'
+        return model.to(DEVICE)
     ck = torch.load(CONFIG['init_checkpoint'], map_location='cpu', weights_only=False)
     sd = ck.get('model_state_dict', ck.get('model_state', ck))
     if reset:                                                           # [1.10] Backbone/Aligner nicht laden
@@ -1351,7 +1389,7 @@ def main():
 
 def baseline(model, eval_sets, writer, static, teacher, tartan):
     """Ausgangswerte = Lauf B; danach eps [T10]."""
-    print(f"③ Ausgangswerte (Start = {os.path.basename(CONFIG['init_checkpoint'])}, eps {model.stereo_head.feat_norm_eps:g})")
+    print(f"③ Ausgangswerte (Start = {os.path.basename(CONFIG['init_checkpoint'] or 'neu')}, eps {model.stereo_head.feat_norm_eps:g})")
     base = eval_log(model, eval_sets, writer, '')
     visualize(model, 0, writer, static, 'tartan', 'Model_Progress/Dashboard', teacher)
     if 'tg' in static:

@@ -1,7 +1,8 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.14 (14.12.2026)
+Version 1.15 (14.12.2026)
+    1.15: cv_nraw – Basis + Normalen ungenormt (fused_hexapod_v5 1.14): wie viel Steuerlast spart das?
     1.14: Kostenvolumen ausbauen im Rahmen von zwei Kontexten (Entscheidung Marco 14.12.2026: convex_up_s4
           bleibt, 16 Bit auf cv_reduction.1, zwei Kontexte akzeptiert; Ziel maximale Stereo-Qualität).
           Basis = cx2_a16_100 (2 Kontexte, 6851 kB, Pi-Pipeline 51,2 ms). fused_hexapod_v5 1.13.
@@ -153,6 +154,8 @@ VARIANTS = {
                             v5x={'convex_up_s4': True, 'gwc_groups': 8}),
     'cv_hg2':          dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
                             v5x={'convex_up_s4': True}, hg=dict(levels=2, dil16=(2, 4))),
+    'cv_nraw':         dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
+                            v5x={'convex_up_s4': True, 'normals_raw': True}),                  # [1.15]
     'cv_d32_gwc4':     dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
                             v5x={'convex_up_s4': True, 'disp_steps': 32, 'gwc_groups': 4}),
 }

@@ -1,7 +1,13 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.13 (14.12.2026)
+Version 1.14 (14.12.2026)
+    1.14: V5_CONFIG['normals_raw'] (Standard False): NormalsHead gibt den ungenormten Vektor aus, in Training
+          und Export gleich; die Verbraucher im Netz (Stereo-Refiner, Seg) bekommen ihn ebenso. Die Länge hält
+          ein Hilfsverlust im Training nahe 1 (Tuning 1.12), genormt wird auf dem Pi. Anlass: Die Normierung im
+          HEF (Abs, ReduceMax, Div, Mul, Sqrt, Clip, Div) quantisiert schlecht – DFC schneidet an
+          /normals_head/Mul 5 Bit ab, Ausgang kalibriert auf [−4; 7,9] statt [−1; 1] (14.12.2026) – und kostet
+          Steuerlast in der Geometry.
     1.13: Kostenvolumen ausbaubar (Standardwerte unverändert):
           V5_CONFIG['disp_steps'] – Disparitätsstufen auf s8 (Standard CONFIG internal_disp_steps = 24;
               32 → bis 256 px). Training: max_disp_pixel = 8 · disp_steps.
@@ -811,9 +817,10 @@ class ChannelAligner(nn.Module):
 # NORMALS HEAD
 # ─────────────────────────────────────────────────────────────────────
 class NormalsHead(nn.Module):
-    def __init__(self, ch_s4, ch_s8, deploy=False):
+    def __init__(self, ch_s4, ch_s8, deploy=False, raw=False):
         super().__init__()
         self.deploy    = deploy
+        self.raw       = bool(raw)                                          # [1.14]
         self.s8_adapt  = nn.Conv2d(ch_s8, 32, kernel_size=1)
         fused_ch       = ch_s4 + 32 + 32
         self.stage1    = nn.Sequential(
@@ -833,6 +840,8 @@ class NormalsHead(nn.Module):
                                     device=l_s4.device, dtype=l_s4.dtype)
             l_s4_combined = torch.cat([l_s4, s8_adapted, dummy_geo], dim=1)
         coarse = self.coarse_out(self.stage1(l_s4_combined))
+        if self.raw:                                                        # [1.14] ungenormt, Norm auf dem Pi
+            return coarse
         if self.deploy:
             v_max, _ = torch.max(torch.abs(coarse), dim=1, keepdim=True)
             scaled   = coarse / (v_max + 1e-6)
@@ -983,7 +992,8 @@ class FusedHexapodModel(nn.Module):
         self.grad_right = bool(v5.get('grad_right', False))                 # [1.7]
         self.convex_up = ConvexUpsample(ch_s4) if v5.get('convex_up', False) else None   # [1.8]
         self.last_disp_s4 = None
-        self.normals_head = NormalsHead(ch_s4, ch_s8, deploy=self.deploy_mode)
+        self.normals_head = NormalsHead(ch_s4, ch_s8, deploy=self.deploy_mode,
+                                        raw=v5.get('normals_raw', False))   # [1.14]
         self.seg_head     = LRASPPHead(ch_s4, ch_s16, config['num_seg_classes'], normals_ch=3)
         self.fpn_neck     = LightFPNNeck(ch_s8, ch_s16, ch_s32, fpn_ch=FPN_CH)
         self.geo_stem     = GeometryStem(in_ch=ch_s4, out_ch=32)
