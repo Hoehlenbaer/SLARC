@@ -5,6 +5,8 @@ FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
 Version 1.13 (14.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.13: CONFIG['viz_every'] (Standard 0 = nur bei Auswertungen): Dashboards in TensorBoard unabhängig von
+         der Auswertung, z. B. alle 250 Schritte bei eval_every 2000.
     1.13: CONFIG['lr_schedule'] = 'plateau_eval' (Entscheidung Marco 14.12.2026): nach dem Anlauf volle
          Lernrate, bis die Bewertung (Holdout, nicht der Trainings-Loss) plateau_patience_evals Auswertungen
          lang nicht um plateau_min_delta Pp besser wird; dann Cosinus-Abnahme über decay_steps auf
@@ -165,6 +167,7 @@ CONFIG = {
     'normals_norm_w': 0.1,            # [1.12] bei V5 normals_raw: Länge der Normalen nahe 1 halten
     'score': 'bad3',                  # [1.6] 'bad3' (Stereo) oder 'seg' (100 − segT_miou) für best/Stopp
     'eval_every': 500, 'eval_pairs': 128, 'save_every': 1000,                                         # [1.5] 64 → 128
+    'viz_every': 0,                   # [1.13] Dashboards zusätzlich alle N Schritte (0 = nur bei Auswertungen)
     'eval_only': False,               # [1.5] nur Ausgangswerte (Lauf B, eps 1e-4 und eps 'auto'), kein Training
     'best_from_baseline': True,       # [1.5] 'best' erst, wenn besser als Lauf B
     'resume': 'auto',                 # [1.1] 'auto', Pfad oder None (immer neu ab init_checkpoint)
@@ -1529,7 +1532,13 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
                   f"dist {logs.get('Loss_Raw/stereo_dist', 0):.3f}  Y {logs.get('Loss_Raw/yolo', 0):.2f}  "
                   f"bad3 {logs.get('Metrics/Stereo_Bad_3px_Ratio', 0) * 100:.1f}%  "
                   f"lr×{f:.3f}  {(time.time() - t0) / (step + 1 - start_step):.1f} s/step", flush=True)
-        if (step + 1) % CONFIG['eval_every'] == 0 or step + 1 == CONFIG['tune_steps']:
+        is_eval = (step + 1) % CONFIG['eval_every'] == 0 or step + 1 == CONFIG['tune_steps']
+        if CONFIG.get('viz_every') and (step + 1) % CONFIG['viz_every'] == 0 and not is_eval:   # [1.13]
+            visualize(model, step + 1, writer, static, 'tartan', 'Model_Progress/Dashboard', teacher)
+            if 'tg' in static:
+                visualize(model, step + 1, writer, static, 'tg', 'Model_Progress/Dashboard_TG', teacher)
+            writer.flush()
+        if is_eval:
             res = {k: evaluate(model, items) for k, items in eval_sets.items()}
             for k, r in res.items():
                 for a, b in r.items():
