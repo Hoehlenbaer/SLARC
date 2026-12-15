@@ -1,7 +1,12 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.15 (14.12.2026)
+Version 1.16 (15.12.2026)
+    1.16: Kombinationen nach Compile-Test 1.14/1.15 (15.12.2026, Pi hailortcli benchmark, Geometry allein, alle
+          2 Kontexte): cx2_ref 80,6 FPS; cv_nraw 89,9 (6665 kB); cv_gwc4 73,2 (7930 kB); cv_gwc8 72,5 (8603 kB);
+          cv_hg2 76,4 (7222 kB, kein map::at mehr); cv_d32 und cv_d32_gwc4 Compile fehlgeschlagen.
+          cv_combo4   normals_raw + Korrelationsvolumen 4 Gruppen + Hourglass 2 Ebenen
+          cv_combo8   normals_raw + Korrelationsvolumen 8 Gruppen + Hourglass 2 Ebenen
     1.15: cv_nraw – Basis + Normalen ungenormt (fused_hexapod_v5 1.14): wie viel Steuerlast spart das?
     1.14: Kostenvolumen ausbauen im Rahmen von zwei Kontexten (Entscheidung Marco 14.12.2026: convex_up_s4
           bleibt, 16 Bit auf cv_reduction.1, zwei Kontexte akzeptiert; Ziel maximale Stereo-Qualität).
@@ -156,6 +161,12 @@ VARIANTS = {
                             v5x={'convex_up_s4': True}, hg=dict(levels=2, dil16=(2, 4))),
     'cv_nraw':         dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
                             v5x={'convex_up_s4': True, 'normals_raw': True}),                  # [1.15]
+    'cv_combo4':       dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
+                            v5x={'convex_up_s4': True, 'normals_raw': True, 'gwc_groups': 4},
+                            hg=dict(levels=2, dil16=(2, 4))),                                    # [1.16]
+    'cv_combo8':       dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
+                            v5x={'convex_up_s4': True, 'normals_raw': True, 'gwc_groups': 8},
+                            hg=dict(levels=2, dil16=(2, 4))),                                    # [1.16]
     'cv_d32_gwc4':     dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
                             v5x={'convex_up_s4': True, 'disp_steps': 32, 'gwc_groups': 4}),
 }
