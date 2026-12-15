@@ -1,7 +1,8 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.14 (14.12.2026)
+Version 1.15 (15.12.2026)
+    1.15: V5_CONFIG['hourglass_levels'] (Standard 1): zweite Hourglass-Ebene (s32), Compile-Test cv_combo8_c90.
     1.14: V5_CONFIG['normals_raw'] (Standard False): NormalsHead gibt den ungenormten Vektor aus, in Training
           und Export gleich; die Verbraucher im Netz (Stereo-Refiner, Seg) bekommen ihn ebenso. Die Länge hält
           ein Hilfsverlust im Training nahe 1 (Tuning 1.12), genormt wird auf dem Pi. Anlass: Die Normierung im
@@ -628,7 +629,7 @@ class HailoCostVolumeSliced(nn.Module):
 class CorrelationStereoHeadSliced(nn.Module):
     """V5.0 Stereo Head: Hailo-optimiertes flaches CostVolume + 1x1 Reduktion."""
     def __init__(self, ch_s8, ch_s4, max_disp_s8, use_normals=True, deploy=False, use_hourglass=False,
-                 feat_norm_eps=1e-4, conf_gate=True, gwc_groups=0):
+                 feat_norm_eps=1e-4, conf_gate=True, gwc_groups=0, hourglass_levels=1):
         super().__init__()
         self.gwc_groups = int(gwc_groups)                                   # [1.13]
         self.feat_norm_eps = float(feat_norm_eps)                           # [1.7]
@@ -637,7 +638,8 @@ class CorrelationStereoHeadSliced(nn.Module):
         self.use_normals = use_normals
         self.deploy = deploy
         # [1.5] Aggregation über große Bereiche, startet neutral (letzte Conv = 0)
-        self.cost_hourglass = CostHourglass(max_disp_s8, guide_ch=16) if use_hourglass else None
+        self.cost_hourglass = (CostHourglass(max_disp_s8, guide_ch=16, levels=int(hourglass_levels))
+                               if use_hourglass else None)                                     # [1.15]
 
         # reduce_s8 komprimiert auf 16 Kanäle (C=16)
         self.reduce_s8 = CoordConv2d(ch_s8 + 32, 16, h=60, w=80, deploy=deploy, kernel_size=1, padding=0, bias=False)
@@ -977,7 +979,8 @@ class FusedHexapodModel(nn.Module):
                                                             use_hourglass=v5.get('cost_hourglass', False),
                                                             feat_norm_eps=v5.get('feat_norm_eps', 1e-4),
                                                             conf_gate=v5.get('conf_gate', True),
-                                                            gwc_groups=v5.get('gwc_groups', 0))   # [1.13]
+                                                            gwc_groups=v5.get('gwc_groups', 0),   # [1.13]
+                                                            hourglass_levels=v5.get('hourglass_levels', 1))
             ref = self.stereo_head.stereo_refine_s4                            # [1.11]
             ref.bilinear_deploy = bool(v5.get('refine_bilinear', False))
             if v5.get('convex_up_s4', False):
