@@ -3,8 +3,11 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.13 (14.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.14 (15.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.14: V5['hourglass_levels'] (fused_hexapod_v5 1.15). CONFIG['eps_recalc_step']: bei feat_norm_eps 'auto'
+         eps an diesem Schritt neu aus den Daten bestimmen (Neutraining: die Merkmale bei Schritt 0 sind
+         zufällig, ihr eps wäre bedeutungslos). Der Wert steht danach im Checkpoint.
     1.13: CONFIG['viz_every'] (Standard 0 = nur bei Auswertungen): Dashboards in TensorBoard unabhängig von
          der Auswertung, z. B. alle 250 Schritte bei eval_every 2000.
     1.13: CONFIG['lr_schedule'] = 'plateau_eval' (Entscheidung Marco 14.12.2026): nach dem Anlauf volle
@@ -168,6 +171,7 @@ CONFIG = {
     'score': 'bad3',                  # [1.6] 'bad3' (Stereo) oder 'seg' (100 − segT_miou) für best/Stopp
     'eval_every': 500, 'eval_pairs': 128, 'save_every': 1000,                                         # [1.5] 64 → 128
     'viz_every': 0,                   # [1.13] Dashboards zusätzlich alle N Schritte (0 = nur bei Auswertungen)
+    'eps_recalc_step': 0,             # [1.14] eps 'auto' an diesem Schritt neu bestimmen (0 = nie)
     'eval_only': False,               # [1.5] nur Ausgangswerte (Lauf B, eps 1e-4 und eps 'auto'), kein Training
     'best_from_baseline': True,       # [1.5] 'best' erst, wenn besser als Lauf B
     'resume': 'auto',                 # [1.1] 'auto', Pfad oder None (immer neu ab init_checkpoint)
@@ -211,6 +215,7 @@ V5 = {
     'normals_raw': False,          # [1.12] Normalen ungenormt aus dem Netz, Norm auf dem Pi
     'disp_steps': None,            # [1.12] Disparitätsstufen s8 (None = 24)
     'gwc_groups': 0,               # [1.12] Korrelationsvolumen (0 = aus)
+    'hourglass_levels': 1,         # [1.14] 2 = zusätzliche s32-Ebene
 }
 SLARC_FB = 0.065 * 360.0           # [1.7] Basis × fx (2,8 mm, 3,45 µm, 1440 → 640 px) ≈ 23,4 px·m
 SEG_CLASS_NAMES = fh.SEG_CLASS_NAMES
@@ -1532,6 +1537,16 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
                   f"dist {logs.get('Loss_Raw/stereo_dist', 0):.3f}  Y {logs.get('Loss_Raw/yolo', 0):.2f}  "
                   f"bad3 {logs.get('Metrics/Stereo_Bad_3px_Ratio', 0) * 100:.1f}%  "
                   f"lr×{f:.3f}  {(time.time() - t0) / (step + 1 - start_step):.1f} s/step", flush=True)
+        if CONFIG.get('eps_recalc_step') and step + 1 == CONFIG['eps_recalc_step'] \
+                and V5['feat_norm_eps'] == 'auto':                                  # [1.14]
+            ds = TartanAirDS(CONFIG['tartan_root'], augment=False)
+            eps = auto_feat_norm_eps(model, DataLoader(ds, batch_size=CONFIG['batch_size'], shuffle=True,
+                                                       num_workers=0, collate_fn=hexapod_collate))
+            print(f"   [1.14] feat_norm_eps neu bei Schritt {step + 1}: {model.stereo_head.feat_norm_eps:.4f} → {eps:.4f}")
+            model.stereo_head.feat_norm_eps = eps
+            writer.add_scalar('Eval/feat_norm_eps', eps, step + 1)
+            model.train()
+            model.backbone.eval()
         is_eval = (step + 1) % CONFIG['eval_every'] == 0 or step + 1 == CONFIG['tune_steps']
         if CONFIG.get('viz_every') and (step + 1) % CONFIG['viz_every'] == 0 and not is_eval:   # [1.13]
             visualize(model, step + 1, writer, static, 'tartan', 'Model_Progress/Dashboard', teacher)
