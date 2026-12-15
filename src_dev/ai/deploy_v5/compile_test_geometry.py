@@ -1,7 +1,10 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.17 (15.12.2026)
+Version 1.18 (15.12.2026)
+    1.18: cv_nraw_gwc8 lief mit Control 1,0 in den Timeout (Resolver, 1 h je Kontext), obwohl cv_nraw und
+          cv_gwc8 einzeln kompilieren. Gleiche Netze mit weniger Druck auf die Steuerlast:
+          cv_nraw_gwc8_c95, cv_nraw_gwc8_c90
     1.17: cv_combo4 scheiterte (Mapping-Timeout nach 1 h 26 min, „Resolver didn't find possible solution“);
           cv_d32 an „Validator failed on node: concat9 with Agent infeasible“. Paare und lockere Steuerlast:
           cv_nraw_gwc8   normals_raw + Korrelationsvolumen 8 Gruppen (ohne Hourglass-Ebene 2)
@@ -174,6 +177,10 @@ VARIANTS = {
                             hg=dict(levels=2, dil16=(2, 4))),                                    # [1.16]
     'cv_nraw_gwc8':    dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
                             v5x={'convex_up_s4': True, 'normals_raw': True, 'gwc_groups': 8}),   # [1.17]
+    'cv_nraw_gwc8_c95': dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.95, a16=True,
+                             v5x={'convex_up_s4': True, 'normals_raw': True, 'gwc_groups': 8}),  # [1.18]
+    'cv_nraw_gwc8_c90': dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.9, a16=True,
+                             v5x={'convex_up_s4': True, 'normals_raw': True, 'gwc_groups': 8}),  # [1.18]
     'cv_nraw_hg2':     dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
                             v5x={'convex_up_s4': True, 'normals_raw': True},
                             hg=dict(levels=2, dil16=(2, 4))),                                    # [1.17]
