@@ -3,8 +3,14 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.14 (15.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.15 (16.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.15: CONFIG['seg_merge_wall_obstacle'] (Standard False): WALL und OBSTACLE nur im Verlust zusammenlegen –
+         das Netz behält 6 Ausgänge, der Verlust bewertet logsumexp(WALL, OBSTACLE) gegen die Vereinigung beider
+         Labels (Gewicht = Maximum der beiden). Anlass (16.12.2026): Die fusionierten Labels widersprechen sich an
+         Möbeln und Glaswänden (Geometrieregel WALL, SegFormer OBSTACLE, pixelweise gestreift). Auswertung
+         zusätzlich seg5_*/segT5_* (5 Klassen, BLOCKED = WALL ∪ OBSTACLE, Vorhersage über logsumexp);
+         Dashboards zeigen beide Klassen dann blau. Auf dem Pi die beiden Kanäle ebenso zusammenfassen.
     1.14: V5['hourglass_levels'] (fused_hexapod_v5 1.15). CONFIG['eps_recalc_step']: bei feat_norm_eps 'auto'
          eps an diesem Schritt neu aus den Daten bestimmen (Neutraining: die Merkmale bei Schritt 0 sind
          zufällig, ihr eps wäre bedeutungslos). Der Wert steht danach im Checkpoint.
@@ -201,6 +207,7 @@ CONFIG = {
     # T11
     'aligner_noise_prob': 0.5,
     'seg_class_weights': [1.0, 2.0, 1.0, 1.0, 0.5, 1.0],
+    'seg_merge_wall_obstacle': False,   # [1.15] WALL + OBSTACLE im Verlust als eine Klasse
     'VIS_THRESH': 0.30,
 }
 V5 = {
@@ -729,6 +736,9 @@ class V53HexapodLoss(nn.Module):
         self.normals_loss = NormalsLoss()
         self.sobel_loss = SobelEdgeLoss()
         self.seg_ce = nn.CrossEntropyLoss(weight=torch.tensor(config['seg_class_weights']), ignore_index=255)
+        w = list(config['seg_class_weights'])                                       # [1.15] 5 Klassen
+        self.seg_ce5 = nn.CrossEntropyLoss(weight=torch.tensor([w[0], w[1], max(w[2], w[3]), w[4], w[5]]),
+                                           ignore_index=255)
         self.register_buffer('lap_kernel', torch.tensor([[0., 1., 0.], [1., -4., 1.], [0., 1., 0.]]).view(1, 1, 3, 3))
         for n in ('stereo', 'yolo', 'seg', 'normals'):
             self.register_buffer(f'ema_{n}', torch.tensor(1.0))
@@ -867,7 +877,11 @@ class V53HexapodLoss(nn.Module):
             gs = targets['seg']
             sp = F.interpolate(seg_pred, size=gs.shape[-2:], mode='bilinear', align_corners=False) \
                 if seg_pred.shape[-2:] != gs.shape[-2:] else seg_pred
-            ls = self.seg_ce(sp, gs)
+            if CONFIG.get('seg_merge_wall_obstacle'):                   # [1.15]
+                sp5, gs5 = merge_seg_logits(sp), merge_seg_labels(gs)
+                ls = self.seg_ce5(sp5, gs5)
+            else:
+                ls = self.seg_ce(sp, gs)
             task['seg'] = ls
             logs['Loss_Raw/seg_ce'] = ls.item()
         if det_pred is not None and targets.get('det') is not None:
@@ -1101,7 +1115,7 @@ def evaluate(model, items):
         return {}
     model.eval()
     errs, gts, rough = [], [], []
-    angs, seg_p, seg_g, seg_t = [], [], [], []                          # [1.2] [1.3]
+    angs, seg_p, seg_g, seg_t, seg_p5 = [], [], [], [], []              # [1.2] [1.3] [1.15]
     gny = []                                                            # [1.5] y-Anteil der GT-Normale
     f_err, f_edge, f_cm = [], [], []                                    # [1.7] volle Auflösung
     for b in range(0, len(items), 8):
@@ -1118,13 +1132,14 @@ def evaluate(model, items):
         seg = out[1].float()
         if seg.shape[-2:] != (120, 160):
             seg = F.interpolate(seg, size=(120, 160), mode='bilinear', align_corners=False)
+        seg5 = merge_seg_logits(seg).argmax(1).cpu().numpy()                          # [1.15]
         seg = seg.argmax(1).cpu().numpy()
         for k, p in enumerate(part):
             nv = p['normals_valid']
             cos = np.clip((nrm[k] * p['normals']).sum(-1), -1, 1)
             angs.append(np.degrees(np.arccos(cos))[nv])
             gny.append(p['normals'][..., 1][nv])
-            seg_p.append(seg[k].ravel()); seg_g.append(p['seg'].ravel())
+            seg_p.append(seg[k].ravel()); seg_g.append(p['seg'].ravel()); seg_p5.append(seg5[k].ravel())
             if 'segT' in p:
                 seg_t.append(p['segT'].ravel())
             g = p['disp'][2::4, 2::4]
@@ -1193,12 +1208,37 @@ def evaluate(model, items):
         for name in ('WALKABLE', 'STEP'):
             if name in ious:
                 res[f'{tag}_iou_{name.lower()}'] = float(ious[name] * 100)
+        pp5, gg5 = np.concatenate(seg_p5)[keep], SEG5_MAP[np.where(gg == 255, 0, gg)]   # [1.15] 5 Klassen
+        ious5 = {n: np.sum((pp5 == c) & (gg5 == c)) / max(np.sum((pp5 == c) | (gg5 == c)), 1)
+                 for c, n in enumerate(SEG5_NAMES) if np.sum(gg5 == c) > 0}
+        if ious5:
+            res[f'{tag}5_miou'] = float(np.mean(list(ious5.values())) * 100)
+            res[f'{tag}5_acc'] = float((pp5 == gg5).mean() * 100)
+            if 'BLOCKED' in ious5:
+                res[f'{tag}5_iou_blocked'] = float(ious5['BLOCKED'] * 100)
     model.train()
     model.backbone.eval()
     return res
 
 
 # %% Dashboard (V5_2-Phase-1 visualize_v29, T13: zweites Dashboard für TartanGround, Boxen über det_decode)
+SEG5_NAMES = ['WALKABLE', 'STEP', 'BLOCKED', 'VOID', 'TERRAIN']                     # [1.15]
+SEG5_MAP = np.array([0, 1, 2, 2, 3, 4], dtype=np.int64)                            # 6 → 5 Klassen
+
+
+def merge_seg_logits(x):
+    """[1.15] [B, 6, …] → [B, 5, …]: WALL und OBSTACLE per logsumexp zusammen."""
+    return torch.cat([x[:, 0:2], torch.logsumexp(x[:, 2:4], dim=1, keepdim=True), x[:, 4:6]], dim=1)
+
+
+def merge_seg_labels(y):
+    """[1.15] Labels 6 → 5 (255 bleibt)."""
+    out = y.clone()
+    for src, dst in ((3, 2), (4, 3), (5, 4)):
+        out[y == src] = dst
+    return out
+
+
 SEG_COLORS = np.array([[0, 200, 0], [255, 165, 0], [0, 100, 255], [255, 0, 0], [80, 80, 80], [139, 90, 43]],
                       dtype=np.uint8)
 
@@ -1268,10 +1308,14 @@ def visualize(model, step, writer, static_batches, stereo_key='tartan', tag='Mod
             merged = fuse_seg_teacher_gpu(teacher_model, t_batch['seg'].to(DEVICE), t_batch['teacher'].to(DEVICE),
                                           t_batch['near5'].to(DEVICE))
             gt_s = merged[0].cpu().numpy()
+            if CONFIG.get('seg_merge_wall_obstacle'):                           # [1.15] beide blau
+                gt_s = np.where(gt_s == 3, 2, gt_s)
             show(axes[2, 1], cv2.resize(SEG_COLORS[np.where(gt_s == 255, 5, gt_s)], (TW, TH),
                                         interpolation=cv2.INTER_NEAREST), "GT Seg (merged)")
-            p_s = cv2.resize(SEG_COLORS[torch.argmax(t_seg.float(), dim=1)[0].cpu().numpy()], (TW, TH),
-                             interpolation=cv2.INTER_NEAREST)
+            p_lbl = torch.argmax(t_seg.float(), dim=1)[0].cpu().numpy()
+            if CONFIG.get('seg_merge_wall_obstacle'):                           # [1.15]
+                p_lbl = np.array([0, 1, 2, 4, 5])[merge_seg_logits(t_seg.float()).argmax(1)[0].cpu().numpy()]
+            p_s = cv2.resize(SEG_COLORS[p_lbl], (TW, TH), interpolation=cv2.INTER_NEAREST)
             show(axes[2, 2], p_s, "Pred Seg")
             show(axes[2, 3], t_gray, "Seg Overlay", cmap='gray')
             axes[2, 3].imshow(p_s, alpha=0.4)
