@@ -1,7 +1,12 @@
 """
 normals_from_disp.py — Normalen aus der Disparität statt aus dem monokularen Normalen-Kopf (Offline-Test)
 
-Version 1.3 (17.12.2026)          Environment: stereo_wsl (GPU oder --device cpu)
+Version 1.4 (17.12.2026)          Environment: stereo_wsl (GPU oder --device cpu)
+
+    1.4: pred_segmask_rs – Bodenebene robust per RANSAC (normals_plane.fit_ground_ransac 1.1, Schwelle
+         --ransac-thr px), Gütegrenzen dafür über Inlier-Anteil und Ausdehnung der Inlier. Die schlechtesten
+         Bilder jetzt nach pred_segmask_rs sortiert; im Überlagerungsbild Seg-Pixel, die RANSAC verwirft, rot.
+         Zusätzlich das Original (linkes Bild, 640×480) als ground_<Satz>_<i>_orig.png.
 
     1.3: Ausreißer der Bodenebene (TG v54 @38000: Median 0,5°, aber ≈ 10 % über 5°, einzelne bis 49°, GT selbst
          einmal 110°). Je Ebene Gütemaße: Pixelzahl, kleinste Ausdehnung (Wurzel des kleineren Eigenwerts der
@@ -61,6 +66,8 @@ import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+from normals_plane import fit_ground_ransac                            # [1.4]
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -158,12 +165,12 @@ def fit_ground(d4, m, fx, cx, cy, min_px=200):
     return n / (np.linalg.norm(n) + 1e-12), info
 
 
-def ground_eval(items, head, seg, dp4, fx, fB, maxd, rng, W, H, out_dir=None, tag='', n_worst=8):
+def ground_eval(items, head, seg, dp4, fx, fB, maxd, rng, W, H, out_dir=None, tag='', n_worst=8, thr=1.0):
     """[1.2] Bodenebene je Bild: Winkel zur GT-Ebene."""
     cx, cy = W / 2.0, H / 2.0
     dlo, dhi = fB / rng[1], fB / rng[0]
     uf = np.arange(W // 4) * 4 + 1.5
-    ang = {'pred_gtmask': [], 'pred_segmask': [], 'head_mean': []}
+    ang = {'pred_gtmask': [], 'pred_segmask': [], 'pred_segmask_rs': [], 'head_mean': []}
     tilt, n_img, seg_px = [], 0, []
     rows = []                                                           # [1.3] je Bild
     for i, p in enumerate(items):
@@ -192,6 +199,10 @@ def ground_eval(items, head, seg, dp4, fx, fB, maxd, rng, W, H, out_dir=None, ta
             ang[key].append(a_)
             row[key] = a_
         row['m_gt'] = m_gt
+        n, inf = fit_ground_ransac(d, row['m_seg'], fx, fx, cx, cy, thr=thr, seed=i)      # [1.4]
+        a_ = np.nan if n is None else np.degrees(np.arccos(np.clip(n @ n_ref, -1, 1)))
+        ang['pred_segmask_rs'].append(a_)
+        row['pred_segmask_rs'], row['rs'] = a_, inf
         hm = head[i][m_gt].mean(0)
         hm /= np.linalg.norm(hm) + 1e-12
         ang['head_mean'].append(np.degrees(np.arccos(np.clip(hm @ n_ref, -1, 1))))
@@ -217,11 +228,14 @@ def ground_eval(items, head, seg, dp4, fx, fB, maxd, rng, W, H, out_dir=None, ta
 
 def ground_outliers(rows, items, out_dir, tag, n_worst):
     """[1.3] Schlechteste Bilder, Gütegrenzen für pred_segmask, Bilder der Ausreißer."""
-    worst = sorted(rows, key=lambda r: -np.nan_to_num(r.get('pred_segmask', np.nan), nan=-1))[:n_worst]
+    worst = sorted(rows, key=lambda r: -np.nan_to_num(r.get('pred_segmask_rs', np.nan), nan=-1))[:n_worst]
     lst = []
     for r in worst:
         g, sg = r['gt'], r.get('seg') or {}
-        lst.append({'i': r['i'], 'pred_segmask': r.get('pred_segmask'), 'pred_gtmask': r.get('pred_gtmask'),
+        rs = r.get('rs') or {}
+        lst.append({'i': r['i'], 'pred_segmask_rs': r.get('pred_segmask_rs'), 'rs_inlier_ratio': rs.get('inlier_ratio'),
+                    'rs_spread': rs.get('spread'), 'rs_rms': rs.get('rms'),
+                    'pred_segmask': r.get('pred_segmask'), 'pred_gtmask': r.get('pred_gtmask'),
                     'tilt_gt': r['tilt'], 'gt_px': g['px'], 'gt_spread': g['spread'], 'gt_rms': g['rms'],
                     'seg_px': sg.get('px'), 'seg_spread': sg.get('spread'), 'seg_rms': sg.get('rms')})
     gates = []
@@ -238,6 +252,18 @@ def ground_outliers(rows, items, out_dir, tag, n_worst):
                     g.update(median=float(np.median(a)), p90=float(np.percentile(a, 90)), max=float(a.max()),
                              over5=int((a > 5).sum()))
                 gates.append(g)
+    gates_rs = []                                                       # [1.4]
+    ok_rs = [r for r in rows if r.get('rs') is not None and np.isfinite(r.get('pred_segmask_rs', np.nan))]
+    for min_ratio in (0.0, 0.5, 0.7, 0.85):
+        for min_sp in (0, 5, 10):
+            k = [r for r in ok_rs if r['rs']['inlier_ratio'] >= min_ratio and r['rs']['spread'] >= min_sp]
+            a = np.array([r['pred_segmask_rs'] for r in k])
+            g = {'min_inlier_ratio': min_ratio, 'min_spread': min_sp, 'kept': len(k),
+                 'kept_pct': float(len(k) / max(len(rows), 1) * 100)}
+            if a.size:
+                g.update(median=float(np.median(a)), p90=float(np.percentile(a, 90)), max=float(a.max()),
+                         over5=int((a > 5).sum()))
+            gates_rs.append(g)
     if out_dir:
         for r in worst:
             it = items[r['i']]
@@ -249,12 +275,18 @@ def ground_outliers(rows, items, out_dir, tag, n_worst):
             col[mg & ~ms] = (0, 200, 0)
             col[ms & ~mg] = (220, 80, 0)
             col[mg & ms] = (200, 200, 0)
+            rs = r.get('rs')                                            # [1.4] von RANSAC verworfen: rot
+            if rs is not None:
+                col[ms & ~rs['inlier_mask']] = (0, 0, 230)
             img = np.where((mg | ms)[..., None], 0.5 * img + 0.5 * col, img).astype(np.uint8)
             img = cv2.resize(img, (480, 360), interpolation=cv2.INTER_NEAREST)
-            txt = f"seg {r.get('pred_segmask', np.nan):.1f}  gtm {r.get('pred_gtmask', np.nan):.1f}  tilt {r['tilt']:.1f}"
+            txt = (f"rs {r.get('pred_segmask_rs', np.nan):.1f}  seg {r.get('pred_segmask', np.nan):.1f}  "
+                   f"gtm {r.get('pred_gtmask', np.nan):.1f}  tilt {r['tilt']:.1f}")
             cv2.putText(img, txt, (6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 1, cv2.LINE_AA)
             cv2.imwrite(os.path.join(out_dir, f"ground_{tag}_{r['i']:03d}.png"), img)
-    return {'worst': lst, 'gates': gates}
+            full = np.clip(gray * 255, 0, 255).astype(np.uint8)        # [1.4] Original
+            cv2.imwrite(os.path.join(out_dir, f"ground_{tag}_{r['i']:03d}_orig.png"), full)
+    return {'worst': lst, 'gates': gates, 'gates_rs': gates_rs}
 
 
 def to_rgb(n):
@@ -263,7 +295,7 @@ def to_rgb(n):
 
 @torch.no_grad()
 def run_set(T, model, items, fx, fB, windows, zmaxs, batch, dev, out_dir, tag, n_img, ground_range=(0.3, 2.5),
-            n_worst=8):
+            n_worst=8, ransac_thr=1.0):
     H, W = T.CONFIG['img_height'], T.CONFIG['img_width']
     cx, cy = W / 2.0, H / 2.0
     maxd = T.CONFIG['max_disp_pixel']
@@ -313,7 +345,7 @@ def run_set(T, model, items, fx, fB, windows, zmaxs, batch, dev, out_dir, tag, n
     head = np.concatenate(nrm_head)
     res = {'head': metrics(angles(head, items), items)}
     res['ground'] = ground_eval(items, head, np.concatenate(seg_all), np.concatenate(dp4_all), fx, fB, maxd,
-                                ground_range, W, H, out_dir, tag, n_worst)
+                                ground_range, W, H, out_dir, tag, n_worst, ransac_thr)
     for key in nrm:
         res[key] = metrics(angles(np.concatenate(nrm[key]), items, np.concatenate(okm[key])), items)
     hyb = {}
@@ -350,6 +382,7 @@ def main():
     ap.add_argument('--windows', default='5,9,15')
     ap.add_argument('--zmax', default='1.5,3,5', help='Hybrid: Disparitäts-Normale bis zu dieser Entfernung (m)')
     ap.add_argument('--batch', type=int, default=2)
+    ap.add_argument('--ransac-thr', type=float, default=1.0, help='RANSAC: Inlier-Schwelle in px (1.4)')
     ap.add_argument('--worst', type=int, default=8, help='Bodenebene: so viele schlechteste Bilder (1.3)')
     ap.add_argument('--ground-range', default='0.3,2.5', help='Bodenebene: Entfernungsbereich in m (1.2)')
     ap.add_argument('--device', default='cuda')
@@ -386,7 +419,7 @@ def main():
             it['disp'] = np.asarray(it['disp']).reshape(T.CONFIG['img_height'], T.CONFIG['img_width'])
         fB = fx * (T.CONFIG['tartan_baseline'] if tag == 'TA' else 0.25)
         results[tag] = run_set(T, model, items, fx, fB, windows, zmaxs, a.batch, dev, a.out, tag, a.images,
-                               tuple(float(x) for x in a.ground_range.split(',')), a.worst)
+                               tuple(float(x) for x in a.ground_range.split(',')), a.worst, a.ransac_thr)
 
     cols = ['coverage', 'disp_share', 'mean_deg', 'median_deg', 'lt11', 'floor_deg', 'floor_lt11', 'wall_deg', 'wall_lt11',
             'ceil_deg', 'near_deg', 'near_lt11']
@@ -405,14 +438,16 @@ def main():
             t = g['gt_tilt']
             print(f"   GT-Ebene zur Kamera-y-Achse: Median {t['median']:.1f}°, p90 {t['p90']:.1f}°, max {t['max']:.1f}°")
         print(f"   {'Variante':<14}{'gefunden':>9}{'Median°':>9}{'p90°':>8}{'max°':>8}{'<2° %':>8}{'<5° %':>8}")
-        for k in ('pred_gtmask', 'pred_segmask', 'head_mean'):
+        for k in ('pred_gtmask', 'pred_segmask', 'pred_segmask_rs', 'head_mean'):
             r = g[k]
             print(f"   {k:<14}{r['found']:>9}" + ''.join(f"{r.get(c, float('nan')):>{wd}.1f}" for c, wd in
                                                        (('median', 9), ('p90', 8), ('max', 8), ('lt2', 8), ('lt5', 8))))
-        print(f"   Schlechteste (pred_segmask): Bild, Winkel seg/gtmask, GT-Neigung | GT px/Ausdehnung/rms | Seg px/Ausdehnung/rms")
+        print(f"   Schlechteste (pred_segmask_rs): Bild, Winkel rs/seg/gtmask, GT-Neigung | RANSAC Inlier/Ausdehnung/rms"
+              f" | GT px/Ausdehnung/rms | Seg px/Ausdehnung/rms")
         for w in g['worst']:
             f = lambda x, p=1: 'nan' if x is None or not np.isfinite(x) else f"{x:.{p}f}"
-            print(f"     {w['i']:>4}  {f(w['pred_segmask']):>6} {f(w['pred_gtmask']):>6} {f(w['tilt_gt']):>6} | "
+            print(f"     {w['i']:>4}  {f(w['pred_segmask_rs']):>6} {f(w['pred_segmask']):>6} {f(w['pred_gtmask']):>6} "
+                  f"{f(w['tilt_gt']):>6} | {f(w['rs_inlier_ratio'], 2):>5} {f(w['rs_spread']):>5} {f(w['rs_rms'], 2):>5} | "
                   f"{w['gt_px']:>5} {f(w['gt_spread']):>5} {f(w['gt_rms'], 2):>5} | "
                   f"{w['seg_px'] if w['seg_px'] is not None else '-':>5} {f(w['seg_spread']):>5} {f(w['seg_rms'], 2):>5}")
         print(f"   Gütegrenzen pred_segmask (von {g['images_with_ground']} Bildern):")
@@ -421,6 +456,13 @@ def main():
             if 'median' not in q:
                 continue
             print(f"     {q['min_px']:>6} {q['min_spread']:>5} {str(q['max_rms'] or '-'):>5} "
+                  f"{q['kept']:>4} ({q['kept_pct']:>3.0f}%) {q['median']:>8.2f} {q['p90']:>6.1f} {q['max']:>6.1f} {q['over5']:>4}")
+        print(f"   Gütegrenzen pred_segmask_rs (RANSAC, von {g['images_with_ground']} Bildern):")
+        print(f"     {'Inlier≥':>7} {'Ausd.':>5} {'behalten':>9} {'Median°':>8} {'p90°':>6} {'max°':>6} {'>5°':>4}")
+        for q in g['gates_rs']:
+            if 'median' not in q:
+                continue
+            print(f"     {q['min_inlier_ratio']:>7.2f} {q['min_spread']:>5} "
                   f"{q['kept']:>4} ({q['kept_pct']:>3.0f}%) {q['median']:>8.2f} {q['p90']:>6.1f} {q['max']:>6.1f} {q['over5']:>4}")
     with open(os.path.join(a.out, 'normals_from_disp.json'), 'w') as f:
         json.dump({'ckpt': a.ckpt, 'step': ck.get('global_step'), 'windows': windows, 'zmax': zmaxs, 'n': a.n,
