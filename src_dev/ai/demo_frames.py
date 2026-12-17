@@ -1,7 +1,11 @@
 """
 demo_frames.py — Bildfolgen für das Demo-Video (TartanGround, WSL)
 
-Version 1.0 (17.12.2026)          Environment: stereo_wsl (torch für 'scan', sonst numpy/cv2)
+Version 1.1 (17.12.2026)          Environment: stereo_wsl (torch für 'scan', sonst numpy/cv2)
+
+    1.1: --classes (nur diese Klassen zählen, Namen wie det_decode.CLASS_NAMES, Komma-getrennt) und
+         --hide-unknown (Klasse 'unknown' nicht zählen; Standard aus – 'unknown' ist gewollt). Anlass: Scan
+         17.12.2026 mit vielen Fehlklassen bei Score 0,3 (bird, person, traffic light in Szenen ohne solche).
 
 Zweck (Marco, 17.12.2026): Video über 2–3 Trajektorien, FP32 (PC) neben quantisiert (Hailo, Pi), für die README.
 Zwei Schritte:
@@ -81,6 +85,24 @@ def to_tensor(T, bgr):
     return torch.from_numpy((g - T.GRAY_MEAN) / T.GRAY_STD)[None, None]
 
 
+def class_filter(a):
+    """[1.1] --classes / --hide-unknown → Menge erlaubter Klassen-Indizes (None = alle)."""
+    allowed = None
+    if a.classes:
+        names = [n.strip() for n in a.classes.split(',') if n.strip()]
+        bad = [n for n in names if n not in dd.CLASS_NAMES]
+        if bad:
+            sys.exit(f"Unbekannte Klassen: {bad} (gültig: {', '.join(dd.CLASS_NAMES)})")
+        allowed = {dd.CLASS_NAMES.index(n) for n in names}
+    if a.hide_unknown:
+        allowed = (allowed if allowed is not None else set(range(dd.NUM_CLASSES))) - {dd.UNKNOWN_CLASS_ID}
+    return allowed
+
+
+def keep_class(c, a):
+    return a._allowed is None or c in a._allowed
+
+
 def scan(a):
     import torch
     T = load_tuning()
@@ -107,6 +129,7 @@ def scan(a):
             heads = {name: v[0].float().permute(1, 2, 0).cpu().numpy()
                      for name, v in zip(('yolo_s8', 'yolo_s16', 'yolo_s32'), out[4:7])}
             _, _, cls = dd.decode(heads, variant='train', conf_thr=a.conf)
+            cls = [c for c in cls if keep_class(int(c), a)]                                   # [1.1]
             n += 1
             n_with += int(len(cls) > 0)
             cnt.update(dd.CLASS_NAMES[int(c)] for c in cls)
@@ -122,7 +145,8 @@ def scan(a):
               + ', '.join(f"{c} {v}" for c, v in list(r['classes'].items())[:5]))
     out = a.out or 'demo_scan.json'
     with open(out, 'w') as f:
-        json.dump({'ckpt': a.ckpt, 'conf': a.conf, 'step': a.step, 'rows': rows}, f, indent=1)
+        json.dump({'ckpt': a.ckpt, 'conf': a.conf, 'step': a.step, 'classes': a.classes,
+                   'hide_unknown': a.hide_unknown, 'rows': rows}, f, indent=1)
     print(f"\n   → {out}")
 
 
@@ -166,6 +190,8 @@ def main():
     ap.add_argument('--all', action='store_true', help='scan: auch Trainings-Umgebungen')
     ap.add_argument('--step', type=int, default=10, help='scan: jede n-te Aufnahme')
     ap.add_argument('--conf', type=float, default=0.30)
+    ap.add_argument('--classes', help='nur diese Klassen, Komma-getrennt (z. B. bottle,cup,chair,tv) (1.1)')
+    ap.add_argument('--hide-unknown', action='store_true', help="Klasse 'unknown' ausblenden (1.1)")
     ap.add_argument('--traj', help='export: Pfad relativ zu --tg-root (aus der scan-Liste)')
     ap.add_argument('--start', type=int, default=0)
     ap.add_argument('--count', type=int, default=300)
@@ -174,6 +200,7 @@ def main():
     ap.add_argument('--tag', default='tg')
     ap.add_argument('--out')
     a = ap.parse_args()
+    a._allowed = class_filter(a)                                        # [1.1]
     if a.mode == 'scan':
         if not a.ckpt:
             sys.exit('scan braucht --ckpt')

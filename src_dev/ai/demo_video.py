@@ -1,7 +1,10 @@
 """
 demo_video.py — Demo-Video: FP32 (PC) neben Hailo-8 (Pi), je Bild ein Panel, als MP4 (WSL)
 
-Version 1.0 (17.12.2026)          Environment: stereo_wsl (onnxruntime, cv2; ffmpeg für MP4/GIF)
+Version 1.1 (17.12.2026)          Environment: stereo_wsl (onnxruntime, cv2; ffmpeg für MP4/GIF)
+
+    1.1: --classes / --hide-unknown wie demo_frames.py 1.1 (nur Anzeige; Standard: alle Klassen inkl. 'unknown').
+         Bei gesetztem Filter steht er in der Fußzeile, damit das Video nichts verschweigt.
 
 Eingänge:
     --frames  Ordner aus demo_frames.py export (Bildpaare, *_gt.npy, meta.json)
@@ -38,6 +41,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import det_decode as dd  # noqa: E402
 from compare_hef_fp32 import OnnxRef, hef_roles, roles  # noqa: E402
+from demo_frames import class_filter  # noqa: E402
 
 PW, PH = 400, 300
 SEG_RGB = np.array([[0, 200, 0], [255, 165, 0], [0, 100, 255], [0, 100, 255], [80, 80, 80], [139, 90, 43]],
@@ -80,12 +84,14 @@ def bad3(d, gt):
     return float((np.abs(d - gt)[v] > 3).mean() * 100) if v.any() else float('nan')
 
 
-def render(gray, gt, ref, hai, vmax, conf, title, footer, holdout_note):
+def render(gray, gt, ref, hai, vmax, conf, title, footer, holdout_note, allowed=None):
     g3 = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
     det = g3.copy()
     boxes, scores, cls = dd.decode({k: hai[k] for k in ('yolo_s8', 'yolo_s16', 'yolo_s32')},
                                    variant='train', conf_thr=conf)
     for b, s, c in zip(boxes, scores, cls):
+        if allowed is not None and int(c) not in allowed:                 # [1.1]
+            continue
         x1, y1, x2, y2 = [int(v) for v in b]
         cv2.rectangle(det, (x1, y1), (x2, y2), (0, 255, 255), 2)
         cv2.putText(det, f"{dd.CLASS_NAMES[int(c)]} {s:.2f}", (x1, max(y1 - 4, 12)), FONT, 0.5, (0, 255, 255),
@@ -128,10 +134,16 @@ def main():
     ap.add_argument('--pi-ms', type=float, help='Pipelinezeit je Bild auf dem Pi (Benchmark), für die Kopfzeile')
     ap.add_argument('--fps', type=float, help='Standard: meta.json')
     ap.add_argument('--conf', type=float, default=0.30)
+    ap.add_argument('--classes', help='nur diese Klassen anzeigen, Komma-getrennt (1.1)')
+    ap.add_argument('--hide-unknown', action='store_true', help="Klasse 'unknown' nicht anzeigen (1.1)")
     ap.add_argument('--vmax', type=float, help='Disparität Farbskala (px); Standard p99 der GT über die Folge')
     ap.add_argument('--train-scene', action='store_true', help='Hinweis im Bild: Szene aus dem Training')
     ap.add_argument('--crf', type=int, default=23)
     a = ap.parse_args()
+    allowed = class_filter(a)                                           # [1.1]
+    filt = ''
+    if a.classes or a.hide_unknown:
+        filt = ' | shown: ' + (a.classes or 'all') + (' w/o unknown' if a.hide_unknown else '') + f' >{a.conf:g}'
 
     frames = os.path.expanduser(a.frames)
     meta = json.load(open(os.path.join(frames, 'meta.json')))
@@ -172,7 +184,7 @@ def main():
                 r_, h_ = bad3(disp_full(ref), gt), bad3(disp_full(hai), gt)
                 b3r.append(r_); b3h.append(h_)
                 footer += f" | bad3 FP32 {r_:.1f} % / Hailo {h_:.1f} %"
-            img = render(gl, gt, ref, hai, vmax, a.conf, title, footer, note)
+            img = render(gl, gt, ref, hai, vmax, a.conf, title, footer + filt, note, allowed)
             cv2.imwrite(os.path.join(tmp, f"{i:05d}.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 92])
             if i % 25 == 0:
                 print(f"   {i + 1}/{len(items)}")
