@@ -1,12 +1,20 @@
 # -*- coding: utf-8 -*-
 """
-SLARC – obere + untere Baseplate inkl. Coxa-Servo-Aufnahme, Elektronik und Energieversorgung.   V2.15 (Relais-Lochbild gemessen, Power-Platine C Löcher korrigiert)
+SLARC – obere + untere Baseplate inkl. Coxa-Servo-Aufnahme, Elektronik und Energieversorgung.   V2.16 (Kamerahalter 5° nach unten geneigt)
 FreeCAD 0.21 / 1.0: Makro ausführen. Parameter in P (unten) ändern und Makro neu ausführen
 (die Plattenkontur mit den Schwenkfreigängen ist hier bewusst als Python-Geometrie gebaut,
 nicht über Spreadsheet-Ausdrücke).
 
 Koordinaten (wie slarc_sim_V10): X = vorn, Y = links, Z = oben, Ursprung = Körpermitte,
 Z = 0 = Oberkante Hüllmaß der Coxa-Servos (ST3215 liegt mit Horn nach oben zwischen den Platten).
+
+V2.16
+- Kamerahalter um cam_tilt (5°) nach unten geneigt (Marco, 17.12.2026). Grund: In Stehpose sieht SLARC den Boden
+  erst ab ca. 26 cm vor den Objektiven, mit 5° ab ca. 20 cm (Rechnung mit 2,8 mm / IMX296, ohne Verzeichnung).
+  Gedreht wird um die Platinenmitte an der Bildebene: die Objektive bleiben fast an derselben Stelle (Panzer,
+  Sturzprüfung). Die Halterung selbst bleibt unverändert, die Neigung steckt in den Sockeln der oberen Platte
+  (keilförmig, Oberseite = Unterseite der geneigten Halterung). M3 durch die Laschen senkrecht zur Laschenfläche.
+  Stereo-Kalibrierung bleibt gültig; die Lage Kamera/IMU -> Körper ändert sich um cam_tilt.
 
 V2.15
 - Relaismodul nachgemessen (Marco, 08.11.2026): 134 x 52, Löcher Ø3, Lochbild laut Herstellerzeichnung
@@ -148,6 +156,7 @@ P = dict(
     # Kamera
     cam_x=182.0,            # Frontfläche der Kamerahalterung
     ped_h=10.0,             # Sockelhöhe (Freiraum für FPC-Kabel unter der Halterung)
+    cam_tilt=5.0,           # V2.16: Neigung der Kameras nach unten [Grad], Drehpunkt Platinenmitte/Bildebene
     cam_base=65.0,          # Baseline (muss zur Halterung passen; 65 -> Platz für Trigger-Platine)
     # Kabel / Abstandsbolzen / Teilung
     slots=[(0.0, 0.0, 12.0, 34.0), (-80.0, 0.0, 12.0, 40.0), (-150.0, 0.0, 12.0, 40.0), (150.0, 0.0, 10.0, 30.0)],
@@ -400,8 +409,15 @@ def cam_bracket():
 
 
 def cam_matrix(dims):
-    """Bracket-Frame (X quer, Y oben, Z vorn) -> Welt (X vorn, Y links, Z oben)."""
-    return ((0, 0, 1, P["cam_x"] - dims["ZF"]), (1, 0, 0, 0), (0, 1, 0, Z_T + P["ped_h"] + dims["H2b"]))
+    """Bracket-Frame (X quer, Y oben, Z vorn) -> Welt (X vorn, Y links, Z oben).
+    V2.16: danach um cam_tilt nach unten gedreht (um die Querachse durch den Bracket-Ursprung =
+    Platinenmitte in der Bildebene)."""
+    px, pz = P["cam_x"] - dims["ZF"], Z_T + P["ped_h"] + dims["H2b"]
+    base = ((0, 0, 1, px), (1, 0, 0, 0), (0, 1, 0, pz))
+    a = math.radians(P.get("cam_tilt", 0.0))
+    c, s = math.cos(a), math.sin(a)
+    rot = ((c, 0, s, px - c * px - s * pz), (0, 1, 0, 0), (-s, 0, c, pz + s * px - c * pz))
+    return mul(rot, base)
 
 
 # ============================================================ Platte
@@ -474,9 +490,12 @@ def build():
     br, dims = cam_bracket()
     pos = [plate_outline(zb, t)]
     # Kamerasockel: unter den Laschen + Mitte, Tiefe = Halterungstiefe
-    x1 = P["cam_x"] - dims["D"]
+    # V2.16: im Bracket-Frame unter der Halterung aufgebaut und mit ihr geneigt (Keil), unten auf die Platte gekürzt
+    cm = cam_matrix(dims)
+    clip = box(P["cam_x"] - dims["D"] - 20, -200, Z_T - 0.5, dims["D"] + 40, 400, P["ped_h"] + 30)
     for y0, w in PEDESTALS(dims):
-        pos.append(box(x1, y0, Z_T - 0.5, dims["D"], w, P["ped_h"] + 0.5))
+        blk = box(y0, -dims["H2b"] - P["ped_h"] - 15, dims["ZB"], w, P["ped_h"] + 15, dims["D"])
+        pos.append(common(xform(blk, cm), clip))
     neg = []
     for name, x, y, yaw in P["coxa"]:
         neg.append(sweep_2d(x, y, yaw, zb - 1, t + P["ped_h"] + 2))
@@ -494,9 +513,10 @@ def build():
     if P["relay_on_top"]:
         for hx, hy in relay_holes():
             neg.append(cyl(hx, hy, zb - 1, P["relay_hole_d"] / 2, t + 2))
-    # Kamera-Laschen: M3 durch Sockel + Platte
+    # Kamera-Laschen: M3 durch Sockel + Platte (V2.16: senkrecht zur geneigten Laschenfläche)
     for yc in (dims["ear_y"], -dims["ear_y"]):
-        neg.append(cyl(P["cam_x"] - dims["D"] / 2, yc, zb - 1, 1.6, t + P["ped_h"] + 2))
+        neg.append(xform(cyly(yc, -dims["H2b"] - P["ped_h"] - 20, (dims["ZB"] + dims["ZF"]) / 2, 1.6,
+                              P["ped_h"] + 21), cm))
     for (sx, sy, sw, sl) in P["slots"]:
         neg.append(box(sx - sw / 2, sy - sl / 2, zb - 1, sw, sl, t + 2))
     for (sx, sy) in P["standoffs"]:
