@@ -1,7 +1,16 @@
 """
 normals_from_disp.py — Normalen aus der Disparität statt aus dem monokularen Normalen-Kopf (Offline-Test)
 
-Version 1.1 (17.12.2026)          Environment: stereo_wsl (GPU oder --device cpu)
+Version 1.2 (17.12.2026)          Environment: stereo_wsl (GPU oder --device cpu)
+
+    1.2: Bodenebene je Bild (Zweck der Normalen laut Marco 17.12.2026: Neigung des Bodens für die Gangart,
+         nicht Stufen). Eine Ebene d = a·u + b·v + c über alle Bodenpixel im Nahbereich (--ground-range, m),
+         kleinste Quadrate mit einer Runde Ausreißer-Abwurf (> 3·MAD), Normale n ∝ (a·fx, b·fy, a·cx + b·cy + c).
+         Referenz: dieselbe Anpassung auf der GT-Disparität mit GT-Bodenmaske (GT-Normale ny > 0,8).
+         Verglichen (Winkel zur Referenz je Bild, Median/p90/max): pred_gtmask (vorhergesagte Disparität, GT-Maske),
+         pred_segmask (vorhergesagte Disparität, Maske aus vorhergesagter Seg WALKABLE/TERRAIN und vorhergesagter
+         Entfernung – das, was der Pi hat), head_mean (mittlere Normale des Netzes über die GT-Maske).
+         gt_tilt: Winkel der GT-Ebene zur Kamera-y-Achse (Kameraneigung + Gefälle; ohne Lage keine Trennung).
 
     1.1: pred_kN mit Maske links (u − d < 0: dort sieht das rechte Bild nichts, Disparität sinnlos) – in 1.0
          ging dieser Rand ungefiltert ein (rosa Streifen). Neu hyb_kN_zM: Disparitäts-Normale, wo die angepasste
@@ -117,12 +126,82 @@ def metrics(res_list, items):
     return r
 
 
+def fit_ground(d4, m, fx, cx, cy, min_px=200):
+    """[1.2] Eine Ebene d = a·u + b·v + c über die Maske (s4-Raster, u/v/d in Vollbild-px), eine Runde
+    Ausreißer-Abwurf. Gibt die Einheitsnormale (Konvention wie GT: Boden ny > 0) oder None zurück."""
+    h, w = d4.shape
+    vv, uu = np.mgrid[0:h, 0:w]
+    u, v, d = (uu * 4 + 1.5)[m], (vv * 4 + 1.5)[m], d4[m].astype(np.float64)
+    if d.size < min_px:
+        return None
+    keep = np.ones(d.size, bool)
+    for _ in range(2):
+        A = np.stack([u[keep], v[keep], np.ones(keep.sum())], 1)
+        sol, *_ = np.linalg.lstsq(A, d[keep], rcond=None)
+        r = d - (sol[0] * u + sol[1] * v + sol[2])
+        mad = 1.4826 * np.median(np.abs(r[keep])) + 1e-6
+        keep = np.abs(r) < max(3 * mad, 0.5)
+        if keep.sum() < min_px:
+            return None
+    a, b, c = sol
+    n = np.array([a * fx, b * fx, a * cx + b * cy + c])
+    return n / (np.linalg.norm(n) + 1e-12)
+
+
+def ground_eval(items, head, seg, dp4, fx, fB, maxd, rng, W, H):
+    """[1.2] Bodenebene je Bild: Winkel zur GT-Ebene."""
+    cx, cy = W / 2.0, H / 2.0
+    dlo, dhi = fB / rng[1], fB / rng[0]
+    uf = np.arange(W // 4) * 4 + 1.5
+    ang = {'pred_gtmask': [], 'pred_segmask': [], 'head_mean': []}
+    tilt, n_img, seg_px = [], 0, []
+    for i, p in enumerate(items):
+        gd = p['disp']
+        gv = (gd > 0) & (gd < maxd - 0.5)
+        g4 = cv2.resize(np.where(gv, gd, 0).astype(np.float32), (W // 4, H // 4), interpolation=cv2.INTER_AREA)
+        w4 = cv2.resize(gv.astype(np.float32), (W // 4, H // 4), interpolation=cv2.INTER_AREA)
+        g4 = np.where(w4 > 0.99, g4 / np.maximum(w4, 1e-6), 0)
+        floor = p['normals_valid'] & (p['normals'][..., 1] > 0.8)
+        m_gt = floor & (g4 >= dlo) & (g4 <= dhi)
+        n_ref = fit_ground(g4, m_gt, fx, cx, cy)
+        if n_ref is None:
+            continue
+        n_img += 1
+        tilt.append(np.degrees(np.arccos(np.clip(n_ref[1], -1, 1))))
+        d = dp4[i]
+        left_ok = (uf[None, :] - d >= 0) & (d > 0)
+        for key, m in (('pred_gtmask', m_gt & left_ok),
+                       ('pred_segmask', np.isin(seg[i], (0, 5)) & (d >= dlo) & (d <= dhi) & left_ok)):
+            n = fit_ground(d, m, fx, cx, cy)
+            if key == 'pred_segmask':
+                seg_px.append(int(m.sum()))
+            ang[key].append(np.nan if n is None else np.degrees(np.arccos(np.clip(n @ n_ref, -1, 1))))
+        hm = head[i][m_gt].mean(0)
+        hm /= np.linalg.norm(hm) + 1e-12
+        ang['head_mean'].append(np.degrees(np.arccos(np.clip(hm @ n_ref, -1, 1))))
+    out = {'images_with_ground': n_img, 'images_total': len(items), 'range_m': list(rng)}
+    if tilt:
+        t = np.array(tilt)
+        out['gt_tilt'] = {'median': float(np.median(t)), 'p90': float(np.percentile(t, 90)), 'max': float(t.max())}
+    for key, a in ang.items():
+        a = np.array(a, dtype=float)
+        ok = np.isfinite(a)
+        r = {'found': int(ok.sum())}
+        if ok.any():
+            r.update(median=float(np.median(a[ok])), p90=float(np.percentile(a[ok], 90)), max=float(a[ok].max()),
+                     lt2=float((a[ok] < 2).mean() * 100), lt5=float((a[ok] < 5).mean() * 100))
+        out[key] = r
+    if seg_px:
+        out['segmask_px_median'] = float(np.median(seg_px))
+    return out
+
+
 def to_rgb(n):
     return (np.clip((n + 1) / 2, 0, 1) * 255).astype(np.uint8)[..., ::-1]
 
 
 @torch.no_grad()
-def run_set(T, model, items, fx, fB, windows, zmaxs, batch, dev, out_dir, tag, n_img):
+def run_set(T, model, items, fx, fB, windows, zmaxs, batch, dev, out_dir, tag, n_img, ground_range=(0.3, 2.5)):
     H, W = T.CONFIG['img_height'], T.CONFIG['img_width']
     cx, cy = W / 2.0, H / 2.0
     maxd = T.CONFIG['max_disp_pixel']
@@ -131,6 +210,7 @@ def run_set(T, model, items, fx, fB, windows, zmaxs, batch, dev, out_dir, tag, n
     zfit = {k: [] for k in windows}                                     # [1.1] Entfernung der Ebene (pred)
     uf4 = (torch.arange(W // 4, device=dev, dtype=torch.float32) * 4 + 1.5)[None, None, None, :]
     cpu_check = None
+    seg_all, dp4_all = [], []                                           # [1.2]
     for b in range(0, len(items), batch):
         part = items[b:b + batch]
         l = torch.stack([p['left'] for p in part]).to(dev)
@@ -140,7 +220,12 @@ def run_set(T, model, items, fx, fB, windows, zmaxs, batch, dev, out_dir, tag, n
         dfull = dpred if dpred.shape[-1] == W else \
             F.interpolate(dpred * (W / dpred.shape[-1]), size=(H, W), mode='bilinear', align_corners=False)
         nrm_head.append(F.normalize(out[3].float(), dim=1, eps=1e-6).permute(0, 2, 3, 1).cpu().numpy())
+        sg = out[1].float()                                             # [1.2] Seg für die Bodenmaske
+        if sg.shape[-2:] != (H // 4, W // 4):
+            sg = F.interpolate(sg, size=(H // 4, W // 4), mode='bilinear', align_corners=False)
+        seg_all.append(sg.argmax(1).cpu().numpy())
         dp4 = F.avg_pool2d(dfull, 4)
+        dp4_all.append(dp4[:, 0].cpu().numpy())
         gd = torch.from_numpy(np.stack([p['disp'] for p in part]))[:, None].float().to(dev)
         gv = ((gd > 0) & (gd < maxd - 0.5)).float()
         gw4 = F.avg_pool2d(gv, 4)
@@ -165,6 +250,8 @@ def run_set(T, model, items, fx, fB, windows, zmaxs, batch, dev, out_dir, tag, n
                   f"Maske gleich {float((ok_np == ok_t).mean() * 100):.1f} %")
     head = np.concatenate(nrm_head)
     res = {'head': metrics(angles(head, items), items)}
+    res['ground'] = ground_eval(items, head, np.concatenate(seg_all), np.concatenate(dp4_all), fx, fB, maxd,
+                                ground_range, W, H)
     for key in nrm:
         res[key] = metrics(angles(np.concatenate(nrm[key]), items, np.concatenate(okm[key])), items)
     hyb = {}
@@ -201,6 +288,7 @@ def main():
     ap.add_argument('--windows', default='5,9,15')
     ap.add_argument('--zmax', default='1.5,3,5', help='Hybrid: Disparitäts-Normale bis zu dieser Entfernung (m)')
     ap.add_argument('--batch', type=int, default=2)
+    ap.add_argument('--ground-range', default='0.3,2.5', help='Bodenebene: Entfernungsbereich in m (1.2)')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--images', type=int, default=6, help='Vergleichsbilder je Satz')
     ap.add_argument('--out', default='normals_disp')
@@ -234,7 +322,8 @@ def main():
         for it in items:
             it['disp'] = np.asarray(it['disp']).reshape(T.CONFIG['img_height'], T.CONFIG['img_width'])
         fB = fx * (T.CONFIG['tartan_baseline'] if tag == 'TA' else 0.25)
-        results[tag] = run_set(T, model, items, fx, fB, windows, zmaxs, a.batch, dev, a.out, tag, a.images)
+        results[tag] = run_set(T, model, items, fx, fB, windows, zmaxs, a.batch, dev, a.out, tag, a.images,
+                               tuple(float(x) for x in a.ground_range.split(',')))
 
     cols = ['coverage', 'disp_share', 'mean_deg', 'median_deg', 'lt11', 'floor_deg', 'floor_lt11', 'wall_deg', 'wall_lt11',
             'ceil_deg', 'near_deg', 'near_lt11']
@@ -242,9 +331,21 @@ def main():
         print(f"\n{tag}  (Winkel in °, Anteile in %)")
         print(f"   {'Variante':<14}" + ''.join(f"{c:>11}" for c in cols))
         for name, r in res.items():
-            if name.startswith('_'):
+            if name.startswith('_') or name == 'ground':
                 continue
             print(f"   {name:<14}" + ''.join(f"{r.get(c, float('nan')):>11.1f}" for c in cols))
+    for tag, res in results.items():                                    # [1.2]
+        g = res['ground']
+        print(f"\n{tag}  Bodenebene {g['range_m'][0]}–{g['range_m'][1]} m: {g['images_with_ground']} von "
+              f"{g['images_total']} Bildern mit GT-Boden (≥ 200 s4-Pixel)")
+        if 'gt_tilt' in g:
+            t = g['gt_tilt']
+            print(f"   GT-Ebene zur Kamera-y-Achse: Median {t['median']:.1f}°, p90 {t['p90']:.1f}°, max {t['max']:.1f}°")
+        print(f"   {'Variante':<14}{'gefunden':>9}{'Median°':>9}{'p90°':>8}{'max°':>8}{'<2° %':>8}{'<5° %':>8}")
+        for k in ('pred_gtmask', 'pred_segmask', 'head_mean'):
+            r = g[k]
+            print(f"   {k:<14}{r['found']:>9}" + ''.join(f"{r.get(c, float('nan')):>{wd}.1f}" for c, wd in
+                                                       (('median', 9), ('p90', 8), ('max', 8), ('lt2', 8), ('lt5', 8))))
     with open(os.path.join(a.out, 'normals_from_disp.json'), 'w') as f:
         json.dump({'ckpt': a.ckpt, 'step': ck.get('global_step'), 'windows': windows, 'zmax': zmaxs, 'n': a.n,
                    'results': results}, f, indent=1)
