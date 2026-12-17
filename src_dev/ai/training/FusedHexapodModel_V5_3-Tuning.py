@@ -3,8 +3,14 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.16 (17.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.17 (17.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.17: CONFIG['coco_eval_n'] (Standard 500, 0 = aus): Detection gegen echte Labels bei jeder Auswertung –
+         COCO val2017 (CONFIG['coco_root']/val2017 + annotations/instances_val2017.json), feste Auswahl wie
+         det_eval_coco.py (seed 0), FP32 im Trainingsmodell, Dekodierung train, NMS je Klasse. TensorBoard Det/AP50,
+         Det/AP50_95, Det/AP50_unknown, Det/P_030 … R_070 (Precision/Recall bei Score 0,3/0,5/0,7, IoU 0,5),
+         Det/boxes_030 (Boxen je Bild). Nicht Teil der Bewertung. Anlass: Demo-Scan 17.12.2026 mit vielen
+         Fehlklassen; Precision gab es bisher nur nach dem Export (V5.3T: 23 % bei 0,3).
     1.16: Dashboard normiert die vorhergesagten Normalen vor Anzeige und Winkelfehler. Mit V5['normals_raw']
          waren Farben blass und die Fehlerkarte zu groß (Kennzahlen der Auswertung waren schon richtig).
     1.15: CONFIG['seg_merge_wall_obstacle'] (Standard False): WALL und OBSTACLE nur im Verlust zusammenlegen –
@@ -211,6 +217,7 @@ CONFIG = {
     'seg_class_weights': [1.0, 2.0, 1.0, 1.0, 0.5, 1.0],
     'seg_merge_wall_obstacle': False,   # [1.15] WALL + OBSTACLE im Verlust als eine Klasse
     'VIS_THRESH': 0.30,
+    'coco_eval_n': 500,                 # [1.17] COCO val2017 je Auswertung (0 = aus)
 }
 V5 = {
     'use_correlation_stereo': True, 'channel_alignment': 'stereo_focused', 'sliced_cost_volume': True,
@@ -1410,6 +1417,8 @@ def main():
     if tg_iter is None:
         print("   ⚠️ kein TartanGround – nur TartanAir")
     teacher = load_seg_teacher()                                     # [1.3] vor den Auswertungssätzen
+    global COCO_ITEMS                                                # [1.17]
+    COCO_ITEMS = coco_eval_items()
     eval_sets = {'TA': eval_set(ta_eval, CONFIG['eval_pairs'], teacher=teacher),
                  'TG': eval_set(tg_hold, CONFIG['eval_pairs'], teacher=teacher)}
     print(f"   Auswertung: TartanAir_eval {len(eval_sets['TA'])}, TartanGround-Holdout {len(eval_sets['TG'])} Paare")
@@ -1493,6 +1502,60 @@ def baseline(model, eval_sets, writer, static, teacher, tartan):
         if 'tg' in static:
             visualize(model, 0, writer, static, 'tg', 'Model_Progress/Dashboard_TG_eps', teacher)
     return base
+
+
+COCO_ITEMS = []                                                     # [1.17] in main() gesetzt
+
+
+def coco_eval_items():
+    """[1.17] Feste Auswahl aus COCO val2017 (wie det_eval_coco.py, seed 0) oder [] mit Hinweis."""
+    n = int(CONFIG.get('coco_eval_n') or 0)
+    root = CONFIG['coco_root']
+    ann = os.path.join(root, 'annotations', 'instances_val2017.json')
+    if n <= 0:
+        return []
+    if not (os.path.exists(ann) and os.path.isdir(os.path.join(root, 'val2017'))):
+        print(f"   ⚠️ COCO val2017 fehlt ({ann}) – keine Detection-Auswertung")
+        return []
+    import det_eval_coco as dec
+    items = dec.load_gt(root, n, 0)
+    print(f"   Detection-Auswertung: {len(items)} Bilder COCO val2017")
+    return items
+
+
+@torch.no_grad()
+def coco_eval(model, items, batch=8):
+    """[1.17] AP50/AP50-95 und Precision/Recall bei 0,3/0,5/0,7 auf COCO val (FP32, Trainingsmodell)."""
+    if not items:
+        return {}
+    import det_eval_coco as dec
+    model.eval()
+    acc = dec.APAcc()
+    for b in range(0, len(items), batch):
+        part = items[b:b + batch]
+        grays = []
+        for it in part:
+            img = cv2.imread(it['path'])
+            img = cv2.resize(img, (CONFIG['img_width'], CONFIG['img_height']))
+            grays.append(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0)
+        x = torch.from_numpy((np.stack(grays) - GRAY_MEAN) / GRAY_STD)[:, None].float().to(DEVICE)
+        out = model(x, None, use_normals_for_stereo=False)
+        for k, it in enumerate(part):
+            heads = {n: v[k].float().permute(1, 2, 0).cpu().numpy()
+                     for n, v in zip(('yolo_s8', 'yolo_s16', 'yolo_s32'), out[4:7])}
+            acc.add(dd.decode(heads, variant='train', conf_thr=0.01, per_class_nms=True, max_det=100), it)
+    aps = acc.ap()
+    res = {'AP50': float(np.mean([a[0] for a in aps.values()])) * 100,
+           'AP50_95': float(np.mean([np.mean(a) for a in aps.values()])) * 100}
+    if dd.UNKNOWN_CLASS_ID in aps:
+        res['AP50_unknown'] = aps[dd.UNKNOWN_CLASS_ID][0] * 100
+    for c in (0.3, 0.5, 0.7):
+        p, r, nb = dec.pr_at(acc, c)
+        t = f"{int(round(c * 100)):03d}"
+        res[f'P_{t}'], res[f'R_{t}'], res[f'boxes_{t}'] = p * 100, r * 100, nb / len(items)
+    model.train()                                                       # wie evaluate()
+    model.backbone.eval()
+    return res
 
 
 def eval_log(model, eval_sets, writer, suffix):
@@ -1605,6 +1668,11 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
                 for a, b in r.items():
                     writer.add_scalar(f'Eval_{k}/{a}', b, step + 1)
                 print(f"   Eval {k} @ {step + 1}: " + ", ".join(f"{a} {b:.3f}" for a, b in r.items()))
+            if COCO_ITEMS:                                               # [1.17]
+                rd = coco_eval(model, COCO_ITEMS)
+                for a, b in rd.items():
+                    writer.add_scalar(f'Det/{a}', b, step + 1)
+                print(f"   Det COCO @ {step + 1}: " + ", ".join(f"{a} {b:.2f}" for a, b in rd.items()))
             score = score_of(res)                                        # [1.6]
             if CONFIG['score'] != 'bad3':
                 print(f"   Stereo bad3 Mittel {np.nanmean([r['bad3'] for r in res.values() if r]):.2f} %")
