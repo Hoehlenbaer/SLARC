@@ -1,7 +1,12 @@
 """
 normals_from_disp.py — Normalen aus der Disparität statt aus dem monokularen Normalen-Kopf (Offline-Test)
 
-Version 1.0 (17.12.2026)          Environment: stereo_wsl (GPU oder --device cpu)
+Version 1.1 (17.12.2026)          Environment: stereo_wsl (GPU oder --device cpu)
+
+    1.1: pred_kN mit Maske links (u − d < 0: dort sieht das rechte Bild nichts, Disparität sinnlos) – in 1.0
+         ging dieser Rand ungefiltert ein (rosa Streifen). Neu hyb_kN_zM: Disparitäts-Normale, wo die angepasste
+         Ebene näher als M m liegt (Z = fB / d_fit), sonst Normalen-Kopf. Abgleich mit normals_plane.py
+         (numpy/OpenCV für den Pi) am ersten Bild jedes Satzes. Vergleichsbilder mit 5. Kachel hyb_k9_z3.
 
 Frage (17.12.2026): Der Normalen-Kopf sieht nur das linke Bild (s4/s8-Merkmale, geo_stem) und keine Disparität.
 Wände mittelt er zu einem Brei (v54 @30k: Wand 34–41°, Decke > 60°). Reicht die vorhergesagte Disparität, um
@@ -14,7 +19,8 @@ Daraus n ∝ (α·fx, β·fy, d − α·(u − cx) − β·(v − cy)) – gleic
 
 Varianten, alle auf denselben Auswertepaaren wie im Tuning (eval_set, s4-Raster 160×120, GT-Normalen genauso):
     head      Normalen-Kopf des Modells (wie evaluate)
-    pred_kN   analytisch aus der vorhergesagten Disparität, Fenster N×N bei s4
+    pred_kN   analytisch aus der vorhergesagten Disparität, Fenster N×N bei s4 (ohne Rand links, 1.1)
+    hyb_kN_zM pred_kN, wo die Ebene näher als M m liegt, sonst head (1.1); Abdeckung immer 100 %
     gt_kN     analytisch aus der GT-Disparität (obere Grenze; nur Pixel mit gültigem Fenster, siehe coverage)
 Kennzahlen wie evaluate (mean/median/lt11/lt22, floor/wall/ceil nach GT-ny) und zusätzlich near (GT-Disparität
 ≥ 32 px). TartanAir: fx 320, fB 80 px·m → near ≈ bis 2,5 m. TartanGround: fx ≈ 360,6, fB ≈ 90 px·m.
@@ -24,7 +30,8 @@ Aufruf (läuft neben dem Training; bei Speichermangel --device cpu):
     cd ~/projects/SLARC/src_dev/ai/training
     python normals_from_disp.py --ckpt /mnt/h/slarc_runs/v54/checkpoint_v5_3_step_30000.pth \
         --tg-root /mnt/h/datasets/TartanGround --out /mnt/h/slarc_runs/v54/normals_disp
-Ausgabe: Tabelle in der Konsole, <out>/normals_from_disp.json, <out>/<Satz>_<i>.png (GT | Kopf | pred_k9 | gt_k9).
+Ausgabe: Tabelle in der Konsole, <out>/normals_from_disp.json,
+        <out>/<Satz>_<i>.png (GT | Kopf | pred_k9 | gt_k9 | hyb_k9_z3).
 """
 
 import argparse
@@ -78,7 +85,7 @@ def plane_normals(d4, w4, k, fx, fy, cx, cy, min_fill=0.6):
     n = torch.stack([af * fx, bf * fy, d_fit - af * (uf - cx) - bf * (vf - cy)], -1)
     n = n / n.norm(dim=-1, keepdim=True).clamp(min=1e-12)
     ok = (S['w'][:, 0] >= min_fill * k * k) & (d_fit > 0.5) & torch.isfinite(n).all(-1)
-    return n.float(), ok
+    return n.float(), ok, d_fit.float()
 
 
 def angles(nrm, items, masks=None):
@@ -115,12 +122,15 @@ def to_rgb(n):
 
 
 @torch.no_grad()
-def run_set(T, model, items, fx, windows, batch, dev, out_dir, tag, n_img):
+def run_set(T, model, items, fx, fB, windows, zmaxs, batch, dev, out_dir, tag, n_img):
     H, W = T.CONFIG['img_height'], T.CONFIG['img_width']
     cx, cy = W / 2.0, H / 2.0
     maxd = T.CONFIG['max_disp_pixel']
     nrm_head, nrm = [], {f'{s}_k{k}': [] for s in ('pred', 'gt') for k in windows}
     okm = {key: [] for key in nrm}
+    zfit = {k: [] for k in windows}                                     # [1.1] Entfernung der Ebene (pred)
+    uf4 = (torch.arange(W // 4, device=dev, dtype=torch.float32) * 4 + 1.5)[None, None, None, :]
+    cpu_check = None
     for b in range(0, len(items), batch):
         part = items[b:b + batch]
         l = torch.stack([p['left'] for p in part]).to(dev)
@@ -137,19 +147,45 @@ def run_set(T, model, items, fx, windows, batch, dev, out_dir, tag, n_img):
         gd4 = F.avg_pool2d(gd * gv, 4) / gw4.clamp(min=1e-6)
         gw4 = (gw4 > 0.99).float()
         for k in windows:
-            for src, d4, w4 in (('pred', dp4, torch.ones_like(dp4)), ('gt', gd4, gw4)):
-                n, ok = plane_normals(d4, w4, k, fx, fx, cx, cy)
+            pw4 = ((dp4 > 0) & (uf4 - dp4 >= 0)).float()                  # [1.1] Rand links maskieren
+            for src, d4, w4 in (('pred', dp4, pw4), ('gt', gd4, gw4)):
+                n, ok, dfit = plane_normals(d4, w4, k, fx, fx, cx, cy)
                 nrm[f'{src}_k{k}'].append(n.cpu().numpy()); okm[f'{src}_k{k}'].append(ok.cpu().numpy())
-    res = {'head': metrics(angles(np.concatenate(nrm_head), items), items)}
+                if src == 'pred':
+                    zfit[k].append((fB / dfit.clamp(min=1e-3)).cpu().numpy())
+        if cpu_check is None:                                           # [1.1] Pi-Version am ersten Bild
+            from normals_plane import PlaneNormals
+            k0 = windows[0]
+            n_np, ok_np, _ = PlaneNormals(W, H, fx, k=k0, dtype=np.float32)(dfull[0, 0].cpu().numpy())
+            n_t, ok_t = nrm[f'pred_k{k0}'][-1][0], okm[f'pred_k{k0}'][-1][0]
+            both = ok_np & ok_t
+            dev_deg = np.degrees(np.arccos(np.clip((n_np * n_t).sum(-1), -1, 1)))[both]
+            cpu_check = float(np.percentile(dev_deg, 99)) if dev_deg.size else float('nan')
+            print(f"   {tag}: normals_plane (numpy, float32) gegen torch k={k0}: p99 {cpu_check:.3f}°, "
+                  f"Maske gleich {float((ok_np == ok_t).mean() * 100):.1f} %")
+    head = np.concatenate(nrm_head)
+    res = {'head': metrics(angles(head, items), items)}
     for key in nrm:
         res[key] = metrics(angles(np.concatenate(nrm[key]), items, np.concatenate(okm[key])), items)
+    hyb = {}
+    for k in windows:                                                   # [1.1] nah: Disparität, sonst Kopf
+        npk, okk, zk = np.concatenate(nrm[f'pred_k{k}']), np.concatenate(okm[f'pred_k{k}']), np.concatenate(zfit[k])
+        for zm in zmaxs:
+            use = okk & (zk <= zm)
+            hyb[(k, zm)] = np.where(use[..., None], npk, head)
+            r = metrics(angles(hyb[(k, zm)], items), items)
+            r['disp_share'] = float(use.mean() * 100)
+            res[f'hyb_k{k}_z{zm:g}'] = r
+    res['_cpu_check_p99_deg'] = cpu_check
     if out_dir and n_img:
         kk = 9 if 9 in windows else windows[len(windows) // 2]
-        nh, npk, ngk = np.concatenate(nrm_head), np.concatenate(nrm[f'pred_k{kk}']), np.concatenate(nrm[f'gt_k{kk}'])
-        okg = np.concatenate(okm[f'gt_k{kk}'])
+        nh, npk, ngk = head, np.concatenate(nrm[f'pred_k{kk}']), np.concatenate(nrm[f'gt_k{kk}'])
+        okg, okp = np.concatenate(okm[f'gt_k{kk}']), np.concatenate(okm[f'pred_k{kk}'])
+        zz = 3.0 if 3.0 in zmaxs else zmaxs[len(zmaxs) // 2]
+        nhy = hyb[(kk, zz)]
         for i in np.linspace(0, len(items) - 1, min(n_img, len(items))).astype(int):
             gt = items[i]['normals'] * items[i]['normals_valid'][..., None]
-            tiles = [gt, nh[i], npk[i], ngk[i] * okg[i][..., None]]
+            tiles = [gt, nh[i], npk[i] * okp[i][..., None], ngk[i] * okg[i][..., None], nhy[i]]
             img = np.concatenate([to_rgb(t) for t in tiles], 1)
             img = cv2.resize(img, (img.shape[1] * 2, img.shape[0] * 2), interpolation=cv2.INTER_NEAREST)
             cv2.imwrite(os.path.join(out_dir, f'{tag}_{i:03d}.png'), img)
@@ -163,6 +199,7 @@ def main():
     ap.add_argument('--ta-eval-root', default=None, help='Standard: CONFIG tartan_eval_root des Tunings')
     ap.add_argument('--n', type=int, default=128, help='Paare je Satz (Tuning: eval_pairs 128)')
     ap.add_argument('--windows', default='5,9,15')
+    ap.add_argument('--zmax', default='1.5,3,5', help='Hybrid: Disparitäts-Normale bis zu dieser Entfernung (m)')
     ap.add_argument('--batch', type=int, default=2)
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--images', type=int, default=6, help='Vergleichsbilder je Satz')
@@ -185,6 +222,7 @@ def main():
     print(f"   Checkpoint Schritt {ck.get('global_step')}, Gerät {dev}")
 
     windows = [int(x) for x in a.windows.split(',')]
+    zmaxs = [float(x) for x in a.zmax.split(',')]
     ta = T.TartanAirDS(T.CONFIG['tartan_eval_root'], augment=False)
     tg = T.TartanGroundDS(T.CONFIG['tg_root'], holdout=True, augment=False)
     results = {}
@@ -195,17 +233,20 @@ def main():
         items = T.eval_set(ds, a.n)
         for it in items:
             it['disp'] = np.asarray(it['disp']).reshape(T.CONFIG['img_height'], T.CONFIG['img_width'])
-        results[tag] = run_set(T, model, items, fx, windows, a.batch, dev, a.out, tag, a.images)
+        fB = fx * (T.CONFIG['tartan_baseline'] if tag == 'TA' else 0.25)
+        results[tag] = run_set(T, model, items, fx, fB, windows, zmaxs, a.batch, dev, a.out, tag, a.images)
 
-    cols = ['coverage', 'mean_deg', 'median_deg', 'lt11', 'floor_deg', 'floor_lt11', 'wall_deg', 'wall_lt11',
+    cols = ['coverage', 'disp_share', 'mean_deg', 'median_deg', 'lt11', 'floor_deg', 'floor_lt11', 'wall_deg', 'wall_lt11',
             'ceil_deg', 'near_deg', 'near_lt11']
     for tag, res in results.items():
         print(f"\n{tag}  (Winkel in °, Anteile in %)")
-        print(f"   {'Variante':<10}" + ''.join(f"{c:>11}" for c in cols))
+        print(f"   {'Variante':<14}" + ''.join(f"{c:>11}" for c in cols))
         for name, r in res.items():
-            print(f"   {name:<10}" + ''.join(f"{r.get(c, float('nan')):>11.1f}" for c in cols))
+            if name.startswith('_'):
+                continue
+            print(f"   {name:<14}" + ''.join(f"{r.get(c, float('nan')):>11.1f}" for c in cols))
     with open(os.path.join(a.out, 'normals_from_disp.json'), 'w') as f:
-        json.dump({'ckpt': a.ckpt, 'step': ck.get('global_step'), 'windows': windows, 'n': a.n,
+        json.dump({'ckpt': a.ckpt, 'step': ck.get('global_step'), 'windows': windows, 'zmax': zmaxs, 'n': a.n,
                    'results': results}, f, indent=1)
     print(f"\n   → {os.path.join(a.out, 'normals_from_disp.json')}")
 
