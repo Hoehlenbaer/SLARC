@@ -205,23 +205,25 @@ Watchdog: Hängt die Firmware mit gezogenen Relais, muss der Task-Watchdog den E
 - Baseline 65 mm, Hardware-Trigger.
 - Kamerahöhe über Boden in Stehpose ≈ 175 mm (aus CAD gemessen, 07.12.2026). Verhältnis Basis/Höhe ≈ 0,37 – bestimmt, wie Disparität und Bildzeile auf ebenem Boden zusammenhängen (d = B/h · (v − c_y), unabhängig von f).
 
-**Einbaulage im Körper-Frame** aus dem CAD (Annahme, gilt bis zur Kalibrierung):
+**Einbaulage im Körper-Frame** aus dem CAD (Annahme, gilt bis zur Kalibrierung). Seit Baseplates V2.16 (17.12.2026) ist der ganze Kamerahalter um 5° nach unten geneigt (`cam_tilt`). Gedreht wird um die Platinenmitte, die Kameras bleiben also fast an derselben Stelle:
 
 | Größe | Wert |
 |---|---|
-| Optische Achsen | parallel zu +X |
+| Optische Achsen | 5° unter +X geneigt (Drehung um +Y, Nase nach unten), untereinander parallel |
 | Sensorebene | x ≈ 177,7 mm |
-| Achsen | y = ±32,5 mm (links +), z = 37,2 mm |
-| Objektivspitze | x 199,7 mm (Annahme, aus ZH3019-14 im CAD; Länge des Richer-R messen) |
-| ICM-20948 | auf dem Kamerahalter oben mittig, etwa x 173, y 0, z 62 mm; Achsen noch nicht festgelegt |
+| Achsen am Sensor | y = ±32,5 mm (links +), z ≈ 37,1 mm |
+| Objektivspitze | x ≈ 199,6 mm, z ≈ 35,1 mm (Annahme, aus ZH3019-14 im CAD; Länge des Richer-R messen) |
+| ICM-20948 | auf dem Kamerahalter oben mittig, etwa x 175, y 0, z 62 mm, mit dem Halter um 5° geneigt; Achsen noch nicht festgelegt |
 
+- Die Neigung ändert nur die Lage Kamera/IMU → Körper. Stereo-Kalibrierung und Kamera-zu-IMU bleiben gültig, solange am Halter nichts gelöst wird. Im Bild liegt der Horizont bei 640 × 480 etwa 31 px über der Bildmitte (fx ≈ 357 px · tan 5°).
 - Kamera-zu-Kamera und Kamera-zu-IMU kalibriert Kalibr. Die CAD-Werte dienen nur als Startwerte.
 - Die Mindestdistanz der Stereo-Tiefe liegt bei ~12 cm (fx ≈ 357 px bei 640 × 480, 192 px Disparität). Annahme: fx ergibt sich aus 2,8 mm / 3,45 µm; die Ausgabe-fx der Rektifikation ist noch festzulegen (offen).
 
-**Was die Kameras sehen:**
-- Die Füße der Vorderbeine.
-- In Stehpose das Gelände ab etwa 12 cm vor dem Roboter.
-- Kein Teil des Roboters im Bild, außer in Beinposen weit vorn. Die Panzerkante endet bei x 158, hinter dem Objektiv.
+**Was die Kameras sehen** (gerechnet 17.12.2026: Stehpose aus der Sim, Femur −21°, Tibia 89°, Kamera ≈ 174 mm über dem Boden; senkrechter Bildwinkel ±33,6° aus 2,8 mm und Sensorhöhe 3,73 mm, ohne Verzeichnung und ohne Beschnitt durch die Rektifikation):
+- Boden sichtbar ab etwa 22 cm vor dem Sensor (x ≈ 396 mm), also etwa 4 cm vor den Vorderfüßen (x 356). Ohne die 5° Neigung waren es 26 cm (x ≈ 440 mm).
+- Die Vorderfüße liegen in Stehpose unterhalb des Bildes. Sie erscheinen erst, wenn der Körper weiter nach vorn geneigt wird oder die Beine weit vorn stehen.
+- Eine Dose in Greifnähe (zwischen den Vorderbeinen) sieht SLARC nur, wenn er den Körper zusätzlich um etwa 5–10° nach vorn neigt.
+- Die Panzerkante endet bei x 158, hinter dem Halter (hinterste Kante des geneigten Halters x ≈ 161,9).
 
 ---
 
