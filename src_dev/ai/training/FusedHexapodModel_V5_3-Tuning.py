@@ -3,8 +3,10 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.15 (16.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.16 (17.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
 
+    1.16: Dashboard normiert die vorhergesagten Normalen vor Anzeige und Winkelfehler. Mit V5['normals_raw']
+         waren Farben blass und die Fehlerkarte zu groß (Kennzahlen der Auswertung waren schon richtig).
     1.15: CONFIG['seg_merge_wall_obstacle'] (Standard False): WALL und OBSTACLE nur im Verlust zusammenlegen –
          das Netz behält 6 Ausgänge, der Verlust bewertet logsumexp(WALL, OBSTACLE) gegen die Vereinigung beider
          Labels (Gewicht = Maximum der beiden). Anlass (16.12.2026): Die fusionierten Labels widersprechen sich an
@@ -1295,7 +1297,7 @@ def visualize(model, step, writer, static_batches, stereo_key='tartan', tag='Mod
                  vmin=0, vmax=1)
             gn = t_batch['normals'][0].cpu().numpy().transpose(1, 2, 0)
             show(axes[1, 1], cv2.resize(np.clip((gn + 1) / 2, 0, 1), (TW, TH)), "GT Normals")
-            pn = t_norm[0].float().cpu().numpy().transpose(1, 2, 0)
+            pn = F.normalize(t_norm[0:1].float(), dim=1, eps=1e-6)[0].cpu().numpy().transpose(1, 2, 0)   # [1.16]
             p_norm_vis = cv2.resize(np.clip((pn + 1) / 2, 0, 1), (TW, TH))
             show(axes[1, 2], p_norm_vis, "Pred Normals")
             gs = cv2.resize(gn, (pn.shape[1], pn.shape[0]))

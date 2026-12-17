@@ -1,0 +1,214 @@
+"""
+normals_from_disp.py — Normalen aus der Disparität statt aus dem monokularen Normalen-Kopf (Offline-Test)
+
+Version 1.0 (17.12.2026)          Environment: stereo_wsl (GPU oder --device cpu)
+
+Frage (17.12.2026): Der Normalen-Kopf sieht nur das linke Bild (s4/s8-Merkmale, geo_stem) und keine Disparität.
+Wände mittelt er zu einem Brei (v54 @30k: Wand 34–41°, Decke > 60°). Reicht die vorhergesagte Disparität, um
+die Normalen analytisch zu bestimmen – auf dem Pi, ohne Training und ohne NPU?
+
+Rechnung: Eine Ebene im Raum ist auch im Disparitätsbild eine Ebene, d = α·u + β·v + γ (u, v in Vollbild-px).
+Daraus n ∝ (α·fx, β·fy, d − α·(u − cx) − β·(v − cy)) – gleiche Konvention wie depth_to_normals_np im Tuning
+(Boden ny > 0, zur Kamera nz > 0). α, β, γ je s4-Pixel per gewichteter Ebenenanpassung im Fenster k×k
+(Boxfilter-Summen, 3×3-System); auf dem Pi sind das wenige Faltungen auf disp_full.
+
+Varianten, alle auf denselben Auswertepaaren wie im Tuning (eval_set, s4-Raster 160×120, GT-Normalen genauso):
+    head      Normalen-Kopf des Modells (wie evaluate)
+    pred_kN   analytisch aus der vorhergesagten Disparität, Fenster N×N bei s4
+    gt_kN     analytisch aus der GT-Disparität (obere Grenze; nur Pixel mit gültigem Fenster, siehe coverage)
+Kennzahlen wie evaluate (mean/median/lt11/lt22, floor/wall/ceil nach GT-ny) und zusätzlich near (GT-Disparität
+≥ 32 px). TartanAir: fx 320, fB 80 px·m → near ≈ bis 2,5 m. TartanGround: fx ≈ 360,6, fB ≈ 90 px·m.
+
+Aufruf (läuft neben dem Training; bei Speichermangel --device cpu):
+    conda activate stereo_wsl
+    cd ~/projects/SLARC/src_dev/ai/training
+    python normals_from_disp.py --ckpt /mnt/h/slarc_runs/v54/checkpoint_v5_3_step_30000.pth \
+        --tg-root /mnt/h/datasets/TartanGround --out /mnt/h/slarc_runs/v54/normals_disp
+Ausgabe: Tabelle in der Konsole, <out>/normals_from_disp.json, <out>/<Satz>_<i>.png (GT | Kopf | pred_k9 | gt_k9).
+"""
+
+import argparse
+import contextlib
+import importlib.util
+import io
+import json
+import os
+
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_tuning():
+    spec = importlib.util.spec_from_file_location('T', os.path.join(HERE, 'FusedHexapodModel_V5_3-Tuning.py'))
+    T = importlib.util.module_from_spec(spec)
+    with contextlib.redirect_stdout(io.StringIO()):
+        spec.loader.exec_module(T)
+    return T
+
+
+def box(x, k):
+    return F.conv2d(F.pad(x, (k // 2,) * 4), torch.ones(1, 1, k, k, dtype=x.dtype, device=x.device))
+
+
+def plane_normals(d4, w4, k, fx, fy, cx, cy, min_fill=0.6):
+    """d4, w4: (B,1,120,160) Disparität in Vollbild-px bzw. Gewicht 0/1 auf dem s4-Raster (Pixelmitte 4j+1,5).
+    Gibt Normalen (B,120,160,3) und gültige Maske (B,120,160) zurück."""
+    B, _, H, W = d4.shape
+    d4, w4 = d4.double(), w4.double()
+    V, U = torch.meshgrid(torch.arange(H, dtype=torch.float64, device=d4.device) - H / 2,
+                          torch.arange(W, dtype=torch.float64, device=d4.device) - W / 2, indexing='ij')
+    U, V = U[None, None], V[None, None]
+    S = {n: box(w4 * t, k) for n, t in (('w', 1), ('u', U), ('v', V), ('d', d4), ('uu', U * U), ('uv', U * V),
+                                        ('vv', V * V), ('ud', U * d4), ('vd', V * d4))}
+    A = torch.stack([torch.stack([S['uu'], S['uv'], S['u']], -1),
+                     torch.stack([S['uv'], S['vv'], S['v']], -1),
+                     torch.stack([S['u'], S['v'], S['w']], -1)], -2)[:, 0]          # (B,H,W,3,3)
+    rhs = torch.stack([S['ud'], S['vd'], S['d']], -1)[:, 0, ..., None]
+    A = A + 1e-6 * torch.eye(3, dtype=A.dtype, device=A.device)
+    sol = torch.linalg.solve(A, rhs)[..., 0]                                       # α, β je s4-Pixel, γ
+    a4, b4, g = sol[..., 0], sol[..., 1], sol[..., 2]
+    d_fit = a4 * U[0, 0] + b4 * V[0, 0] + g
+    af, bf = a4 / 4.0, b4 / 4.0                                                     # je Vollbild-px
+    uf = (torch.arange(W, dtype=torch.float64, device=d4.device) * 4 + 1.5)[None, None, :]
+    vf = (torch.arange(H, dtype=torch.float64, device=d4.device) * 4 + 1.5)[None, :, None]
+    n = torch.stack([af * fx, bf * fy, d_fit - af * (uf - cx) - bf * (vf - cy)], -1)
+    n = n / n.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+    ok = (S['w'][:, 0] >= min_fill * k * k) & (d_fit > 0.5) & torch.isfinite(n).all(-1)
+    return n.float(), ok
+
+
+def angles(nrm, items, masks=None):
+    out = []
+    for k, p in enumerate(items):
+        nv = p['normals_valid'] & (masks[k] if masks is not None else True)
+        cos = np.clip((nrm[k] * p['normals']).sum(-1), -1, 1)
+        out.append((np.degrees(np.arccos(cos)), nv))
+    return out
+
+
+def metrics(res_list, items):
+    a, ny, near, cov_n, cov_d = [], [], [], 0, 0
+    for (ang, m), p in zip(res_list, items):
+        a.append(ang[m]); ny.append(p['normals'][..., 1][m])
+        near.append((p['disp'][2::4, 2::4] >= 32)[m])
+        cov_n += m.sum(); cov_d += p['normals_valid'].sum()
+    a, ny, near = np.concatenate(a), np.concatenate(ny), np.concatenate(near)
+    r = {'coverage': float(cov_n / max(cov_d, 1) * 100)}
+    if not a.size:
+        return r
+    r.update({'mean_deg': float(a.mean()), 'median_deg': float(np.median(a)),
+              'lt11': float((a < 11.25).mean() * 100), 'lt22': float((a < 22.5).mean() * 100)})
+    for tag, m in (('floor', ny > 0.8), ('wall', np.abs(ny) < 0.3), ('ceil', ny < -0.8), ('near', near)):
+        if m.sum() > 100:
+            r[f'{tag}_deg'] = float(a[m].mean())
+            r[f'{tag}_lt11'] = float((a[m] < 11.25).mean() * 100)
+            r[f'{tag}_share'] = float(m.mean() * 100)
+    return r
+
+
+def to_rgb(n):
+    return (np.clip((n + 1) / 2, 0, 1) * 255).astype(np.uint8)[..., ::-1]
+
+
+@torch.no_grad()
+def run_set(T, model, items, fx, windows, batch, dev, out_dir, tag, n_img):
+    H, W = T.CONFIG['img_height'], T.CONFIG['img_width']
+    cx, cy = W / 2.0, H / 2.0
+    maxd = T.CONFIG['max_disp_pixel']
+    nrm_head, nrm = [], {f'{s}_k{k}': [] for s in ('pred', 'gt') for k in windows}
+    okm = {key: [] for key in nrm}
+    for b in range(0, len(items), batch):
+        part = items[b:b + batch]
+        l = torch.stack([p['left'] for p in part]).to(dev)
+        r = torch.stack([p['right'] for p in part]).to(dev)
+        out = model(l, r, use_normals_for_stereo=True)
+        dpred = out[0].float()
+        dfull = dpred if dpred.shape[-1] == W else \
+            F.interpolate(dpred * (W / dpred.shape[-1]), size=(H, W), mode='bilinear', align_corners=False)
+        nrm_head.append(F.normalize(out[3].float(), dim=1, eps=1e-6).permute(0, 2, 3, 1).cpu().numpy())
+        dp4 = F.avg_pool2d(dfull, 4)
+        gd = torch.from_numpy(np.stack([p['disp'] for p in part]))[:, None].float().to(dev)
+        gv = ((gd > 0) & (gd < maxd - 0.5)).float()
+        gw4 = F.avg_pool2d(gv, 4)
+        gd4 = F.avg_pool2d(gd * gv, 4) / gw4.clamp(min=1e-6)
+        gw4 = (gw4 > 0.99).float()
+        for k in windows:
+            for src, d4, w4 in (('pred', dp4, torch.ones_like(dp4)), ('gt', gd4, gw4)):
+                n, ok = plane_normals(d4, w4, k, fx, fx, cx, cy)
+                nrm[f'{src}_k{k}'].append(n.cpu().numpy()); okm[f'{src}_k{k}'].append(ok.cpu().numpy())
+    res = {'head': metrics(angles(np.concatenate(nrm_head), items), items)}
+    for key in nrm:
+        res[key] = metrics(angles(np.concatenate(nrm[key]), items, np.concatenate(okm[key])), items)
+    if out_dir and n_img:
+        kk = 9 if 9 in windows else windows[len(windows) // 2]
+        nh, npk, ngk = np.concatenate(nrm_head), np.concatenate(nrm[f'pred_k{kk}']), np.concatenate(nrm[f'gt_k{kk}'])
+        okg = np.concatenate(okm[f'gt_k{kk}'])
+        for i in np.linspace(0, len(items) - 1, min(n_img, len(items))).astype(int):
+            gt = items[i]['normals'] * items[i]['normals_valid'][..., None]
+            tiles = [gt, nh[i], npk[i], ngk[i] * okg[i][..., None]]
+            img = np.concatenate([to_rgb(t) for t in tiles], 1)
+            img = cv2.resize(img, (img.shape[1] * 2, img.shape[0] * 2), interpolation=cv2.INTER_NEAREST)
+            cv2.imwrite(os.path.join(out_dir, f'{tag}_{i:03d}.png'), img)
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--ckpt', required=True)
+    ap.add_argument('--tg-root', default='/mnt/h/datasets/TartanGround')
+    ap.add_argument('--ta-eval-root', default=None, help='Standard: CONFIG tartan_eval_root des Tunings')
+    ap.add_argument('--n', type=int, default=128, help='Paare je Satz (Tuning: eval_pairs 128)')
+    ap.add_argument('--windows', default='5,9,15')
+    ap.add_argument('--batch', type=int, default=2)
+    ap.add_argument('--device', default='cuda')
+    ap.add_argument('--images', type=int, default=6, help='Vergleichsbilder je Satz')
+    ap.add_argument('--out', default='normals_disp')
+    a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
+
+    T = load_tuning()
+    dev = torch.device(a.device if a.device != 'cuda' or torch.cuda.is_available() else 'cpu')
+    T.DEVICE = dev
+    ck = torch.load(a.ckpt, map_location='cpu', weights_only=False)
+    T.V5.update(ck.get('v5_config') or {})
+    T.CONFIG.update(init_checkpoint=a.ckpt, tg_root=a.tg_root)
+    if a.ta_eval_root:
+        T.CONFIG['tartan_eval_root'] = a.ta_eval_root
+    model = T.build_model()
+    model.load_state_dict(ck['model_state_dict'])
+    model.stereo_head.feat_norm_eps = float(ck['v5_config']['feat_norm_eps'])
+    model.eval()
+    print(f"   Checkpoint Schritt {ck.get('global_step')}, Gerät {dev}")
+
+    windows = [int(x) for x in a.windows.split(',')]
+    ta = T.TartanAirDS(T.CONFIG['tartan_eval_root'], augment=False)
+    tg = T.TartanGroundDS(T.CONFIG['tg_root'], holdout=True, augment=False)
+    results = {}
+    for tag, ds, fx in (('TA', ta, T.CONFIG['tartan_fx']), ('TG', tg, getattr(tg, 'fx', None))):
+        if ds is None or len(ds) == 0:
+            print(f"   ⚠️ {tag}: keine Daten")
+            continue
+        items = T.eval_set(ds, a.n)
+        for it in items:
+            it['disp'] = np.asarray(it['disp']).reshape(T.CONFIG['img_height'], T.CONFIG['img_width'])
+        results[tag] = run_set(T, model, items, fx, windows, a.batch, dev, a.out, tag, a.images)
+
+    cols = ['coverage', 'mean_deg', 'median_deg', 'lt11', 'floor_deg', 'floor_lt11', 'wall_deg', 'wall_lt11',
+            'ceil_deg', 'near_deg', 'near_lt11']
+    for tag, res in results.items():
+        print(f"\n{tag}  (Winkel in °, Anteile in %)")
+        print(f"   {'Variante':<10}" + ''.join(f"{c:>11}" for c in cols))
+        for name, r in res.items():
+            print(f"   {name:<10}" + ''.join(f"{r.get(c, float('nan')):>11.1f}" for c in cols))
+    with open(os.path.join(a.out, 'normals_from_disp.json'), 'w') as f:
+        json.dump({'ckpt': a.ckpt, 'step': ck.get('global_step'), 'windows': windows, 'n': a.n,
+                   'results': results}, f, indent=1)
+    print(f"\n   → {os.path.join(a.out, 'normals_from_disp.json')}")
+
+
+if __name__ == '__main__':
+    main()
