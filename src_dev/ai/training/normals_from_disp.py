@@ -1,7 +1,14 @@
 """
 normals_from_disp.py — Normalen aus der Disparität statt aus dem monokularen Normalen-Kopf (Offline-Test)
 
-Version 1.2 (17.12.2026)          Environment: stereo_wsl (GPU oder --device cpu)
+Version 1.3 (17.12.2026)          Environment: stereo_wsl (GPU oder --device cpu)
+
+    1.3: Ausreißer der Bodenebene (TG v54 @38000: Median 0,5°, aber ≈ 10 % über 5°, einzelne bis 49°, GT selbst
+         einmal 110°). Je Ebene Gütemaße: Pixelzahl, kleinste Ausdehnung (Wurzel des kleineren Eigenwerts der
+         u/v-Kovarianz, s4-px – erkennt schmale Streifen auch schräg), Reststreuung (px). Ausgabe: die
+         schlechtesten Bilder mit diesen Werten, eine Tabelle „Gütegrenze → behaltene Bilder, Median/p90/max“ für
+         pred_segmask, und Bilder ground_<Satz>_<i>.png (Graubild; GT-Maske grün, Seg-Maske blau, beide
+         türkis; Winkel im Bild) für die --worst schlechtesten.
 
     1.2: Bodenebene je Bild (Zweck der Normalen laut Marco 17.12.2026: Neigung des Bodens für die Gangart,
          nicht Stufen). Eine Ebene d = a·u + b·v + c über alle Bodenpixel im Nahbereich (--ground-range, m),
@@ -131,9 +138,9 @@ def fit_ground(d4, m, fx, cx, cy, min_px=200):
     Ausreißer-Abwurf. Gibt die Einheitsnormale (Konvention wie GT: Boden ny > 0) oder None zurück."""
     h, w = d4.shape
     vv, uu = np.mgrid[0:h, 0:w]
+    if m.sum() < min_px:
+        return None, None
     u, v, d = (uu * 4 + 1.5)[m], (vv * 4 + 1.5)[m], d4[m].astype(np.float64)
-    if d.size < min_px:
-        return None
     keep = np.ones(d.size, bool)
     for _ in range(2):
         A = np.stack([u[keep], v[keep], np.ones(keep.sum())], 1)
@@ -142,19 +149,23 @@ def fit_ground(d4, m, fx, cx, cy, min_px=200):
         mad = 1.4826 * np.median(np.abs(r[keep])) + 1e-6
         keep = np.abs(r) < max(3 * mad, 0.5)
         if keep.sum() < min_px:
-            return None
+            return None, None
     a, b, c = sol
     n = np.array([a * fx, b * fx, a * cx + b * cy + c])
-    return n / (np.linalg.norm(n) + 1e-12)
+    uk, vk = (u[keep] - 1.5) / 4, (v[keep] - 1.5) / 4                   # [1.3] Gütemaße in s4-px
+    spread = float(np.sqrt(max(np.linalg.eigvalsh(np.cov(np.stack([uk, vk])))[0], 0.0)))
+    info = {'px': int(keep.sum()), 'spread': spread, 'rms': float(np.sqrt(np.mean(r[keep] ** 2)))}
+    return n / (np.linalg.norm(n) + 1e-12), info
 
 
-def ground_eval(items, head, seg, dp4, fx, fB, maxd, rng, W, H):
+def ground_eval(items, head, seg, dp4, fx, fB, maxd, rng, W, H, out_dir=None, tag='', n_worst=8):
     """[1.2] Bodenebene je Bild: Winkel zur GT-Ebene."""
     cx, cy = W / 2.0, H / 2.0
     dlo, dhi = fB / rng[1], fB / rng[0]
     uf = np.arange(W // 4) * 4 + 1.5
     ang = {'pred_gtmask': [], 'pred_segmask': [], 'head_mean': []}
     tilt, n_img, seg_px = [], 0, []
+    rows = []                                                           # [1.3] je Bild
     for i, p in enumerate(items):
         gd = p['disp']
         gv = (gd > 0) & (gd < maxd - 0.5)
@@ -163,22 +174,29 @@ def ground_eval(items, head, seg, dp4, fx, fB, maxd, rng, W, H):
         g4 = np.where(w4 > 0.99, g4 / np.maximum(w4, 1e-6), 0)
         floor = p['normals_valid'] & (p['normals'][..., 1] > 0.8)
         m_gt = floor & (g4 >= dlo) & (g4 <= dhi)
-        n_ref = fit_ground(g4, m_gt, fx, cx, cy)
+        n_ref, i_ref = fit_ground(g4, m_gt, fx, cx, cy)
         if n_ref is None:
             continue
+        row = {'i': i, 'gt': i_ref}
         n_img += 1
         tilt.append(np.degrees(np.arccos(np.clip(n_ref[1], -1, 1))))
         d = dp4[i]
         left_ok = (uf[None, :] - d >= 0) & (d > 0)
         for key, m in (('pred_gtmask', m_gt & left_ok),
                        ('pred_segmask', np.isin(seg[i], (0, 5)) & (d >= dlo) & (d <= dhi) & left_ok)):
-            n = fit_ground(d, m, fx, cx, cy)
+            n, inf = fit_ground(d, m, fx, cx, cy)
             if key == 'pred_segmask':
                 seg_px.append(int(m.sum()))
-            ang[key].append(np.nan if n is None else np.degrees(np.arccos(np.clip(n @ n_ref, -1, 1))))
+                row['seg'], row['m_seg'] = inf, m
+            a_ = np.nan if n is None else np.degrees(np.arccos(np.clip(n @ n_ref, -1, 1)))
+            ang[key].append(a_)
+            row[key] = a_
+        row['m_gt'] = m_gt
         hm = head[i][m_gt].mean(0)
         hm /= np.linalg.norm(hm) + 1e-12
         ang['head_mean'].append(np.degrees(np.arccos(np.clip(hm @ n_ref, -1, 1))))
+        row['tilt'] = tilt[-1]
+        rows.append(row)
     out = {'images_with_ground': n_img, 'images_total': len(items), 'range_m': list(rng)}
     if tilt:
         t = np.array(tilt)
@@ -193,7 +211,50 @@ def ground_eval(items, head, seg, dp4, fx, fB, maxd, rng, W, H):
         out[key] = r
     if seg_px:
         out['segmask_px_median'] = float(np.median(seg_px))
+    out.update(ground_outliers(rows, items, out_dir, tag, n_worst))     # [1.3]
     return out
+
+
+def ground_outliers(rows, items, out_dir, tag, n_worst):
+    """[1.3] Schlechteste Bilder, Gütegrenzen für pred_segmask, Bilder der Ausreißer."""
+    worst = sorted(rows, key=lambda r: -np.nan_to_num(r.get('pred_segmask', np.nan), nan=-1))[:n_worst]
+    lst = []
+    for r in worst:
+        g, sg = r['gt'], r.get('seg') or {}
+        lst.append({'i': r['i'], 'pred_segmask': r.get('pred_segmask'), 'pred_gtmask': r.get('pred_gtmask'),
+                    'tilt_gt': r['tilt'], 'gt_px': g['px'], 'gt_spread': g['spread'], 'gt_rms': g['rms'],
+                    'seg_px': sg.get('px'), 'seg_spread': sg.get('spread'), 'seg_rms': sg.get('rms')})
+    gates = []
+    ok = [r for r in rows if r.get('seg') is not None and np.isfinite(r.get('pred_segmask', np.nan))]
+    for min_px in (200, 500, 1000, 2000):
+        for min_sp in (0, 5, 10, 15):
+            for max_rms in (None, 1.0):
+                k = [r for r in ok if r['seg']['px'] >= min_px and r['seg']['spread'] >= min_sp
+                     and (max_rms is None or r['seg']['rms'] <= max_rms)]
+                a = np.array([r['pred_segmask'] for r in k])
+                g = {'min_px': min_px, 'min_spread': min_sp, 'max_rms': max_rms, 'kept': len(k),
+                     'kept_pct': float(len(k) / max(len(rows), 1) * 100)}
+                if a.size:
+                    g.update(median=float(np.median(a)), p90=float(np.percentile(a, 90)), max=float(a.max()),
+                             over5=int((a > 5).sum()))
+                gates.append(g)
+    if out_dir:
+        for r in worst:
+            it = items[r['i']]
+            gray = it['left'][0].numpy() * 0.226 + 0.449                # GRAY_MEAN/STD des Tunings
+            g4 = cv2.resize(np.clip(gray * 255, 0, 255).astype(np.uint8), (160, 120), interpolation=cv2.INTER_AREA)
+            img = cv2.cvtColor(g4, cv2.COLOR_GRAY2BGR).astype(np.float32)
+            mg, ms = r['m_gt'], r.get('m_seg', np.zeros_like(r['m_gt']))
+            col = np.zeros_like(img)
+            col[mg & ~ms] = (0, 200, 0)
+            col[ms & ~mg] = (220, 80, 0)
+            col[mg & ms] = (200, 200, 0)
+            img = np.where((mg | ms)[..., None], 0.5 * img + 0.5 * col, img).astype(np.uint8)
+            img = cv2.resize(img, (480, 360), interpolation=cv2.INTER_NEAREST)
+            txt = f"seg {r.get('pred_segmask', np.nan):.1f}  gtm {r.get('pred_gtmask', np.nan):.1f}  tilt {r['tilt']:.1f}"
+            cv2.putText(img, txt, (6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 1, cv2.LINE_AA)
+            cv2.imwrite(os.path.join(out_dir, f"ground_{tag}_{r['i']:03d}.png"), img)
+    return {'worst': lst, 'gates': gates}
 
 
 def to_rgb(n):
@@ -201,7 +262,8 @@ def to_rgb(n):
 
 
 @torch.no_grad()
-def run_set(T, model, items, fx, fB, windows, zmaxs, batch, dev, out_dir, tag, n_img, ground_range=(0.3, 2.5)):
+def run_set(T, model, items, fx, fB, windows, zmaxs, batch, dev, out_dir, tag, n_img, ground_range=(0.3, 2.5),
+            n_worst=8):
     H, W = T.CONFIG['img_height'], T.CONFIG['img_width']
     cx, cy = W / 2.0, H / 2.0
     maxd = T.CONFIG['max_disp_pixel']
@@ -251,7 +313,7 @@ def run_set(T, model, items, fx, fB, windows, zmaxs, batch, dev, out_dir, tag, n
     head = np.concatenate(nrm_head)
     res = {'head': metrics(angles(head, items), items)}
     res['ground'] = ground_eval(items, head, np.concatenate(seg_all), np.concatenate(dp4_all), fx, fB, maxd,
-                                ground_range, W, H)
+                                ground_range, W, H, out_dir, tag, n_worst)
     for key in nrm:
         res[key] = metrics(angles(np.concatenate(nrm[key]), items, np.concatenate(okm[key])), items)
     hyb = {}
@@ -288,6 +350,7 @@ def main():
     ap.add_argument('--windows', default='5,9,15')
     ap.add_argument('--zmax', default='1.5,3,5', help='Hybrid: Disparitäts-Normale bis zu dieser Entfernung (m)')
     ap.add_argument('--batch', type=int, default=2)
+    ap.add_argument('--worst', type=int, default=8, help='Bodenebene: so viele schlechteste Bilder (1.3)')
     ap.add_argument('--ground-range', default='0.3,2.5', help='Bodenebene: Entfernungsbereich in m (1.2)')
     ap.add_argument('--device', default='cuda')
     ap.add_argument('--images', type=int, default=6, help='Vergleichsbilder je Satz')
@@ -323,7 +386,7 @@ def main():
             it['disp'] = np.asarray(it['disp']).reshape(T.CONFIG['img_height'], T.CONFIG['img_width'])
         fB = fx * (T.CONFIG['tartan_baseline'] if tag == 'TA' else 0.25)
         results[tag] = run_set(T, model, items, fx, fB, windows, zmaxs, a.batch, dev, a.out, tag, a.images,
-                               tuple(float(x) for x in a.ground_range.split(',')))
+                               tuple(float(x) for x in a.ground_range.split(',')), a.worst)
 
     cols = ['coverage', 'disp_share', 'mean_deg', 'median_deg', 'lt11', 'floor_deg', 'floor_lt11', 'wall_deg', 'wall_lt11',
             'ceil_deg', 'near_deg', 'near_lt11']
@@ -346,6 +409,19 @@ def main():
             r = g[k]
             print(f"   {k:<14}{r['found']:>9}" + ''.join(f"{r.get(c, float('nan')):>{wd}.1f}" for c, wd in
                                                        (('median', 9), ('p90', 8), ('max', 8), ('lt2', 8), ('lt5', 8))))
+        print(f"   Schlechteste (pred_segmask): Bild, Winkel seg/gtmask, GT-Neigung | GT px/Ausdehnung/rms | Seg px/Ausdehnung/rms")
+        for w in g['worst']:
+            f = lambda x, p=1: 'nan' if x is None or not np.isfinite(x) else f"{x:.{p}f}"
+            print(f"     {w['i']:>4}  {f(w['pred_segmask']):>6} {f(w['pred_gtmask']):>6} {f(w['tilt_gt']):>6} | "
+                  f"{w['gt_px']:>5} {f(w['gt_spread']):>5} {f(w['gt_rms'], 2):>5} | "
+                  f"{w['seg_px'] if w['seg_px'] is not None else '-':>5} {f(w['seg_spread']):>5} {f(w['seg_rms'], 2):>5}")
+        print(f"   Gütegrenzen pred_segmask (von {g['images_with_ground']} Bildern):")
+        print(f"     {'min_px':>6} {'Ausd.':>5} {'rms≤':>5} {'behalten':>9} {'Median°':>8} {'p90°':>6} {'max°':>6} {'>5°':>4}")
+        for q in g['gates']:
+            if 'median' not in q:
+                continue
+            print(f"     {q['min_px']:>6} {q['min_spread']:>5} {str(q['max_rms'] or '-'):>5} "
+                  f"{q['kept']:>4} ({q['kept_pct']:>3.0f}%) {q['median']:>8.2f} {q['p90']:>6.1f} {q['max']:>6.1f} {q['over5']:>4}")
     with open(os.path.join(a.out, 'normals_from_disp.json'), 'w') as f:
         json.dump({'ckpt': a.ckpt, 'step': ck.get('global_step'), 'windows': windows, 'zmax': zmaxs, 'n': a.n,
                    'results': results}, f, indent=1)
