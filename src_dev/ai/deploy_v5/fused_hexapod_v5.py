@@ -1,7 +1,16 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.15 (15.12.2026)
+Version 1.16 (17.12.2026)
+    1.16: V5_CONFIG['normals_post_disp'] (Standard False): zweite Normalen-Stufe NACH dem Stereo
+          (NormalsDispRefine). Eingänge: Normalen der ersten Stufe, disp_s4, Neigung der Disparität aus festen
+          Rampen-Faltungen (Fenster 5 und 9 auf s4, wie normals_from_disp.py) und geo_stem-Merkmale; Ausgang =
+          erste Stufe + Korrektur (letzte Conv startet bei 0 → Start = bisheriges Verhalten). Die erste Stufe
+          speist weiter Stereo-Refiner; Seg und der Normalen-Ausgang bekommen die zweite. Disparität im Training
+          abgekoppelt (detach), damit der Normalen-Verlust das Stereo nicht verbiegt. Erste Stufe in
+          model.last_normals_pre (für einen Hilfsverlust im Tuning). Anlass: Normalen-Kopf ist monokular
+          (Wand 34–41°); aus der Disparität gerechnete Normalen sind am Boden/im Nahbereich besser
+          (Stand_und_Entscheidungen, 17.12.2026). Ziel: Bodenneigung für die Gangart.
     1.15: V5_CONFIG['hourglass_levels'] (Standard 1): zweite Hourglass-Ebene (s32), Compile-Test cv_combo8_c90.
     1.14: V5_CONFIG['normals_raw'] (Standard False): NormalsHead gibt den ungenormten Vektor aus, in Training
           und Export gleich; die Verbraucher im Netz (Stereo-Refiner, Seg) bekommen ihn ebenso. Die Länge hält
@@ -852,6 +861,39 @@ class NormalsHead(nn.Module):
         return F.normalize(coarse, p=2, dim=1, eps=1e-4)
 
 
+class NormalsDispRefine(nn.Module):
+    """[1.16] Zweite Normalen-Stufe nach dem Stereo. Feste Rampen-Faltungen liefern die Neigung der Disparität
+    (Σx·d / Σx² im Fenster, s4-px je s4-px) für k = 5 und 9; dazu d selbst. CoordConv, weil die Normale aus der
+    Neigung von der Bildlage abhängt (n ∝ (α·fx, β·fy, d − α·(u − cx) − β·(v − cy)))."""
+
+    def __init__(self, ch_geo=32, h=120, w=160, max_disp_s4=48.0, deploy=False, windows=(5, 9)):
+        super().__init__()
+        self.deploy = deploy
+        K = max(windows)
+        w_ = torch.zeros(2 * len(windows), 1, K, K)
+        for i, k in enumerate(windows):
+            x = torch.arange(k, dtype=torch.float32) - k // 2
+            ramp = x[None, :].expand(k, k) / (k * (x * x).sum())          # Σx·d / (k·Σx²) = Steigung je Pixel
+            o = (K - k) // 2
+            w_[2 * i, 0, o:o + k, o:o + k] = ramp                         # d/du
+            w_[2 * i + 1, 0, o:o + k, o:o + k] = ramp.t()                 # d/dv
+        self.register_buffer('ramps', w_, persistent=False)
+        self.pad = K // 2
+        self.d_scale = 1.0 / float(max_disp_s4)
+        cin = 3 + 1 + 2 * len(windows) + ch_geo
+        self.body = nn.Sequential(
+            CoordConv2d(cin, 64, h=h, w=w, deploy=deploy, kernel_size=3, padding=1), nn.ReLU(inplace=True),
+            nn.Conv2d(64, 32, 3, padding=1), nn.ReLU(inplace=True))
+        self.out = nn.Conv2d(32, 3, 3, padding=1)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, normals_pre, disp_s4, geo_feat):
+        g = F.conv2d(disp_s4, self.ramps, padding=self.pad)
+        x = torch.cat([normals_pre, disp_s4 * self.d_scale, g, geo_feat], dim=1)
+        return normals_pre + self.out(self.body(x))
+
+
 # ─────────────────────────────────────────────────────────────────────
 # SEG + YOLO HEADS
 # ─────────────────────────────────────────────────────────────────────
@@ -997,6 +1039,9 @@ class FusedHexapodModel(nn.Module):
         self.last_disp_s4 = None
         self.normals_head = NormalsHead(ch_s4, ch_s8, deploy=self.deploy_mode,
                                         raw=v5.get('normals_raw', False))   # [1.14]
+        self.normals_refine = NormalsDispRefine(max_disp_s4=2.0 * disp_steps, deploy=self.deploy_mode) \
+            if v5.get('normals_post_disp', False) else None                  # [1.16]
+        self.last_normals_pre = None
         self.seg_head     = LRASPPHead(ch_s4, ch_s16, config['num_seg_classes'], normals_ch=3)
         self.fpn_neck     = LightFPNNeck(ch_s8, ch_s16, ch_s32, fpn_ch=FPN_CH)
         self.geo_stem     = GeometryStem(in_ch=ch_s4, out_ch=32)
@@ -1025,6 +1070,10 @@ class FusedHexapodModel(nn.Module):
                 features_l[1], features_r[1], features_l[0], x_left,
                 normals_s4=normals_for_stereo,
                 geo_features_l=geo_feat_l, geo_features_r=geo_feat_r)
+            if self.normals_refine is not None:                                 # [1.16] nach dem Stereo
+                self.last_normals_pre = normals_s4
+                d_in = disp_s4 if self.deploy_mode else disp_s4.detach()
+                normals_s4 = self.normals_refine(normals_s4, d_in, geo_feat_l)
             if self.convex_up is not None:                                      # [1.8]
                 self.last_disp_s4 = disp_s4
                 disp_s4 = self.convex_up(disp_s4, features_l[0])                # Vollbild, Vollbild-px
@@ -1205,6 +1254,7 @@ class GeometryWrapper(nn.Module):
         self.normals_head = m.normals_head
         self.stereo_head = m.stereo_head
         self.convex_up = getattr(m, 'convex_up', None)                          # [1.8]
+        self.normals_refine = getattr(m, 'normals_refine', None)                # [1.16]
 
     def forward(self, f_s4_l, f_s8_l, f_s4_r, f_s8_r):
         geo_feat_l = self.geo_stem(f_s4_l)
@@ -1216,6 +1266,8 @@ class GeometryWrapper(nn.Module):
             f_s8_l, f_s8_r, f_s4_l, None,
             normals_s4=normals_s4,
             geo_features_l=geo_feat_l, geo_features_r=geo_feat_r)
+        if self.normals_refine is not None:                                     # [1.16] Ausgang = 2. Stufe
+            normals_s4 = self.normals_refine(normals_s4, disp_s4, geo_feat_l)
         if self.convex_up is not None:                                          # [1.8] 4. Ausgang disp_full
             return disp_s4, normals_s4, disp_s8, self.convex_up(disp_s4, f_s4_l)
         return disp_s4, normals_s4, disp_s8

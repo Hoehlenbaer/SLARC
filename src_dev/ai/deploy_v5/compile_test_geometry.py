@@ -1,7 +1,12 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.18 (15.12.2026)
+Version 1.19 (17.12.2026)
+    1.19: Normalen nach dem Stereo (fused_hexapod_v5 1.16 normals_post_disp, NormalsDispRefine) auf der Basis
+          cv_combo8_c90 (= Form von v54: normals_raw, Korrelationsvolumen 8 Gruppen, Hourglass 2 Ebenen,
+          convex_up_s4, 16 Bit cv_reduction.1; 2 Kontexte, 85,4 FPS):
+          nd_combo8_c90  + zweite Normalen-Stufe, Control 0,9
+          nd_combo8_c85  dasselbe mit Control 0,85 (falls der Resolver bei 0,9 hängt)
     1.18: cv_nraw_gwc8 lief mit Control 1,0 in den Timeout (Resolver, 1 h je Kontext), obwohl cv_nraw und
           cv_gwc8 einzeln kompilieren. Gleiche Netze mit weniger Druck auf die Steuerlast:
           cv_nraw_gwc8_c95, cv_nraw_gwc8_c90
@@ -187,6 +192,14 @@ VARIANTS = {
     'cv_combo8_c90':   dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.9, a16=True,
                             v5x={'convex_up_s4': True, 'normals_raw': True, 'gwc_groups': 8},
                             hg=dict(levels=2, dil16=(2, 4))),                                    # [1.17]
+    'nd_combo8_c90':   dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.9, a16=True,
+                            v5x={'convex_up_s4': True, 'normals_raw': True, 'gwc_groups': 8,
+                                 'normals_post_disp': True},
+                            hg=dict(levels=2, dil16=(2, 4))),                                    # [1.19]
+    'nd_combo8_c85':   dict(hourglass=True, impl='shiftconv', cx=True, ctrl=0.85, a16=True,
+                            v5x={'convex_up_s4': True, 'normals_raw': True, 'gwc_groups': 8,
+                                 'normals_post_disp': True},
+                            hg=dict(levels=2, dil16=(2, 4))),                                    # [1.19]
     'cv_d32_gwc4':     dict(hourglass=True, impl='shiftconv', cx=True, ctrl=1.0, a16=True,
                             v5x={'convex_up_s4': True, 'disp_steps': 32, 'gwc_groups': 4}),
 }
@@ -286,6 +299,8 @@ def export(args):
         if v.get('cx'):
             for p in model.convex_up.mask_head.parameters():                    # Zufall statt bilinear-Start
                 torch.nn.init.normal_(p, std=0.05)
+        if getattr(model, 'normals_refine', None) is not None:                 # [1.19] Null-Start würde entfernt
+            torch.nn.init.normal_(model.normals_refine.out.weight, std=0.05)
         if v['hourglass']:                       # Zufallswerte statt Null-Start, damit nichts wegoptimiert wird
             if v.get('hg'):                                                         # [1.4]
                 from cost_hourglass import CostHourglass
