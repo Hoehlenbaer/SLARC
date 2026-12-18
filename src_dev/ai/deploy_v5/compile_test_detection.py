@@ -1,7 +1,15 @@
 """
 compile_test_detection.py — Compile-Test Detection-HEF mit Zufallsgewichten (Seg-Decoder, Disparität für Seg)
 
-Version 1.1 (18.12.2026)
+Version 1.2 (18.12.2026)
+    1.2: Größte Variante in zwei Kontexten (Marco 18.12.2026: erst kompilieren, dann trainieren; Latenz hängt an
+         der Kontextzahl, nicht an der Rechenzeit im Kontext). Alle mit Decoder + disp_s4; Compiler Level 1 +
+         resources_param(Control/Compute 0,9) – mit Level max lief FPN 128 in den Allocator-Timeout (map::at):
+         x2_fpn128            FPN 128, Köpfe 128, Decoder 64
+         x2_fpn128_h192       FPN 128, Köpfe 192, Decoder 64
+         x2_f128_h192_d128    FPN 128, Köpfe 192, Decoder 128
+         x2_f128_h192_d128_a  dasselbe + ASPP auf s16 (fused_hexapod_v5 1.19)
+         Pro Variante 'level' und 'alls_extra' (Zeilen ans Ende des .alls).
     1.1: Breitere Detection auf Basis seg_dec64_disp (1 Kontext, Control/Compute 92/40 %), fused_hexapod_v5 1.18:
          dw_fpn96        FPN 96 statt 64 Kanäle
          dw_fpn128       FPN 128
@@ -47,6 +55,8 @@ DET_INPUTS = {'f_s4_l': (1, 64, 120, 160), 'f_s8_l': (1, 128, 60, 80), 'f_s16_l'
               'f_s32_l': (1, 256, 15, 20), 'normals_s4': (1, 3, 120, 160)}
 DET_OUTPUTS = ['seg'] + [f'yolo_s{s}_{t}' for s in (8, 16, 32) for t in ('reg', 'obj', 'cls')]
 
+X2 = dict(level='1', alls_extra=['resources_param(max_control_utilization=0.9, max_compute_utilization=0.9)'])
+
 VARIANTS = {
     'det_ref':        dict(v5x={}),
     'seg_dec64':      dict(v5x={'seg_decoder': 64}),
@@ -57,6 +67,14 @@ VARIANTS = {
     'dw_fpn128':      dict(v5x={'seg_decoder': 64, 'seg_disp_input': True, 'fpn_ch': 128}),
     'dw_head192':     dict(v5x={'seg_decoder': 64, 'seg_disp_input': True, 'yolo_width': 192}),
     'dw_fpn128_h192': dict(v5x={'seg_decoder': 64, 'seg_disp_input': True, 'fpn_ch': 128, 'yolo_width': 192}),
+    # [1.2] zwei Kontexte erlaubt, Level 1 + resources_param 0,9
+    'x2_fpn128':           dict(v5x={'seg_decoder': 64, 'seg_disp_input': True, 'fpn_ch': 128}, **X2),
+    'x2_fpn128_h192':      dict(v5x={'seg_decoder': 64, 'seg_disp_input': True, 'fpn_ch': 128, 'yolo_width': 192},
+                                **X2),
+    'x2_f128_h192_d128':   dict(v5x={'seg_decoder': 128, 'seg_disp_input': True, 'fpn_ch': 128, 'yolo_width': 192},
+                                **X2),
+    'x2_f128_h192_d128_a': dict(v5x={'seg_decoder': 128, 'seg_disp_input': True, 'fpn_ch': 128, 'yolo_width': 192,
+                                     'seg_aspp': True}, **X2),
 }
 
 
@@ -78,6 +96,8 @@ def export(args):
         sh = model.seg_head
         if getattr(sh, 'decoder', None) is not None:                       # Null-Start würde entfernt
             torch.nn.init.normal_(sh.decoder_out.weight, std=0.05)
+        if getattr(sh, 'aspp', None) is not None:                          # [1.2]
+            torch.nn.init.normal_(sh.aspp_proj.weight, std=0.05)
         s1.quiet(s1.fh.fold_repconv, model)
         s1.quiet(s1.fh.enable_deploy_flags, model)
         model.eval()
@@ -139,7 +159,12 @@ def compile_all(args):
                         if o in ins and o not in har_inputs:
                             har_inputs[o] = lname
             alls = os.path.join(d, 'detection_script.alls')
-            s3.write_alls(alls, 'detection', hn, har_inputs, args.opt, args.n_calib, args.compiler_level)
+            v = VARIANTS[name]
+            level = args.compiler_level or v.get('level')                            # [1.2]
+            s3.write_alls(alls, 'detection', hn, har_inputs, args.opt, args.n_calib, level)
+            if v.get('alls_extra'):
+                with open(alls, 'a') as f:
+                    f.write('\n'.join(v['alls_extra']) + '\n')
             calib = {}
             for onnx_name, layer in har_inputs.items():
                 n, c, h, w = ins[onnx_name]
