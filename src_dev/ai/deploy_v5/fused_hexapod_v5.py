@@ -1,7 +1,10 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.18 (18.12.2026)
+Version 1.19 (18.12.2026)
+    1.19: V5_CONFIG['seg_aspp'] (Standard False): kleines ASPP auf s16 im Seg-Kopf – zwei dilatierte 3×3 (Rate 2
+          und 4, je 128 Kanäle) neben dem einen globalen Pooling-Zweig des LRASPP, 1×1-Projektion (Null-Start)
+          auf den 128-Kanal-Kontext addiert. Für die Compile-Tests „größte Variante in zwei Kontexten“.
     1.18: V5_CONFIG['fpn_ch'] (Standard FPN_CH = 64) und V5_CONFIG['yolo_width'] (Standard 128): Breite von FPN und
           entkoppelten YOLO-Köpfen. Anlass: Detection-HEF bei Control ≈ 90 %, Compute ≈ 35–40 % – Breite kostet
           vor allem Compute, neue Schichten Control. AP50 seit 48k flach bei ≈ 38.
@@ -908,8 +911,17 @@ class NormalsDispRefine(nn.Module):
 # SEG + YOLO HEADS
 # ─────────────────────────────────────────────────────────────────────
 class LRASPPHead(nn.Module):
-    def __init__(self, low_ch, high_ch, num_classes, normals_ch=3, decoder=0, disp_input=False, max_disp_s4=48.0):
+    def __init__(self, low_ch, high_ch, num_classes, normals_ch=3, decoder=0, disp_input=False, max_disp_s4=48.0,
+                 aspp=False):
         super().__init__()
+        self.aspp = None
+        if aspp:                                                                # [1.19]
+            self.aspp = nn.ModuleList([nn.Sequential(
+                nn.Conv2d(high_ch, 128, 3, padding=r, dilation=r, bias=False), nn.BatchNorm2d(128),
+                nn.ReLU(inplace=True)) for r in (2, 4)])
+            self.aspp_proj = nn.Conv2d(256, 128, 1)
+            nn.init.zeros_(self.aspp_proj.weight)
+            nn.init.zeros_(self.aspp_proj.bias)
         self.disp_input = bool(disp_input) and decoder > 0                  # [1.17]
         self.decoder = None
         if decoder > 0:
@@ -938,6 +950,8 @@ class LRASPPHead(nn.Module):
 
     def forward(self, x_low, x_high, normals_s4=None, disp_s4=None):
         out    = self.cbr_high(x_high) * self.scale_high(x_high)
+        if self.aspp is not None:                                               # [1.19]
+            out = out + self.aspp_proj(torch.cat([b(x_high) for b in self.aspp], 1))
         out    = F.interpolate(out, scale_factor=4.0, mode='nearest', align_corners=None)
         norm   = normals_s4 if normals_s4 is not None else \
             torch.zeros(x_low.size(0), 3, x_low.size(2), x_low.size(3), device=x_low.device)
@@ -1077,7 +1091,8 @@ class FusedHexapodModel(nn.Module):
         self.seg_head     = LRASPPHead(ch_s4, ch_s16, config['num_seg_classes'], normals_ch=3,
                                        decoder=int(v5.get('seg_decoder', 0) or 0),               # [1.17]
                                        disp_input=bool(v5.get('seg_disp_input', False)),
-                                       max_disp_s4=2.0 * disp_steps)
+                                       max_disp_s4=2.0 * disp_steps,
+                                       aspp=bool(v5.get('seg_aspp', False)))                     # [1.19]
         fpn_ch = int(v5.get('fpn_ch') or FPN_CH)                                # [1.18]
         self.fpn_neck     = LightFPNNeck(ch_s8, ch_s16, ch_s32, fpn_ch=fpn_ch)
         self.geo_stem     = GeometryStem(in_ch=ch_s4, out_ch=32)

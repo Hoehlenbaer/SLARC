@@ -1,7 +1,8 @@
 """
 step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
 
-Version 1.16 (18.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+Version 1.17 (18.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+    1.17: seg_aspp aus dem Checkpoint (fused_hexapod_v5 1.19).
     1.16: fpn_ch und yolo_width aus dem Checkpoint (fused_hexapod_v5 1.18).
     1.15: seg_decoder und seg_disp_input aus dem Checkpoint (fused_hexapod_v5 1.17); mit seg_disp_input bekommt
           die Detection den Eingang disp_s4 (1×1×120×160). Achtung: Pipeline (hef_layout, Benchmark) und step3
@@ -133,7 +134,7 @@ def has_hourglass(sd):
 V5_FROM_CKPT = ('conf_gate', 'feat_norm_eps', 'convex_up', 'convex_up_s4', 'refine_bilinear',   # [1.6] [1.7] [1.10]
                 'backbone', 'disp_steps', 'gwc_groups', 'normals_raw', 'hourglass_levels',    # [1.11] [1.12] [1.13]
                 'normals_post_disp', 'seg_decoder', 'seg_disp_input',                         # [1.14] [1.15]
-                'fpn_ch', 'yolo_width')                                                       # [1.16]
+                'fpn_ch', 'yolo_width', 'seg_aspp')                                           # [1.16] [1.17]
 
 
 def v5_extra_of(path):
