@@ -1,7 +1,10 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.17 (18.12.2026)
+Version 1.18 (18.12.2026)
+    1.18: V5_CONFIG['fpn_ch'] (Standard FPN_CH = 64) und V5_CONFIG['yolo_width'] (Standard 128): Breite von FPN und
+          entkoppelten YOLO-Köpfen. Anlass: Detection-HEF bei Control ≈ 90 %, Compute ≈ 35–40 % – Breite kostet
+          vor allem Compute, neue Schichten Control. AP50 seit 48k flach bei ≈ 38.
     1.17: Seg-Decoder auf s4 (V5_CONFIG['seg_decoder'] = Breite, 0 = aus) und Disparität als Seg-Eingang
           (V5_CONFIG['seg_disp_input']). Der LRASPP-Kopf rechnet auf s4 nur 1×1-Faltungen (keine Nichtlinearität
           auf der feinen Auflösung); STEP-IoU 0,5 % TA / 17 % TG (v54 @50000). Decoder: Concat aus s4-Merkmalen,
@@ -983,11 +986,11 @@ class DecoupledHead(nn.Module):
 
 
 class YOLOHead(nn.Module):
-    def __init__(self, fpn_ch=FPN_CH, num_classes=41, deploy=False):
+    def __init__(self, fpn_ch=FPN_CH, num_classes=41, deploy=False, width=128):
         super().__init__()
-        self.head_s8  = DecoupledHead(fpn_ch, num_classes, h=60, w=80,  deploy=deploy, width=128)
-        self.head_s16 = DecoupledHead(fpn_ch, num_classes, h=30, w=40,  deploy=deploy, width=128)
-        self.head_s32 = DecoupledHead(fpn_ch, num_classes, h=15, w=20,  deploy=deploy, width=128)
+        self.head_s8  = DecoupledHead(fpn_ch, num_classes, h=60, w=80,  deploy=deploy, width=width)
+        self.head_s16 = DecoupledHead(fpn_ch, num_classes, h=30, w=40,  deploy=deploy, width=width)
+        self.head_s32 = DecoupledHead(fpn_ch, num_classes, h=15, w=20,  deploy=deploy, width=width)
     def forward(self, x_s8, x_s16, x_s32):
         return [self.head_s8(x_s8), self.head_s16(x_s16), self.head_s32(x_s32)]
 
@@ -1075,10 +1078,11 @@ class FusedHexapodModel(nn.Module):
                                        decoder=int(v5.get('seg_decoder', 0) or 0),               # [1.17]
                                        disp_input=bool(v5.get('seg_disp_input', False)),
                                        max_disp_s4=2.0 * disp_steps)
-        self.fpn_neck     = LightFPNNeck(ch_s8, ch_s16, ch_s32, fpn_ch=FPN_CH)
+        fpn_ch = int(v5.get('fpn_ch') or FPN_CH)                                # [1.18]
+        self.fpn_neck     = LightFPNNeck(ch_s8, ch_s16, ch_s32, fpn_ch=fpn_ch)
         self.geo_stem     = GeometryStem(in_ch=ch_s4, out_ch=32)
-        self.yolo_head    = YOLOHead(fpn_ch=FPN_CH, num_classes=config['num_det_classes'],
-                                     deploy=self.deploy_mode)
+        self.yolo_head    = YOLOHead(fpn_ch=fpn_ch, num_classes=config['num_det_classes'],
+                                     deploy=self.deploy_mode, width=int(v5.get('yolo_width') or 128))
 
         print(f'  Backbone channels (post-align): s4={ch_s4}, s8={ch_s8}, s16={ch_s16}, s32={ch_s32}')
         print(f'  Total params: {sum(p.numel() for p in self.parameters()):,}')

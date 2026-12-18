@@ -1,7 +1,12 @@
 """
 compile_test_detection.py — Compile-Test Detection-HEF mit Zufallsgewichten (Seg-Decoder, Disparität für Seg)
 
-Version 1.0 (18.12.2026)
+Version 1.1 (18.12.2026)
+    1.1: Breitere Detection auf Basis seg_dec64_disp (1 Kontext, Control/Compute 92/40 %), fused_hexapod_v5 1.18:
+         dw_fpn96        FPN 96 statt 64 Kanäle
+         dw_fpn128       FPN 128
+         dw_head192      YOLO-Köpfe 192 statt 128
+         dw_fpn128_h192  FPN 128 + Köpfe 192
 
 Frage (Marco, 18.12.2026): Passt ein Seg-Decoder auf s4 (fused_hexapod_v5 1.17) mit Disparität als Eingang in die
 Detection-HEF, und was kostet er? Stand v53cu: Detection 1 Kontext, Control/Compute 91/42 %, 8,7 ms in der
@@ -47,6 +52,11 @@ VARIANTS = {
     'seg_dec64':      dict(v5x={'seg_decoder': 64}),
     'seg_dec64_disp': dict(v5x={'seg_decoder': 64, 'seg_disp_input': True}),
     'seg_dec32_disp': dict(v5x={'seg_decoder': 32, 'seg_disp_input': True}),
+    # [1.1] Breite statt Tiefe, Basis seg_dec64_disp
+    'dw_fpn96':       dict(v5x={'seg_decoder': 64, 'seg_disp_input': True, 'fpn_ch': 96}),
+    'dw_fpn128':      dict(v5x={'seg_decoder': 64, 'seg_disp_input': True, 'fpn_ch': 128}),
+    'dw_head192':     dict(v5x={'seg_decoder': 64, 'seg_disp_input': True, 'yolo_width': 192}),
+    'dw_fpn128_h192': dict(v5x={'seg_decoder': 64, 'seg_disp_input': True, 'fpn_ch': 128, 'yolo_width': 192}),
 }
 
 
