@@ -1,7 +1,11 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.19 (17.12.2026)
+Version 1.20 (18.12.2026)
+    1.20: Kontexte aus dem Log jetzt aus den Zeilen „Compiling kernels of …_context_N“ (wirklich gebaute
+          Kontexte). Vorher zählte die letzte Zeile „valid partition to N contexts“ – der DFC probiert nach
+          der Lösung noch Aufteilungen bei 90/80/70/60 % Auslastung und meldet dabei 2 Kontexte, die nicht
+          gebaut werden (seg_dec64_disp 18.12.2026: Log 2, parse-hef 1).
     1.19: Normalen nach dem Stereo (fused_hexapod_v5 1.16 normals_post_disp, NormalsDispRefine) auf der Basis
           cv_combo8_c90 (= Form von v54: normals_raw, Korrelationsvolumen 8 Gruppen, Hourglass 2 Ebenen,
           convex_up_s4, 16 Bit cv_reduction.1; 2 Kontexte, 85,4 FPS):
@@ -349,6 +353,9 @@ class LogCapture(logging.Handler):
 
 
 def contexts_from_log(text):
+    built = [int(x) for x in re.findall(r'Compiling kernels of \S*?_context_(\d+)', text)]   # [1.20]
+    if built:
+        return max(built) + 1
     m = re.findall(r'(\d+)\s+contexts?', text, flags=re.I)
     if m:
         return int(m[-1])
