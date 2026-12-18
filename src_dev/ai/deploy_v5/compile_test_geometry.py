@@ -1,7 +1,9 @@
 """
 compile_test_geometry.py — Was kostet eine Änderung am Stereo-Head auf dem Hailo? (vor jedem Training)
 
-Version 1.20 (18.12.2026)
+Version 1.21 (18.12.2026)
+    1.21: Bei gescheitertem Lauf (keine gebauten Kontexte, Zeile „FEHLER:“) keine Kontextzahl mehr raten –
+          vorher fing die Ersatzregel beliebige Zahlen vor „contexts“ (dw_fpn128: „82“).
     1.20: Kontexte aus dem Log jetzt aus den Zeilen „Compiling kernels of …_context_N“ (wirklich gebaute
           Kontexte). Vorher zählte die letzte Zeile „valid partition to N contexts“ – der DFC probiert nach
           der Lösung noch Aufteilungen bei 90/80/70/60 % Auslastung und meldet dabei 2 Kontexte, die nicht
@@ -356,6 +358,8 @@ def contexts_from_log(text):
     built = [int(x) for x in re.findall(r'Compiling kernels of \S*?_context_(\d+)', text)]   # [1.20]
     if built:
         return max(built) + 1
+    if 'FEHLER:' in text or 'Compilation failed' in text:                     # [1.21]
+        return None
     m = re.findall(r'(\d+)\s+contexts?', text, flags=re.I)
     if m:
         return int(m[-1])
