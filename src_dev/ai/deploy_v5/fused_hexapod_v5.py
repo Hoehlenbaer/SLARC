@@ -1,7 +1,14 @@
 """
 fused_hexapod_v5.py — Modelldefinition FusedHexapodModel V5.x für Export und Deploy
 
-Version 1.16 (17.12.2026)
+Version 1.17 (18.12.2026)
+    1.17: Seg-Decoder auf s4 (V5_CONFIG['seg_decoder'] = Breite, 0 = aus) und Disparität als Seg-Eingang
+          (V5_CONFIG['seg_disp_input']). Der LRASPP-Kopf rechnet auf s4 nur 1×1-Faltungen (keine Nichtlinearität
+          auf der feinen Auflösung); STEP-IoU 0,5 % TA / 17 % TG (v54 @50000). Decoder: Concat aus s4-Merkmalen,
+          hochskaliertem s16-Kontext, Normalen und (optional) disp_s4/max_disp + Neigung der Disparität (feste
+          Rampen-Faltungen k = 5) → 1×1 → 2 × (3×3 BN ReLU) → 1×1 auf die Klassen, addiert zur bisherigen Summe;
+          letzte Conv startet bei 0 (Start ab v54 = bisheriges Verhalten). Disparität im Training abgekoppelt.
+          Detection-HEF bekommt dann den Eingang disp_s4 (1×120×160, s4-px) aus der Geometry.
     1.16: V5_CONFIG['normals_post_disp'] (Standard False): zweite Normalen-Stufe NACH dem Stereo
           (NormalsDispRefine). Eingänge: Normalen der ersten Stufe, disp_s4, Neigung der Disparität aus festen
           Rampen-Faltungen (Fenster 5 und 9 auf s4, wie normals_from_disp.py) und geo_stem-Merkmale; Ausgang =
@@ -898,8 +905,24 @@ class NormalsDispRefine(nn.Module):
 # SEG + YOLO HEADS
 # ─────────────────────────────────────────────────────────────────────
 class LRASPPHead(nn.Module):
-    def __init__(self, low_ch, high_ch, num_classes, normals_ch=3):
+    def __init__(self, low_ch, high_ch, num_classes, normals_ch=3, decoder=0, disp_input=False, max_disp_s4=48.0):
         super().__init__()
+        self.disp_input = bool(disp_input) and decoder > 0                  # [1.17]
+        self.decoder = None
+        if decoder > 0:
+            k = 5
+            x = torch.arange(k, dtype=torch.float32) - k // 2
+            ramp = x[None, :].expand(k, k) / (k * (x * x).sum())          # Steigung je s4-Pixel
+            self.register_buffer('disp_ramps', torch.stack([ramp, ramp.t()])[:, None], persistent=False)
+            self.d_scale = 1.0 / float(max_disp_s4)
+            cin = low_ch + 128 + normals_ch + (3 if self.disp_input else 0)
+            self.decoder = nn.Sequential(
+                nn.Conv2d(cin, decoder, 1, bias=False), nn.BatchNorm2d(decoder), nn.ReLU(inplace=True),
+                nn.Conv2d(decoder, decoder, 3, padding=1, bias=False), nn.BatchNorm2d(decoder), nn.ReLU(inplace=True),
+                nn.Conv2d(decoder, decoder, 3, padding=1, bias=False), nn.BatchNorm2d(decoder), nn.ReLU(inplace=True))
+            self.decoder_out = nn.Conv2d(decoder, num_classes, 1)
+            nn.init.zeros_(self.decoder_out.weight)
+            nn.init.zeros_(self.decoder_out.bias)
         self.cbr_high    = nn.Sequential(nn.Conv2d(high_ch, 128, 1, bias=False), nn.BatchNorm2d(128), nn.ReLU(inplace=True))
         self.scale_high  = nn.Sequential(LearnablePool(high_ch, kernel_size=(30,40)),
                                           nn.Conv2d(high_ch, 128, 1, bias=False), nn.Sigmoid())
@@ -910,7 +933,7 @@ class LRASPPHead(nn.Module):
         self.mid_norm_conv  = nn.Conv2d(normals_ch, num_classes, 3, padding=2, dilation=2)
         self.use_mid = True
 
-    def forward(self, x_low, x_high, normals_s4=None):
+    def forward(self, x_low, x_high, normals_s4=None, disp_s4=None):
         out    = self.cbr_high(x_high) * self.scale_high(x_high)
         out    = F.interpolate(out, scale_factor=4.0, mode='nearest', align_corners=None)
         norm   = normals_s4 if normals_s4 is not None else \
@@ -920,6 +943,12 @@ class LRASPPHead(nn.Module):
             norm_mid = normals_s4 if normals_s4 is not None else \
                 torch.zeros(out.size(0), 3, out.size(2), out.size(3), device=out.device)
             result = result + self.mid_feat_conv(out) + self.mid_norm_conv(norm_mid)
+        if self.decoder is not None:                                            # [1.17]
+            parts = [x_low, out, norm]
+            if self.disp_input:
+                d = disp_s4 if disp_s4 is not None else torch.zeros_like(x_low[:, :1])
+                parts += [d * self.d_scale, F.conv2d(d, self.disp_ramps, padding=2)]
+            result = result + self.decoder_out(self.decoder(torch.cat(parts, 1)))
         return result
 
 
@@ -1042,7 +1071,10 @@ class FusedHexapodModel(nn.Module):
         self.normals_refine = NormalsDispRefine(max_disp_s4=2.0 * disp_steps, deploy=self.deploy_mode) \
             if v5.get('normals_post_disp', False) else None                  # [1.16]
         self.last_normals_pre = None
-        self.seg_head     = LRASPPHead(ch_s4, ch_s16, config['num_seg_classes'], normals_ch=3)
+        self.seg_head     = LRASPPHead(ch_s4, ch_s16, config['num_seg_classes'], normals_ch=3,
+                                       decoder=int(v5.get('seg_decoder', 0) or 0),               # [1.17]
+                                       disp_input=bool(v5.get('seg_disp_input', False)),
+                                       max_disp_s4=2.0 * disp_steps)
         self.fpn_neck     = LightFPNNeck(ch_s8, ch_s16, ch_s32, fpn_ch=FPN_CH)
         self.geo_stem     = GeometryStem(in_ch=ch_s4, out_ch=32)
         self.yolo_head    = YOLOHead(fpn_ch=FPN_CH, num_classes=config['num_det_classes'],
@@ -1082,7 +1114,11 @@ class FusedHexapodModel(nn.Module):
 
         normals_for_others = normals_s4 if self.deploy_mode else \
             (normals_s4.detach() if use_normals_for_stereo else None)
-        seg = self.seg_head(features_l[0], features_l[2], normals_s4=normals_for_others)
+        d_seg = None                                                            # [1.17]
+        if self.seg_head.disp_input and disp_s4 is not None:
+            d_seg = self.last_disp_s4 if self.convex_up is not None else disp_s4
+            d_seg = d_seg if self.deploy_mode else d_seg.detach()
+        seg = self.seg_head(features_l[0], features_l[2], normals_s4=normals_for_others, disp_s4=d_seg)
 
         f_s32_sppf = self.sppf(features_l[3])
         fpn_s8, fpn_s16, fpn_s32 = self.fpn_neck(features_l[1], features_l[2], f_s32_sppf)
@@ -1289,8 +1325,8 @@ class DetectionWrapper(nn.Module):
         reg_feat = h.reg_convs(x)
         return h.reg_pred(reg_feat), h.obj_pred(reg_feat), h.cls_pred(cls_feat)
 
-    def forward(self, f_s4_l, f_s8_l, f_s16_l, f_s32_l, normals_s4):
-        seg = self.seg_head(f_s4_l, f_s16_l, normals_s4=normals_s4)
+    def forward(self, f_s4_l, f_s8_l, f_s16_l, f_s32_l, normals_s4, disp_s4=None):
+        seg = self.seg_head(f_s4_l, f_s16_l, normals_s4=normals_s4, disp_s4=disp_s4)   # [1.17]
         f_s32_sppf = self.sppf(f_s32_l)
         fpn_s8, fpn_s16, fpn_s32 = self.fpn_neck(f_s8_l, f_s16_l, f_s32_sppf)
         if self.split:
