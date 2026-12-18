@@ -1,7 +1,12 @@
 """
 compile_test_detection.py — Compile-Test Detection-HEF mit Zufallsgewichten (Seg-Decoder, Disparität für Seg)
 
-Version 1.2 (18.12.2026)
+Version 1.3 (18.12.2026)
+    1.3: --resources U überschreibt die resources_param-Zeile der x2-Varianten (max_control/max_compute = U),
+         --single-context erzwingt einen Kontext (context_switch_param(mode=disabled)). Anlass: x2_fpn128 mit
+         Level 1 + 0,9 → map::at in der Partitionssuche (eine 1-Kontext-Lösung war gültig, der DFC wählte 2).
+         Die Ausgabe landet je Einstellung in einem eigenen Unterordner (<variante>_r070, _1ctx), damit nichts
+         überschrieben wird.
     1.2: Größte Variante in zwei Kontexten (Marco 18.12.2026: erst kompilieren, dann trainieren; Latenz hängt an
          der Kontextzahl, nicht an der Rechenzeit im Kontext). Alle mit Decoder + disp_s4; Compiler Level 1 +
          resources_param(Control/Compute 0,9) – mit Level max lief FPN 128 in den Allocator-Timeout (map::at):
@@ -129,12 +134,15 @@ def compile_all(args):
     rng = np.random.default_rng(args.seed)
     rows = []
     for name in args.variants:
-        d = os.path.join(args.out, name)
-        src = os.path.join(d, 'detection_simplified.onnx')
+        src = os.path.join(args.out, name, 'detection_simplified.onnx')
+        tag = (f"_r{int(round(args.resources * 100)):03d}" if args.resources is not None else '') + \
+              ('_1ctx' if args.single_context else '')                               # [1.3]
+        d = os.path.join(args.out, name + tag)
+        os.makedirs(d, exist_ok=True)
         if not os.path.exists(src):
             print(f"   {name}: {src} fehlt – erst Teil 1")
             continue
-        print("\n" + "=" * 70 + f"\n{name}\n" + "=" * 70)
+        print("\n" + "=" * 70 + f"\n{name}{tag}\n" + "=" * 70)
         ins, outs = io_of(VARIANTS[name])
         cap = LogCapture()
         cap.setFormatter(logging.Formatter('%(name)s %(levelname)s %(message)s'))
@@ -162,9 +170,21 @@ def compile_all(args):
             v = VARIANTS[name]
             level = args.compiler_level or v.get('level')                            # [1.2]
             s3.write_alls(alls, 'detection', hn, har_inputs, args.opt, args.n_calib, level)
-            if v.get('alls_extra'):
+            extra = list(v.get('alls_extra') or [])
+            if args.resources is not None:                                           # [1.3]
+                extra = [e for e in extra if not e.startswith('resources_param')]
+                extra.append(f"resources_param(max_control_utilization={args.resources}, "
+                             f"max_compute_utilization={args.resources})")
+            if args.single_context:
+                with open(alls) as f:
+                    txt = f.read().replace('context_switch_param(mode=enabled)', 'context_switch_param(mode=disabled)')
+                if 'context_switch_param(mode=disabled)' not in txt:
+                    txt += 'context_switch_param(mode=disabled)\n'
+                with open(alls, 'w') as f:
+                    f.write(txt)
+            if extra:
                 with open(alls, 'a') as f:
-                    f.write('\n'.join(v['alls_extra']) + '\n')
+                    f.write('\n'.join(extra) + '\n')
             calib = {}
             for onnx_name, layer in har_inputs.items():
                 n, c, h, w = ins[onnx_name]
@@ -200,7 +220,7 @@ def compile_all(args):
         with open(os.path.join(d, 'compile.log'), 'w') as f:
             f.write(log)
         ctx = contexts_from_log(log)
-        row = {'variant': name, 'ok': ok, 'contexts': ctx, 'minutes': round((time.time() - t0) / 60, 1),
+        row = {'variant': name + tag, 'ok': ok, 'contexts': ctx, 'minutes': round((time.time() - t0) / 60, 1),
                'hef_kb': round(os.path.getsize(hef) / 1024) if hef else None}
         rows.append(row)
         print(f"   → {'✅' if ok else '❌'} Kontexte {ctx if ctx is not None else '? (siehe compile.log)'}, "
@@ -221,6 +241,8 @@ def main():
     ap.add_argument('--compiler-level', default=None, choices=['0', '1', '2', 'max'])
     ap.add_argument('--n-calib', type=int, default=64)
     ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--resources', type=float, help='[1.3] resources_param max_control/max_compute, z. B. 0.7')
+    ap.add_argument('--single-context', action='store_true', help='[1.3] einen Kontext erzwingen')
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     export(args) if args.step == 'export' else compile_all(args)
