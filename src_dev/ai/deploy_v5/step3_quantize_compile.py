@@ -1,7 +1,10 @@
 """
 step3_quantize_compile.py — Schritt 3: ONNX → HAR → Quantisierung → HEF (Hailo-8)
 
-Version 1.12 (14.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
+Version 1.13 (18.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
+    1.13: input_map(strict=False): HAR-Eingänge, die hef_layout nicht kennt (z. B. input_layer6 bei zusätzlichem
+          Eingang disp_s4), nur melden statt KeyError. Der DFC nummeriert die Eingänge je nach Graph anders
+          (seg_dec32_disp: normals_s4 → input_layer6).
 
 Ersetzt quantizer_split_v5-1.py. Unterschiede, mit Grund:
     - Kalibrierdaten für Geometry/Detection rechnet die FP32-ONNX-Kette aus Schritt 1 (onnxruntime),
@@ -190,13 +193,13 @@ def input_map(runner, part, strict=True):
     if part in ONNX_INPUTS:
         table = hl.GEOMETRY_INPUTS if part == 'geometry' else hl.DETECTION_INPUTS
         for onnx_name, har_name in m.items():
-            if onnx_name in ONNX_INPUTS[part] and table[hl.short(har_name)] != ONNX_INPUTS[part][onnx_name]:
+            if onnx_name in ONNX_INPUTS[part] and table.get(hl.short(har_name)) != ONNX_INPUTS[part][onnx_name]:
                 if not strict:
-                    print(f"   ⚠️ {part}: {har_name} = {onnx_name} (hef_layout erwartet {table[hl.short(har_name)]}) – "
+                    print(f"   ⚠️ {part}: {har_name} = {onnx_name} (hef_layout erwartet {table.get(hl.short(har_name))}) – "
                           f"nur Compile-Test, HEF nicht für die Pipeline")
                     continue
                 sys.exit(f"{part}: {har_name} = {onnx_name}, hef_layout erwartet "
-                         f"{table[hl.short(har_name)]} – Zuordnung prüfen, bevor kalibriert wird")
+                         f"{table.get(hl.short(har_name))} – Zuordnung prüfen, bevor kalibriert wird")
     return {w: m[w] for w in want}, hn
 
 
