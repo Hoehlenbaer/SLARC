@@ -25,7 +25,7 @@ Arbeitsweise mit Claude: jede Änderung auf eigenem Branch + PR, Marco merged. N
 
 ---
 
-## 2. Bein (Makro V9.11)
+## 2. Bein (Makro V9.12)
 
 **Standardparameter (von Marco festgelegt):** Coxa 60 mm, Femur 150 mm, Tibia-Sehne 175 mm (Knieachse → Fußspitze), Knick 38,6° nach unten, Fußsegment 140 mm → Segment 1 (`tib_a`) = 42,2 mm. Standardpose im Makro: q_femur −15°, q_tibia 100°.
 
@@ -35,7 +35,7 @@ Arbeitsweise mit Claude: jede Änderung auf eigenem Branch + PR, Marco merged. N
 - Gabelsteg Femur/Tibia 6 mm, Rampen zum Träger.
 - **Femur und Tibia sind Rohre** (20 × 28 mm, Wand 2 mm, innen hohl): biegesteif genug (~3 MPa bei 3 Nm), leicht, Hohlraum führt Fußschalterkabel und Kabelbinder. Cura: 5 Wandlinien, Brückeneinstellungen an (Decke 16 mm).
 - **Kabelführung:** Kabelbinder-Schlitzpaare (4 × 2 mm, 10 mm Abstand), Binder unter dem 8-mm-Steg durch den Hohlraum. Femur 3 Stellen (Servokabel), Tibia 1 Stelle am Fußsegment. Schalterkabel innen, Austritt hinter dem Knie. Am Gelenk lose Schlaufe.
-- TPU-Fuß 95A mit Mikroschalter, Druck mit Öffnung nach unten ohne Stützen.
+- Fuß ab V9.12: PETG-Federhülse + TPU-Kappe 95A (`slarc_foot_v1.py`), Mikroschalter in der Tibia-Spitze. Verlauf und Tests siehe unten.
 - **V9.1 (Fase 6 mm):** erste Berührung bei ±117° (vorher ±109°).
 - Linke Beine gespiegelt → **Drehrichtung der gespiegelten Femur-/Tibia-Servos in der Firmware umkehren.**
 - Schrauben: M3×8 oben (Horn), M3×6 unten (Rückscheibe) – nicht länger.
@@ -78,6 +78,14 @@ Arbeitsweise mit Claude: jede Änderung auf eigenem Branch + PR, Marco merged. N
   - Die Hülse kippelt um die Stiftachse: Beide Stifte liegen auf einer Achse, dagegen halten nur die Federzungen der kurzen Seiten. Papier im Spalt (etwa 0,4 mm) half deutlich. Hülse V1.1: je zwei Gleitnasen auf den kurzen Seiten neben der Zunge, 6–11 mm über dem Hülsenboden. Dort ist der Hebel zur Stiftachse am größten (etwa 20 mm), an der Öffnung wären es nur etwa 5 mm, und dort liegt außerdem die alte Nut. Luft 0,3 bzw. 0,5 mm, Zungen 1,0 mm.
   - Oberflächen der Gleitkontakte (22.11.2026, Marco): Die Nockenflanken der Hülse und die Fasen oben und unten an der Tibia-Spitze sind beim Druck 45°-Treppen mit Stufenkanten quer zur Gleitrichtung. Die seitlichen Fasen stehen beim Tibia-Druck senkrecht und sind glatt. Festgelegt: Die Hülse wird mit 0,1-mm-Schichten gedruckt (Stückliste `layer_height=0.1`, Cura V1.10, erste Schicht bleibt 0,2). Die Tibia bleibt bei 0,2 mm, ihre Fasen oben und unten an der Spitze werden nach dem Druck in Gleitrichtung glatt geschliffen (400er). Dazu optional PTFE-Trockenschmierstoff.
   - Offen: Test auf dem neuen Endstück, danach den TPU-Überzug konstruieren und alten Fuß, Nuten und Foot_TPU im Bein-Makro ersetzen. Kaufteile (Buchsen, Schrauben) erst danach in die Stückliste.
+  - **Endgültiger Fuß (Fuß-Makro V1.0, Bein V9.12, 19.12.2026):** Marco legt die Hülse fest: Zungen 1,0 mm, Gleitnasen mit 0,3 mm Luft, Druck mit 0,1-mm-Schichten. Ein letzter Probedruck in dieser Form folgt (`AKP_SLARC_Leg_Foot_Sleeve.3mf`).
+    - Neu in `slarc_foot_v1.py`: Hülse (aus dem Test V1.1, ohne Beschriftung) und TPU-Kappe. Die Hülse hat für die Kappe zusätzlich 2-mm-Fasen an den Bodenkanten und eine umlaufende V-Rille (0,7 tief, 4,5 mm über dem Boden). Beides liegt in der massiven Stirnwand, Zungen und Nocken bleiben unverändert.
+    - Kappe: steckt auf der Stirnwand bis 7 mm über dem Hülsenboden (1,8 mm unter den Zungenenden, die beim Einfedern nach außen gehen). Wand 1,5 mm, Passung 0,2 je Seite, Rastwulst 0,5 mm. Boden 7 mm dick, damit liegt die Fußspitze in Ruhe wie bisher bei 140 mm ab Knick. Außen: Standfläche 20,6 × 12,6 mm, 45°-Fasen 8 mm an den Bodenkanten, senkrechte Kanten R2,5. Kleinste TPU-Wand 1,37 mm (an den Ecken).
+    - Gedruckt wird die Kappe mit der Standfläche auf dem Bett, ohne Stützen und ohne Brücke. Die Innenfläche, auf der die Hülse aufliegt, liegt auf vollem TPU. Eine Kugelkappe wie beim alten Fuß ginge so nicht, weil ihr Rand am Bett fast waagerecht ausläuft. Die Sim behält die Kugel r 16 als Ersatz.
+    - Die Schaltschraube liegt unter der Kappe: Schaltpunkt mit abgenommener Kappe einstellen.
+    - Nicht gemessen: Passung und Haltekraft der Kappe. Bei den Passungsringen kam TPU je Seite etwa 0,2–0,3 mm enger heraus, die Kappe sitzt also eher straff.
+    - Bein-Makro V9.12: Alter TPU-Fuß und Nuten an der Spitze entfernt. Hülse und Kappe kommen als feste Formen aus dem Fuß-Makro (Ruhelage). Weichen die Bezugsmaße ab, gibt das Makro eine Warnung aus. Am Modell geprüft: Die Hülse berührt die Tibia in Ruhe nur an den vier Nocken (Vorspannung), die Kappe berührt die Tibia nicht. Tibia neu 57,02 cm³, rechts und gespiegelt.
+    - Stückliste: neue Zeile Fuß-Federhülse (6×, 12,92 cm³), Fuß-Kappe 5,36 cm³ statt 17,51. Kaufteile ergänzt: 12 Einschmelzbuchsen M3, 12 Zylinderschrauben M3x10, 6 Zylinderschrauben M3x6. `make_urdf.py` zählt `Foot_Sleeve` zum Fuß, die URDF ist noch nicht neu erzeugt.
 - **TPU-Druckqualität Kugelkuppe (14.11.2026):** Der erste Fuß (Cura V1.6) war sauber, der zweite (V1.8) hatte Fäden und Löcher an der Kuppe. Im Projekt unterschieden sich nur Beschleunigung, Ruck und Fahrt (3000/5000 → 500/1000 mm/s², Ruck 20/30 → 5/8, Fahrt 120 → 80). Cura V1.9: Fahrt wieder 120 mm/s, Fahrbeschleunigung 1000 und Ruck 8 bleiben. Dazu Brim 5 mm am Fuß. Nicht getrennt geprüft, welche der beiden Maßnahmen wirkt.
 - **Gabelmontage:** Die obere Wange (ohne Bund) kommt auf das Servohorn. Die untere Wange mit dem 1-mm-Distanzbund kommt auf die Rückseitenscheibe (passive Lagerung), Bund zum Servo.
 

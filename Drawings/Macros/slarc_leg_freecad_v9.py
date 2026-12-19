@@ -1,9 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-SLARC – parametrisches Bein (Coxa/Femur/Tibia) mit 3x ST3215, doppelt gelagert.   V9.11
+SLARC – parametrisches Bein (Coxa/Femur/Tibia) mit 3x ST3215, doppelt gelagert.   V9.12
 FreeCAD 0.21 / 1.0 – Makro ausführen oder in der Python-Konsole:
     exec(open(r"PFAD/slarc_leg_freecad_v8.py", encoding="utf-8").read())
 
+V9.12 (endgültiger Fuß: Federhülse + TPU-Kappe, 19.12.2026)
+- Die Federhülse ist getestet und festgelegt (Zungen 1.0, Gleitnasen 0.3 Luft, Marco 19.12.2026). Der alte
+  einteilige TPU-Fuß (Kugelkappe, Gleithülse, Rippen, Rastlippen) ist entfernt, ebenso die Nuten
+  Tibia_grooveA/B an der Spitze (nur für die Rastlippen nötig).
+- Neu: Foot_Sleeve (PETG) und Foot_TPU (Kappe) aus slarc_foot_v1.py (gleicher Ordner) als feste Formen im
+  Frame J3_Tibia, Ruhelage (Stifte am fußseitigen Ende der Langlöcher), Fußspitze weiter bei foot_seg.
+  Sie folgen Änderungen im Spreadsheet NICHT (Makro neu ausführen); bei abweichenden Werten (XE, pin_x,
+  pin_trav, foot_seg, link_w/h) gibt das Makro eine Warnung aus -> slarc_foot_v1.py nachziehen.
+- foot_r, foot_trav, boot_l bleiben als Bezugsgrößen für XE/XS (Lage von Tasche, Hohlraumende, Zierleisten).
+  slide_c, boot_t, rib_*, lip_* sind ohne Wirkung.
 V9.11 (Tibia-Spitze als Pyramidenstumpf, Langlöcher für die Fuß-Hülse)
 - Gleitpassungen klemmen (TPU und PETG). Neues Konzept (Marco, 15.11.2026): PETG-Hülse mit großem Spiel, vier
   Federzungen mit Nocken auf 45°-Fasen der Tibia-Spitze (Rückstellung + Zentrierung), zwei M3-Schrauben in
@@ -132,10 +142,11 @@ Aufbau
   Gelenk-Frame: Ursprung auf der Servoachse (Gehäuse-Oberseite), Z = Drehachse, X = zum nächsten Gelenk,
   positiver Winkel = nach unten.
 - Doppellagerung: Gabel je Gelenk, obere Wange auf dem Horn, untere Wange auf der servo-eigenen Rückscheibe.
-- Druckteile je ein Solid: Body_Mount, Coxa_Part, Femur_Part, Tibia_Part, Foot_TPU, Deco_*.
+- Druckteile je ein Solid: Body_Mount, Coxa_Part, Femur_Part, Tibia_Part, Foot_Sleeve (PETG), Foot_TPU (Kappe), Deco_*.
 
 ACHTUNG: ST3215-Maße (Achsversatz, Horn, Lochkreis, Rückseitenzapfen) sind Startwerte – gegen STEP prüfen.
 """
+import math
 import os
 import re
 import FreeCAD as App
@@ -729,9 +740,7 @@ neg += [common(j3, "Tibia_seg1_cav", seg1_in,                                  #
 # V9.5: Kabelbinder-Öse außen am Fußsegment (Zugentlastung Schalterkabel)
 neg.append(s2box("Tibia_eyeh", "link_w/2 + 6 - tie_w/2", "-link_w/2 - tie_t", "zc - tie_h/2 - 1",
                  "tie_w", "tie_t", "tie_h + 2"))
-for s_, z0 in (("A", "zc + link_h/2 - lip_h - 0.2"), ("B", "zc - link_h/2 - 1")):
-    neg.append(s2box(f"Tibia_groove{s_}", f"({XS}) - foot_trav - 0.2", "-link_w/2 - 1", z0,
-                     "lip_w + foot_trav + 0.4", "link_w + 2", "lip_h + 1.2"))
+# V9.12: Nuten Tibia_grooveA/B für die Rastlippen des alten TPU-Fußes entfallen
 for i, sz in enumerate((-1, 1)):       # Haltestifte quer durch die Seitenwände (Vierkant)
     neg.append(s2box(f"Tibia_swpin{i}", f"({XSW}) + sw_hx - sw_hd/2", "-link_w/2 - 1",
                      f"zc + ({sz})*sw_hs/2 - sw_hd/2", "sw_hd", "link_w + 2", "sw_hd"))
@@ -807,36 +816,34 @@ sw = fuse(j3, "Microswitch", [
     s2box("SW_plunger", XP, "-sw_pw/2", "zc + sw_po - sw_pw/2", "sw_pl", "sw_pw", "sw_pw")])
 _color(sw, COL_SW)
 
-# TPU-Fuß: Kugelkappe + Gleithülse + Grip-Rippen + Rastlippen
-cx, cy = rpt("tib_a", 0, BEND, XI, 0)
-OW, OH = "link_w + 2*(slide_c + boot_t)", "link_h + 2*(slide_c + boot_t)"
-ball = sph(j3, "Foot_ball", I, cx, cy, "zc", "foot_r")
-sleeve = s2box("Foot_sleeve", XS, "-link_w/2 - slide_c - boot_t", "zc - link_h/2 - slide_c - boot_t",
-               "boot_l", OW, OH)
-ribs = []
-for i in range(RIBS):
-    for s_, z0 in (("A", "zc + link_h/2 + slide_c + boot_t"),
-                   ("B", "zc - link_h/2 - slide_c - boot_t - rib_h")):
-        ribs.append(s2box(f"Foot_rib{s_}{i}", f"({XS}) + 3 + {i}*rib_p",
-                          "-link_w/2 - slide_c - boot_t", z0, "rib_w", OW, "rib_h"))
-socket = s2box("Foot_socket", f"({XS}) - 1", "-link_w/2 - slide_c", "zc - link_h/2 - slide_c",
-               "boot_l + 1", "link_w + 2*slide_c", "link_h + 2*slide_c")
-body_tpu = cut(j3, "Foot_body", fuse(j3, "Foot_pos", [ball, sleeve] + ribs), [socket])
-lips = []
-for s_, sz in (("A", 1), ("B", -1)):          # gestufte Rastlippen: halbe Höhe an der Öffnung = Einführschräge
-    for k, (dx, hh) in enumerate((("0", "lip_p/2"), ("lip_w/2", "lip_p"))):   # V9.9: lip_p statt lip_h
-        z0 = f"zc + link_h/2 - ({hh})" if sz > 0 else "zc - link_h/2 - slide_c"
-        lips.append(s2box(f"Foot_lip{s_}{k}", f"({XS}) + {dx}", "-link_w/2 - slide_c", z0,
-                          "lip_w/2", "link_w + 2*slide_c", f"({hh}) + slide_c"))
-# Innendach: 45°-Keile füllen die Ecken der Kappe, übrig bleibt die Druckfläche ±roof_p
-HS = "link_w/2 + slide_c"
-wedges = []
-for s_, sg in (("L", 1), ("R", -1)):
-    sock2 = s2box(f"Foot_sock2{s_}", f"({XS}) - 1", f"-({HS})", "zc - link_h/2 - slide_c",
-                  "boot_l + 1", f"2*({HS})", "link_h + 2*slide_c")
-    wedges.append(common(j3, f"Foot_roof{s_}", roof_cut(f"Foot_roofcut{s_}", sg, XI, HS), sock2))
-foot = fuse(j3, "Foot_TPU", [body_tpu] + lips + wedges)
-_color(foot, COL_TPU)
+# V9.12: Fuß = PETG-Federhülse + TPU-Kappe aus slarc_foot_v1.py, feste Formen in Ruhelage
+doc.recompute()
+_fp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "slarc_foot_v1.py")
+FOOT = {"__name__": "__slarc_sub__", "__file__": _fp}
+exec(compile(open(_fp, encoding="utf-8").read(), _fp, "exec"), FOOT)
+
+
+def _pv(n):
+    return float(sheet.get(n))
+
+
+_chk = {"XE": _pv("foot_seg") - _pv("foot_r") - _pv("foot_trav"), "PIN_X": _pv("pin_x"),
+        "PIN_TRAV": _pv("pin_trav"), "FOOT_SEG": _pv("foot_seg"), "LINK_W": _pv("link_w"), "LINK_H": _pv("link_h")}
+for k, v in _chk.items():
+    if abs(FOOT[k] - v) > 1e-6:
+        print("WARNUNG Fuß: %s = %.3f in slarc_foot_v1.py, Bein-Makro %.3f -> Fuß-Makro nachziehen" % (k, FOOT[k], v))
+_b, _ta, _zc = _pv("tib_bend"), _pv("tib_a"), _pv("zc")
+# Hülsen-System (X Gelenkachse, Y Gliedbreite, Z zum Knie, Z = 0 Hülsenboden) -> Fußsegment (u, v, z) -> J3
+_m = App.Matrix(0, 0, -1, FOOT["X_BOT"], 0, 1, 0, 0, 1, 0, 0, _zc, 0, 0, 0, 1)
+_r = App.Matrix(); _r.rotateZ(math.radians(_b)); _r.move(App.Vector(_ta, 0, 0))
+_m = _r.multiply(_m)
+for _n, _sh, _col in (("Foot_Sleeve", FOOT["sleeve"](), COL_PETG), ("Foot_TPU", FOOT["cap"](), COL_TPU)):
+    _sh = _sh.transformGeometry(_m)
+    if MIR < 0:
+        _sh = _sh.mirror(App.Vector(0, 0, 0), App.Vector(0, 1, 0))
+    _o = doc.addObject("Part::Feature", _n); j3.addObject(_o)
+    _o.Shape = _sh
+    _color(_o, _col)
 
 doc.recompute()
 if GUI:
