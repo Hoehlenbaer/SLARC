@@ -45,7 +45,7 @@ try:
             n.append(p.Name.rstrip("0123456789")); p = p.getParentGeoFeatureGroup()
         return n
 
-    LEAF = {"Coxa_Part": "petg", "Femur_Part": "petg", "Tibia_Part": "petg", "Foot_TPU": "tpu", "Microswitch": "sw",
+    LEAF = {"Coxa_Part": "petg", "Femur_Part": "petg", "Tibia_Part": "petg", "Foot_TPU": "tpu", "Foot_Sleeve": "petg", "Microswitch": "sw",
             "ST3215_Coxa": "servo", "ST3215_Femur": "servo", "ST3215_Tibia": "servo",
             "Deco_Femur_A": "pla", "Deco_Femur_B": "pla", "Deco_Tibia_A": "pla", "Deco_Tibia_B": "pla"}
 
@@ -110,7 +110,7 @@ try:
             sh = o.Shape.copy(); sh.Placement = inv.multiply(o.getGlobalPlacement())
             kind = LEAF[base]
             if "J3_Tibia" in ch:
-                g = "foot" if base == "Foot_TPU" else "tibia"
+                g = "foot" if base in ("Foot_TPU", "Foot_Sleeve") else "tibia"
             elif "J2_Femur" in ch:
                 g = "femur"
             elif "J1_Coxa" in ch:

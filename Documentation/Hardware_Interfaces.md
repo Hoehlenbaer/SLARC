@@ -54,7 +54,7 @@ Kennzeichnung im Text:
 | Femurachse unter der Coxa-Achse | 17,025 mm |
 | Femur | 150 mm |
 | Tibia als gerade Ersatz-Tibia (Knie → Fußkugelmitte) | 159,2 mm, 29,07° unter Segment 1 |
-| Fußkugel | r 16 mm |
+| Fußkugel | r 16 mm (Ersatz in Sim/IK; der echte Fuß ab Bein V9.12 ist eine TPU-Kappe mit Standfläche 20,6 × 12,6 mm und 45°-Fasen, Spitze in Ruhe unverändert 140 mm ab Knick, 19.12.2026) |
 
 Gelenkwinkel Tibia = IK-Winkel der Ersatz-Tibia − 29,07°.
 
