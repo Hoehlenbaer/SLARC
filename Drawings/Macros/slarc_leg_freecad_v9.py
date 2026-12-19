@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-SLARC – parametrisches Bein (Coxa/Femur/Tibia) mit 3x ST3215, doppelt gelagert.   V9.13
+SLARC – parametrisches Bein (Coxa/Femur/Tibia) mit 3x ST3215, doppelt gelagert.   V9.14
 FreeCAD 0.21 / 1.0 – Makro ausführen oder in der Python-Konsole:
     exec(open(r"PFAD/slarc_leg_freecad_v8.py", encoding="utf-8").read())
 
+V9.14 (Haltestift-Löcher des Mikroschalters mit Spitzdach, 19.12.2026)
+- Die beiden Vierkantlöcher Tibia_swpin (sw_hd, quer durch die Seitenwände) liegen beim Druck waagerecht; Cura
+  stützte sie (Marco). Jetzt je ein 45°-Spitzdach über dem Loch (Tibia_swpintip, Raute mit halber Diagonale
+  sw_hd/2 auf der Oberkante): Loch sw_hd x sw_hd, darüber Spitze sw_hd/2. Druckrichtung = +Z des Glieds.
 V9.13 (Kabelbinder-Öse oben auf der Coxa, 19.12.2026)
 - Zugentlastung für die Servokabel über das Coxa-Gelenk (Coxa-Servo -> Femur-Servo, Marco): Öse oben auf der
   Femur-Servo-Aufnahme, direkt hinter der Gabel (Coxa_tie). Kanal tie_w x tie_t quer zum Glied (entlang Y),
@@ -756,9 +760,21 @@ neg += [common(j3, "Tibia_seg1_cav", seg1_in,                                  #
 neg.append(s2box("Tibia_eyeh", "link_w/2 + 6 - tie_w/2", "-link_w/2 - tie_t", "zc - tie_h/2 - 1",
                  "tie_w", "tie_t", "tie_h + 2"))
 # V9.12: Nuten Tibia_grooveA/B für die Rastlippen des alten TPU-Fußes entfallen
+SQ = "0.70711"
 for i, sz in enumerate((-1, 1)):       # Haltestifte quer durch die Seitenwände (Vierkant)
     neg.append(s2box(f"Tibia_swpin{i}", f"({XSW}) + sw_hx - sw_hd/2", "-link_w/2 - 1",
                      f"zc + ({sz})*sw_hs/2 - sw_hd/2", "sw_hd", "link_w + 2", "sw_hd"))
+    # V9.14: 45°-Spitzdach (Raute um die Lochachse lokal y), Mitte auf der Oberkante des Lochs
+    o = doc.addObject("Part::Box", f"Tibia_swpintip{i}"); j3.addObject(o)
+    _x(o, "Length", f"sw_hd*{SQ}"); _x(o, "Width", "link_w + 2"); _x(o, "Height", f"sw_hd*{SQ}")
+    o.Placement = App.Placement(V(), ROT(0, 45, 0))
+    _ang = BEND if MIR > 0 else f"-({BEND})"
+    _x(o, "Placement.Rotation.Yaw", _ang)
+    _x(o, "Placement.Rotation.Pitch", "45")
+    _bx, _by = rpt("tib_a", 0, _ang, f"({XSW}) + sw_hx - sw_hd/2", "-(link_w + 2)/2")
+    _x(o, "Placement.Base.x", _bx); _x(o, "Placement.Base.y", _by)
+    _x(o, "Placement.Base.z", f"zc + ({sz})*sw_hs/2 + sw_hd/2")
+    neg.append(o)
 SQ = "0.70711"
 
 
