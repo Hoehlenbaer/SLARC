@@ -25,7 +25,7 @@ Arbeitsweise mit Claude: jede Änderung auf eigenem Branch + PR, Marco merged. N
 
 ---
 
-## 2. Bein (Makro V9.13)
+## 2. Bein (Makro V9.14)
 
 **Standardparameter (von Marco festgelegt):** Coxa 60 mm, Femur 150 mm, Tibia-Sehne 175 mm (Knieachse → Fußspitze), Knick 38,6° nach unten, Fußsegment 140 mm → Segment 1 (`tib_a`) = 42,2 mm. Standardpose im Makro: q_femur −15°, q_tibia 100°.
 
@@ -89,6 +89,7 @@ Arbeitsweise mit Claude: jede Änderung auf eigenem Branch + PR, Marco merged. N
     - Stückliste: neue Zeile Fuß-Federhülse (6×, 12,92 cm³), Fuß-Kappe 7,29 cm³ (V1.1) statt 17,51. Kaufteile ergänzt: 12 Einschmelzbuchsen M3, 12 Zylinderschrauben M3x10, 6 Zylinderschrauben M3x6. `make_urdf.py` zählt `Foot_Sleeve` zum Fuß, die URDF ist noch nicht neu erzeugt.
 - **TPU-Druckqualität Kugelkuppe (14.11.2026):** Der erste Fuß (Cura V1.6) war sauber, der zweite (V1.8) hatte Fäden und Löcher an der Kuppe. Im Projekt unterschieden sich nur Beschleunigung, Ruck und Fahrt (3000/5000 → 500/1000 mm/s², Ruck 20/30 → 5/8, Fahrt 120 → 80). Cura V1.9: Fahrt wieder 120 mm/s, Fahrbeschleunigung 1000 und Ruck 8 bleiben. Dazu Brim 5 mm am Fuß. Nicht getrennt geprüft, welche der beiden Maßnahmen wirkt.
 - **Kabelbinder-Öse auf der Coxa (Bein V9.13, 19.12.2026, Marco):** Zugentlastung für das Servokabel über das Coxa-Gelenk (Coxa-Servo → Femur-Servo). Öse oben auf der Femur-Servo-Aufnahme, direkt hinter der Gabel: Kanal 4,2 × 2 mm quer zum Glied, das Kabel liegt längs darüber. Die Kanaldecke ist ein 45°-Spitzdach, sonst bräuchte der Kanal beim Druck eine 4-mm-Brücke oder Stützen. Höhe über der Aufnahme 5,7 mm, Coxa 21,68 cm³. Am Modell geprüft: Die Öse hält zur oberen Platte über den ganzen Coxa-Bereich ±95° mindestens 8,4 mm Abstand. Das Femur kommt ihr bei −112° (IK-Grenze) auf 7,2 mm und bei −117° (Anschlag) auf 5,6 mm nahe. Kabel und Binderkopf darauf sollten deshalb flach bleiben.
+- **Haltestift-Löcher mit Spitzdach (Bein V9.14, 19.12.2026, Marco):** Die beiden Vierkantlöcher für die Haltestifte des Mikroschalters (1,2 mm, quer durch die Seitenwände der Tibia) liegen beim Druck waagerecht, Cura hat sie gestützt. Jetzt sitzt über jedem Loch ein 45°-Spitzdach, Spitze 0,6 mm über der Oberkante. Unter dem Dach bleibt das Loch 1,2 × 1,2 mm. Rechte und gespiegelte Tibia geprüft, 57,01 cm³.
 - **Gabelmontage:** Die obere Wange (ohne Bund) kommt auf das Servohorn. Die untere Wange mit dem 1-mm-Distanzbund kommt auf die Rückseitenscheibe (passive Lagerung), Bund zum Servo.
 
 ## 3. Baseplates (V2.7)
