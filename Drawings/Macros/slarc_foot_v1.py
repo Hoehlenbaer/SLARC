@@ -1,9 +1,24 @@
 # -*- coding: utf-8 -*-
 """
-SLARC – Fuß: PETG-Federhülse + TPU-Kappe (endgültige Form).   V1.0
+SLARC – Fuß: PETG-Federhülse + TPU-Kappe (endgültige Form).   V1.1
 FreeCAD 0.21 / 1.0 – Makro ausführen oder:
     exec(open(r"PFAD/slarc_foot_v1.py", encoding="utf-8").read())
 Das Bein-Makro (ab V9.12) lädt diese Datei mit __name__ = "__slarc_sub__" und nutzt nur sleeve() und cap().
+
+V1.1 (19.12.2026, Greifflächen für die Dose)
+- Die Dose wird zwischen zwei Beinen geklemmt, die Kraft kommt aus den Coxa-Servos (Marco). Die Füße drücken
+  dabei quer zur Beinebene, also mit den Seiten in Gelenkachsrichtung (±X). Ob die Dose steht oder liegt, ist
+  egal. Die 45°-Fasen auf diesen Seiten können eine Dose nur mit der Kante berühren (kein Gelenk stellt sie
+  senkrecht).
+- Die Kappe geht an den vier Ecken als Pfeiler bis CAP_TOP hoch (Wand CAP_WALL wie unten). Fenster über den
+  vier Federzungen (|y| bzw. |x| < WIN, ab CAP_H): Die Zungen gehen beim Einfedern bis 1,2 mm über die
+  Hülsenwand nach außen und bleiben innerhalb der TPU-Außenfläche. Eine Dose Ø66 hängt über dem 10,4 mm breiten
+  Fenster nur ca. 0,4 mm durch und berührt die Zunge nicht.
+- Auf ±X quer verlaufende Rippen (RIB_H hoch, Teilung RIB_P, 45°-Flanken) vom Fasenende bis CAP_TOP. Quer zum
+  Fußsegment, also gegen das Abrutschen einer stehenden Dose nach unten.
+- Die Pfeiler liegen außerhalb der Augen (|x| < 4,5 auf ±Y, ab Z 24,75).
+- Die Dose muss beim Klemmen an der Kappe anliegen (bis CAP_TOP + CAP_BOT = 29 mm über der Fußspitze). Höher
+  drückt sie auf die PETG-Hülse bzw. die Zungen.
 
 V1.0 (19.12.2026)
 - Hülse aus slarc_foot_spring_test_v1.py V1.1 übernommen und festgelegt (Marco, 19.12.2026): Federzungen 1,0 mm,
@@ -85,6 +100,9 @@ CAP_H = 7.0        # Rand über dem Hülsenboden (Zungen ab END_T + T_FREE = 8.8
 CAP_BEAD = 0.5     # Rastwulst (< GRV_D)
 CAP_CH = 8.0       # 45°-Fase außen an den Bodenkanten
 CAP_RV = 2.5       # Radius der senkrechten Außenkanten
+CAP_TOP = 22.0     # V1.1: Eckpfeiler bis hier über dem Hülsenboden (Augen ab 24.75)
+WIN = TW / 2 + SLOT + 0.6   # V1.1: halbe Fensterbreite über den Zungen (Schlitz + 0.6 Luft) = 5.2
+RIB_H, RIB_P = 0.8, 3.0     # V1.1: Rippen auf ±X: Höhe, Teilung
 
 H_PIN = (XE + GAP_P) - (PIN_X - PIN_TRAV / 2)     # Stiftmitte über dem Boden (Anschlag) = 28.25
 X_BOT = XE + GAP_P + PIN_TRAV + END_T            # Hülsenboden außen ab Knickmitte in Ruhe = 133
@@ -217,13 +235,25 @@ def cap():
     hx, hy = OX + CAP_FIT, OY + CAP_FIT                       # Tasche
     wx, wy = hx + CAP_WALL, hy + CAP_WALL                     # außen
     zb = -CAP_BOT
-    out = box(-wx, -wy, zb, 2 * wx, 2 * wy, CAP_H - zb)
+    out = box(-wx, -wy, zb, 2 * wx, 2 * wy, CAP_TOP - zb)
     out = out.makeFillet(CAP_RV, [e for e in out.Edges
                                   if abs(e.Vertexes[0].Point.x - e.Vertexes[1].Point.x) < 1e-6
                                   and abs(e.Vertexes[0].Point.y - e.Vertexes[1].Point.y) < 1e-6])
     out = out.cut(bottom_chamfers(wx, wy, zb, CAP_CH))
-    pocket = box(-hx, -hy, 0.0, 2 * hx, 2 * hy, CAP_H + 1).cut(bottom_chamfers(hx, hy, 0.0, FASE_B))
+    # V1.1: Querrippen auf ±X (Greiffläche für die Dose), zwischen den Kantenrundungen
+    ribs = []
+    z = zb + CAP_CH + RIB_H + 0.2
+    while z + RIB_H <= CAP_TOP - 0.3:
+        for sg in (1, -1):
+            pts = [(wx - 0.01, z - RIB_H), (wx + RIB_H, z), (wx - 0.01, z + RIB_H)]
+            ribs.append(prism_xz([(sg * x, zz) for x, zz in pts], -wy + CAP_RV, 2 * (wy - CAP_RV)))
+        z += RIB_P
+    out = out.fuse(fuse_all(ribs))
+    pocket = box(-hx, -hy, 0.0, 2 * hx, 2 * hy, CAP_TOP + 1).cut(bottom_chamfers(hx, hy, 0.0, FASE_B))
     c = out.cut(pocket)
+    # V1.1: Fenster über den Federzungen -> vier Eckpfeiler
+    big = CAP_TOP + 1
+    c = c.cut(box(-wx - 2, -WIN, CAP_H, 2 * wx + 4, 2 * WIN, big)).cut(box(-WIN, -wy - 2, CAP_H, 2 * WIN, 2 * wy + 4, big))
     bead = ring_v(hx, hy, GRV_Z, CAP_BEAD, outward=True).common(box(-wx, -wy, 0.0, 2 * wx, 2 * wy, CAP_H))
     return c.fuse(bead).removeSplitter()
 
@@ -245,7 +275,7 @@ def run():
             Gui.SendMsgToActiveView("ViewFit")
     except Exception:
         pass
-    print("Fuß V1.0: Hülse %.2f cm3, Kappe %.2f cm3, Spitze %.1f mm unter dem Hülsenboden (Ruhe %.1f ab Knick)"
+    print("Fuß V1.1: Hülse %.2f cm3, Kappe %.2f cm3, Spitze %.1f mm unter dem Hülsenboden (Ruhe %.1f ab Knick)"
           % (sl.Volume / 1000, cp.Volume / 1000, CAP_BOT, FOOT_SEG))
     return doc
 
