@@ -1,9 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-SLARC – parametrisches Bein (Coxa/Femur/Tibia) mit 3x ST3215, doppelt gelagert.   V9.12
+SLARC – parametrisches Bein (Coxa/Femur/Tibia) mit 3x ST3215, doppelt gelagert.   V9.13
 FreeCAD 0.21 / 1.0 – Makro ausführen oder in der Python-Konsole:
     exec(open(r"PFAD/slarc_leg_freecad_v8.py", encoding="utf-8").read())
 
+V9.13 (Kabelbinder-Öse oben auf der Coxa, 19.12.2026)
+- Zugentlastung für die Servokabel über das Coxa-Gelenk (Coxa-Servo -> Femur-Servo, Marco): Öse oben auf der
+  Femur-Servo-Aufnahme, direkt hinter der Gabel (Coxa_tie). Kanal tie_w x tie_t quer zum Glied (entlang Y),
+  Kabel liegt längs darüber. Kanaldecke als 45°-Spitzdach (Druck: Gelenkachse senkrecht, Oberseite oben ->
+  sonst 4-mm-Brücke bzw. Stützen im Kanal). Höhe über der Aufnahme 5.7 mm.
 V9.12 (endgültiger Fuß: Federhülse + TPU-Kappe, 19.12.2026)
 - Die Federhülse ist getestet und festgelegt (Zungen 1.0, Gleitnasen 0.3 Luft, Marco 19.12.2026). Der alte
   einteilige TPU-Fuß (Kugelkappe, Gleithülse, Rippen, Rastlippen) ist entfernt, ebenso die Nuten
@@ -666,6 +671,16 @@ F = Fr("coxa_len", "-zc", "zc", rx=True)
 pos = fork_pos(j1, "Coxa", I); neg = fork_neg(j1, "Coxa", I)
 b_p, b_n = beam(j1, "Coxa", I, "r_clr", "coxa_len - back + 0.5", hollow=False)
 c_p, c_n, lp, ln = cradle(j1, "FemurSrv", F)
+# V9.13: Kabelbinder-Öse oben auf der Femur-Servo-Aufnahme (Kanal entlang Y, 45°-Spitzdach)
+XT = "coxa_len - back + tie_w/2 + 2.5"          # Kanalmitte, 0.5 hinter der Rückwand der Aufnahme
+ZT = "zc + servo_W/2 + wall"                     # Oberkante der Aufnahme
+pos.append(box(j1, "Coxa_tie", I, f"({XT}) - tie_w/2 - 2", "-tie_h/2", f"({ZT}) - 0.5",
+               "tie_w + 4", "tie_h", "0.5 + tie_t + tie_w/2 + tie_s"))
+neg.append(box(j1, "Coxa_tieh", I, f"({XT}) - tie_w/2", "-tie_h/2 - 1", ZT, "tie_w", "tie_h + 2", "tie_t"))
+_tr = box(j1, "Coxa_tier", I, f"({XT}) - tie_w/2", "-tie_h/2 - 1", f"({ZT}) + tie_t",
+          "tie_w*0.70711", "tie_h + 2", "tie_w*0.70711")
+_pl = _tr.Placement; _pl.Rotation = ROT(V(0, 1, 0), 45); _tr.Placement = _pl    # Raute = Spitzdach
+neg.append(_tr)
 coxa = with_lips(j1, "Coxa_Part", cut(j1, "Coxa_core", fuse(j1, "Coxa_pos", pos + b_p + c_p), neg + b_n + c_n), lp, ln)
 _color(coxa, COL_PETG)
 servo(j1, "Femur", F)
