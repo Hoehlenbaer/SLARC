@@ -1,7 +1,10 @@
 """
 step2_calib_images.py — Schritt 2: Kalibrierbilder zusammenstellen
 
-Version 1.1 (06.12.2026)          Environment: stereo_wsl (numpy, opencv)
+Version 1.2 (20.12.2026)          Environment: stereo_wsl (numpy, opencv)
+    1.2: --n-pairs N: so viele Stereo-Paare aus den --pairs-Ordnern, der Rest von --n-stereo aus TartanAir.
+         Ohne die Option wie bisher gleichmäßig aus allen gefundenen Paaren – bei V5.4 kamen so nur 2 von 768
+         aus TartanGround (384 gefunden gegen Tausende in TartanAir), obwohl v54 zu 60 % auf TG trainiert ist.
     1.1: --calib-npy prüft Wertebereich und Typ; normiert gespeicherte Sätze ((x−114,495)/57,63) oder 0…1
          werden zurückgerechnet statt still per astype(uint8) zerstört.
 
@@ -129,6 +132,7 @@ def main():
     ap.add_argument('--calib-npy', nargs=2, metavar=('LEFT', 'RIGHT'), help='alter Satz (N,1,480,640)')
     ap.add_argument('--n-stereo', type=int, default=768, help='Anzahl Stereo-Paare (default 768)')
     ap.add_argument('--n-mono', type=int, default=256, help='Anzahl Einzelbilder (default 256)')
+    ap.add_argument('--n-pairs', type=int, help='[1.2] davon aus --pairs (Rest TartanAir); Standard: gemischt')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--out', default=os.path.expanduser('~/slarc_models/V5.3'))
     args = ap.parse_args()
@@ -148,16 +152,23 @@ def main():
             S.append(True)
             src.append(f"calib_npy[{i}]")
 
-    stereo = []
+    ta, extra = [], []
     if args.tartan:
         found = find_stereo(args.tartan)
         print(f"TartanAir: {len(found)} Paare gefunden in {args.tartan}")
-        stereo += found
+        ta += found
     for d in args.pairs:
         found = find_stereo(d)
         print(f"Paare: {len(found)} in {d}")
-        stereo += found
-    for l, r in pick(stereo, args.n_stereo, rng):
+        extra += found
+    if args.n_pairs is not None:                                                     # [1.2]
+        sel = pick(extra, args.n_pairs, rng)
+        sel += pick(ta, args.n_stereo - len(sel), rng)
+        print(f"Auswahl: {len(sel) - min(len(extra), args.n_pairs)} TartanAir + {min(len(extra), args.n_pairs)} "
+              f"aus --pairs")
+    else:
+        sel = pick(ta + extra, args.n_stereo, rng)
+    for l, r in sel:
         gl, gr = load_gray(l), load_gray(r)
         if gl is None or gr is None:
             print(f"   ⚠️ nicht lesbar: {l}")
