@@ -3,7 +3,21 @@
 """
 FusedHexapodModel V5.3 — Tuning (Start: Lauf B, V5_2-Phase-1)
 
-Version 1.17 (17.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+Version 1.18 (20.12.2026)         Environment: stereo_wsl (torch, timm, transformers, pycocotools, cv2, tensorboard)
+
+    1.18: Head-Tuning (Entscheidung Marco 20.12.2026, Varianten aus compile_test_detection 1.1–1.3):
+         head_tuning_run(init_checkpoint, out_dir, variants, steps) rechnet mehrere Varianten nacheinander in
+         einem Aufruf (je Variante eigener Ordner out_dir/<name>/checkpoints und TensorBoard out_dir/logs/<name>;
+         fertige Varianten haben eine Datei DONE und werden übersprungen, eine abgebrochene setzt fort).
+         Einstellungen und V5 kommen aus dem Start-Checkpoint (tuning_config, v5_config), darüber HT_DEFAULTS,
+         die Variante (nur V5-Änderungen) und Aufrufparameter. CONFIG['head_tuning']: nur die Teile der
+         Detection-HEF lernen (sppf, fpn_neck, seg_head, yolo_head); Backbone, Aligner, Stereo, Normalen
+         eingefroren inkl. BN (bleiben bitgleich → Backbone- und Geometry-HEF bleiben gültig, geprüft bei jeder
+         Auswertung). Nur Seg- und YOLO-Verlust. Breitere Schichten (fpn_ch, yolo_width) übernehmen die alten
+         Gewichte: alte Kanäle kopiert, neue Eingänge in alte Ausgänge = 0, neue Ausgänge zufällig → Start
+         rechnet exakt wie der Checkpoint (Prüfung gegen das Modell in alter Breite, Abweichung wird ausgegeben).
+         CONFIG['score'] = 'headtune': Mittel aus 100 − AP50 (COCO) und 100 − segT5_miou (bzw. segT_miou).
+         Ausgangswerte enthalten jetzt auch die COCO-Auswertung (Det/* bei Schritt 0).
 
     1.17: CONFIG['coco_eval_n'] (Standard 500, 0 = aus): Detection gegen echte Labels bei jeder Auswertung –
          COCO val2017 (CONFIG['coco_root']/val2017 + annotations/instances_val2017.json), feste Auswahl wie
@@ -218,6 +232,22 @@ CONFIG = {
     'seg_merge_wall_obstacle': False,   # [1.15] WALL + OBSTACLE im Verlust als eine Klasse
     'VIS_THRESH': 0.30,
     'coco_eval_n': 500,                 # [1.17] COCO val2017 je Auswertung (0 = aus)
+    'head_tuning': False,               # [1.18] nur Detection-HEF-Teile lernen (siehe head_tuning_run)
+}
+HEAD_MODULES = ('sppf', 'fpn_neck', 'seg_head', 'yolo_head')            # [1.18] Inhalt der Detection-HEF
+# [1.18] Head-Tuning: Varianten wie compile_test_detection (nur V5-Änderungen gegenüber dem Start-Checkpoint)
+HT_VARIANTS = [
+    {'name': 'ctrl', 'v5': {}},                                                          # Breite wie V5.4
+    {'name': 'A_dw_fpn96', 'v5': {'seg_decoder': 64, 'seg_disp_input': True, 'fpn_ch': 96}},
+    {'name': 'B_fpn128_h192', 'v5': {'seg_decoder': 64, 'seg_disp_input': True, 'fpn_ch': 128, 'yolo_width': 192}},
+]
+HT_DEFAULTS = {
+    'head_tuning': True, 'resume': 'auto', 'eval_only': False, 'backbone_reset': False,
+    'lr': 1e-4, 'warmup_steps': 300, 'lr_schedule': 'cosine', 'early_stop_evals': 0,
+    'lr_mult': {'backbone': 0.0, 'stereo': 0.0, 'hourglass': 0.0, 'convex': 0.0, 'normals': 0.0,
+                'seg': 1.0, 'other': 1.0},
+    'eval_every': 1000, 'save_every': 5000, 'viz_every': 0, 'eps_recalc_step': 0,
+    'score': 'headtune', 'best_from_baseline': True,
 }
 V5 = {
     'use_correlation_stereo': True, 'channel_alignment': 'stereo_focused', 'sliced_cost_volume': True,
@@ -954,12 +984,20 @@ def build_model():
         sd = {k: v for k, v in sd.items() if not k.startswith(('backbone.', 'aligner.'))}
         print(f"   Backbone {V5.get('backbone', 'mnv2_140')} ({fh.BACKBONES[V5.get('backbone', 'mnv2_140')]}) "
               f"mit ImageNet-Gewichten, Aligner neu: {model.aligner}")
+    sd_orig = sd
+    sd, widened = widen_state_dict(model, sd)                           # [1.18] breitere Köpfe
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         fh.load_state_smart(model, sd)
     print("   " + buf.getvalue().strip().replace("\n", "\n   "))
+    if widened:
+        print(f"   [1.18] verbreitert übernommen: {len(widened)} Tensoren (z. B. {widened[0]})")
     missing = [k for k in model.state_dict() if k not in sd and 'coords' not in k and 'disp_reg' not in k
                and not (reset and k.startswith(('backbone.', 'aligner.')))]                  # [1.10]
+    new_seg = [k for k in missing if k.startswith('seg_head.') and ('decoder' in k or 'aspp' in k)]   # [1.18]
+    if new_seg:
+        print(f"   [1.18] Seg-Erweiterung neu: {len(new_seg)} Tensoren (Ausgang startet bei 0)")
+        missing = [k for k in missing if k not in new_seg]
     new = [k for k in missing if 'cost_hourglass' in k]
     new_cu = [k for k in missing if k.startswith('convex_up.')]          # [1.7]
     if new_cu:
@@ -981,7 +1019,105 @@ def build_model():
     if CONFIG.get('refine_nearest'):                                    # [1.9]
         model.stereo_head.stereo_refine_s4.deploy = True
         print("   Refiner: nearest (wie Export bis fused_hexapod_v5 1.10)")
-    return model.to(DEVICE)
+    model = model.to(DEVICE)
+    if widened or new_seg:                                              # [1.18] Start = Checkpoint?
+        check_function_preserved(model, sd_orig, vc)
+    return model
+
+
+def widen_state_dict(model, sd):
+    """[1.18] Gewichte aus schmaleren Schichten übernehmen, ohne die Funktion zu ändern.
+
+    Für jeden Tensor, dessen Form im Modell größer ist: Startwerte des Modells (Init) als Grundlage,
+    alte Werte in die vorderen Kanäle; bei Faltungen werden die neuen Eingangskanäle der alten Ausgänge auf 0
+    gesetzt (alte Ausgänge rechnen wie vorher), neue Ausgänge behalten ihre zufällige Init. Die nachfolgende
+    Schicht sieht die neuen Kanäle mit Gewicht 0 → Ausgabe unverändert. BN der neuen Kanäle: Init (1/0/0/1).
+    CoordConv hängt y/x hinten an: die beiden letzten Eingänge wandern ans neue Ende.
+    """
+    msd = model.state_dict()
+    coord = {f'{n}.conv.weight' for n, m in model.named_modules(remove_duplicate=False)
+             if isinstance(m, fh.CoordConv2d)}
+    out, widened = dict(sd), []
+    for k, v in sd.items():
+        if k not in msd or msd[k].shape == v.shape or msd[k].dim() != v.dim() or v.dim() not in (1, 4):
+            continue
+        new = msd[k].detach().clone().to(v.dtype)
+        if any(a < b for a, b in zip(new.shape, v.shape)):
+            continue                                                    # schmaler als vorher: nicht hier
+        if v.dim() == 1:
+            new[:v.shape[0]] = v
+        else:
+            o0, i0 = v.shape[:2]
+            dst = list(range(i0 - 2)) + [new.shape[1] - 2, new.shape[1] - 1] if k in coord else list(range(i0))
+            new[:o0] = 0
+            new[:o0, dst] = v
+        out[k] = new
+        widened.append(k)
+    return out, widened
+
+
+@torch.no_grad()
+def check_function_preserved(model, sd, vc):
+    """[1.18] Modell in alter Form (v5_config des Checkpoints) gegen das erweiterte: gleiche Ausgaben?"""
+    v5_old = {**V5, **vc, 'backbone_pretrained': False}
+    for k in ('seg_decoder', 'seg_disp_input', 'seg_aspp', 'fpn_ch', 'yolo_width'):
+        v5_old[k] = vc.get(k)                                           # fehlt im alten Checkpoint → Standard
+    cfg = {**fh.CONFIG, 'deploy': False, 'internal_disp_steps': CONFIG['internal_disp_steps'],
+           'v5': {**v5_old, 'feat_norm_eps': model.stereo_head.feat_norm_eps}}
+    with contextlib.redirect_stdout(io.StringIO()):
+        ref = fh.FusedHexapodModel(cfg)
+        fh.load_state_smart(ref, {k: v for k, v in sd.items() if k in ref.state_dict()
+                                  and ref.state_dict()[k].shape == v.shape})
+    ref.stereo_head.impl = model.stereo_head.impl
+    ref.stereo_head.feat_norm_eps = model.stereo_head.feat_norm_eps
+    ref = ref.to(DEVICE).eval()
+    was = model.training
+    model.eval()
+    g = torch.Generator().manual_seed(0)
+    l = torch.randn(2, 1, CONFIG['img_height'], CONFIG['img_width'], generator=g).to(DEVICE)
+    r = torch.roll(l, shifts=-8, dims=-1)
+    a, b = ref(l, r, use_normals_for_stereo=True), model(l, r, use_normals_for_stereo=True)
+    names = ('disp', 'seg', 'disp_s8', 'normals', 'yolo_s8', 'yolo_s16', 'yolo_s32')
+    diff = {n: float((x.float() - y.float()).abs().max()) for n, x, y in zip(names, a, b) if x is not None}
+    scale = max(float(x.float().abs().max()) for x in a if x is not None)
+    worst = max(diff.values())
+    print(f"   [1.18] Start gleich Checkpoint? max. Abweichung {worst:.2e} (größter Wert {scale:.1f}): "
+          + ", ".join(f"{n} {d:.1e}" for n, d in diff.items()) + (" ✅" if worst < 1e-3 * max(scale, 1) else " ⚠️"))
+    model.train(was)
+    del ref
+    if DEVICE.type == 'cuda':
+        torch.cuda.empty_cache()
+
+
+def apply_head_tuning(model):
+    """[1.18] Alles außer der Detection-HEF einfrieren (Gewichte und BN-Statistik) und Stand merken."""
+    frozen_mods = [m for n, m in model.named_children() if n not in HEAD_MODULES]
+    for n, p in model.named_parameters():
+        p.requires_grad_(n.startswith(tuple(f'{h}.' for h in HEAD_MODULES)))
+    base_train = model.train
+
+    def train(mode=True):                                               # BN der eingefrorenen Teile bleibt eval
+        base_train(mode)
+        if mode:
+            for m in frozen_mods:
+                m.eval()
+        return model
+    model.train = train
+    model.frozen_ref = {k: v.detach().clone().cpu() for k, v in model.state_dict().items()
+                        if not k.startswith(tuple(f'{h}.' for h in HEAD_MODULES))}
+    n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"   [1.18] Head-Tuning: lernt {', '.join(HEAD_MODULES)} ({n_tr / 1e6:.2f} M Parameter), "
+          f"eingefroren: {', '.join(n for n, _ in model.named_children() if n not in HEAD_MODULES)}")
+
+
+def frozen_drift(model):
+    """[1.18] Größte Änderung der eingefrorenen Tensoren seit dem Start (muss 0 sein)."""
+    ref = getattr(model, 'frozen_ref', None)
+    if not ref:
+        return None
+    sd = model.state_dict()
+    return max(float((sd[k].detach().cpu().float() - v.float()).abs().max()) if v.numel() else 0.0
+               for k, v in ref.items())
 
 
 def auto_feat_norm_eps(model, loader, n_batches=8, pct=10):
@@ -1397,9 +1533,14 @@ def resume_path():
 
 
 # %% Training
-def main():
-    print(f"Device: {DEVICE}" + (f" ({torch.cuda.get_device_name(0)})" if DEVICE.type == 'cuda' else ''))
-    os.makedirs(CONFIG['save_dir'], exist_ok=True)
+_DATA = {}                                                              # [1.18] Daten für mehrere Varianten
+
+
+def load_data():
+    """Datensätze, Loader, Teacher und Auswertungssätze; [1.18] einmal je Prozess (head_tuning_run)."""
+    if _DATA:
+        print("① Daten (wie vorige Variante)")
+        return _DATA
     print("① Daten")
     tartan = TartanAirDS(CONFIG['tartan_root'])
     tg = TartanGroundDS(CONFIG['tg_root'], holdout=False)
@@ -1422,9 +1563,23 @@ def main():
     eval_sets = {'TA': eval_set(ta_eval, CONFIG['eval_pairs'], teacher=teacher),
                  'TG': eval_set(tg_hold, CONFIG['eval_pairs'], teacher=teacher)}
     print(f"   Auswertung: TartanAir_eval {len(eval_sets['TA'])}, TartanGround-Holdout {len(eval_sets['TG'])} Paare")
+    _DATA.update(tartan=tartan, tg_hold=tg_hold, coco=coco, tartan_iter=tartan_iter, tg_iter=tg_iter,
+                 coco_iter=coco_iter, teacher=teacher, eval_sets=eval_sets)
+    return _DATA
+
+
+def main():
+    print(f"Device: {DEVICE}" + (f" ({torch.cuda.get_device_name(0)})" if DEVICE.type == 'cuda' else ''))
+    os.makedirs(CONFIG['save_dir'], exist_ok=True)
+    D = load_data()                                                     # [1.18]
+    tartan, tg_hold, coco, teacher, eval_sets = D['tartan'], D['tg_hold'], D['coco'], D['teacher'], D['eval_sets']
+    tartan_iter, tg_iter, coco_iter = D['tartan_iter'], D['tg_iter'], D['coco_iter']
+    DECAY['start'] = None                                               # [1.18] je Lauf neu
 
     print("② Modell")
     model = build_model()
+    if CONFIG.get('head_tuning'):                                       # [1.18]
+        apply_head_tuning(model)
     noise = AlignerNoise(model, CONFIG['aligner_noise_prob'])
     criterion = V53HexapodLoss(CONFIG).to(DEVICE)
     optimizer = torch.optim.AdamW(param_groups(model), weight_decay=1e-4)
@@ -1559,21 +1714,33 @@ def coco_eval(model, items, batch=8):
 
 
 def eval_log(model, eval_sets, writer, suffix):
-    """[1.5] Auswertung bei Schritt 0 ausgeben und loggen (Eval_TA{suffix}/…); Rückgabe: Mittel bad3."""
-    res = {}
+    """[1.5] Auswertung bei Schritt 0 ausgeben und loggen (Eval_TA{suffix}/…); Rückgabe: Bewertung."""
+    res, rd = {}, None
     for k, items in eval_sets.items():
         r = evaluate(model, items)
         res[k] = r
         print(f"   {k}: " + ", ".join(f"{a} {b:.3f}" for a, b in r.items()))
         for a, b in r.items():
             writer.add_scalar(f'Eval_{k}{suffix}/{a}', b, 0)
-    score = score_of(res)
+    if COCO_ITEMS and not suffix:                                       # [1.18] Detection auch bei Schritt 0
+        rd = coco_eval(model, COCO_ITEMS)
+        for a, b in rd.items():
+            writer.add_scalar(f'Det/{a}', b, 0)
+        print("   Det COCO @ 0: " + ", ".join(f"{a} {b:.2f}" for a, b in rd.items()))
+    score = score_of(res, rd)
     print(f"   Bewertung ({CONFIG['score']}) {score:.2f}")
     return score
 
 
-def score_of(res):
-    """[1.6] Kleiner = besser. 'bad3': Mittel bad3 TA/TG; 'seg': 100 − Mittel segT_miou."""
+def score_of(res, det=None):
+    """[1.6] Kleiner = besser. 'bad3': Mittel bad3 TA/TG; 'seg': 100 − Mittel segT_miou;
+    [1.18] 'headtune': Mittel aus 100 − AP50 (COCO) und 100 − Mittel segT5_miou (ohne Zusammenlegung segT_miou)."""
+    if CONFIG['score'] == 'headtune':
+        key = next((k for k in ('segT5_miou', 'segT_miou', 'seg_miou')
+                    if any(k in r for r in res.values() if r)), None)
+        seg = [100.0 - r[key] for r in res.values() if r and key in r] if key else []
+        parts = ([float(np.mean(seg))] if seg else []) + ([100.0 - det['AP50']] if det and 'AP50' in det else [])
+        return float(np.mean(parts)) if parts else float('nan')
     if CONFIG['score'] == 'seg':
         key = 'segT_miou' if any('segT_miou' in r for r in res.values() if r) else 'seg_miou'   # ohne Teacher
         vals = [100.0 - r[key] for r in res.values() if r and key in r]
@@ -1587,6 +1754,7 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
     model.train()
     model.backbone.eval()                                        # BN eingefroren wie in V5_2
     acc = CONFIG['ACCUMULATION_STEPS']
+    ht = bool(CONFIG.get('head_tuning'))                                 # [1.18]
     t0 = time.time()
     stopped = False
     for step in range(start_step, CONFIG['tune_steps']):
@@ -1606,12 +1774,14 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
                                           batch['near5'].to(DEVICE))
             targets = {'disp': batch['disp'].to(DEVICE), 'normals': batch['normals'].to(DEVICE),
                        'normals_valid': batch['normals_valid'].to(DEVICE), 'seg': merged, 'det': None}
+            if ht:                                               # [1.18] nur Seg (Stereo/Normalen eingefroren)
+                targets.update(disp=None, normals=None)
             with torch.amp.autocast('cuda', enabled=DEVICE.type == 'cuda', dtype=torch.float16):
                 d4, seg, d8, nrm, *_ = model(l, r, use_normals_for_stereo=True)
                 preds = (d4.float(), seg.float(), None, d8.float(), nrm.float())
                 loss, lg = criterion(preds, targets, left_img=l, coarse_disp=preds[3],
                                      prob=model.stereo_head.last_prob)
-                if model.convex_up is not None and model.last_disp_s4 is not None:   # [1.7] Hilfsverlust s4
+                if not ht and model.convex_up is not None and model.last_disp_s4 is not None:   # [1.7] [1.18]
                     l_aux4 = convex_aux_loss(criterion, model.last_disp_s4.float(), targets['disp'])
                     if l_aux4 is not None:
                         loss = loss + CONFIG['convex_aux_w'] * l_aux4
@@ -1644,6 +1814,7 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
                 writer.add_scalar(f"LR/{g['name']}", g['lr'], step)
             print(f"   step {step}/{CONFIG['tune_steps']}  S {logs.get('Loss_Raw/stereo', 0):.3f}  "
                   f"dist {logs.get('Loss_Raw/stereo_dist', 0):.3f}  Y {logs.get('Loss_Raw/yolo', 0):.2f}  "
+                  f"Seg {logs.get('Loss_Raw/seg_ce', 0):.3f}  "
                   f"bad3 {logs.get('Metrics/Stereo_Bad_3px_Ratio', 0) * 100:.1f}%  "
                   f"lr×{f:.3f}  {(time.time() - t0) / (step + 1 - start_step):.1f} s/step", flush=True)
         if CONFIG.get('eps_recalc_step') and step + 1 == CONFIG['eps_recalc_step'] \
@@ -1673,7 +1844,11 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
                 for a, b in rd.items():
                     writer.add_scalar(f'Det/{a}', b, step + 1)
                 print(f"   Det COCO @ {step + 1}: " + ", ".join(f"{a} {b:.2f}" for a, b in rd.items()))
-            score = score_of(res)                                        # [1.6]
+            score = score_of(res, rd if COCO_ITEMS else None)            # [1.6] [1.18]
+            drift = frozen_drift(model)                                  # [1.18]
+            if drift is not None:
+                writer.add_scalar('Eval/frozen_drift', drift, step + 1)
+                print(f"   Eingefrorene Teile: größte Änderung {drift:.1e}" + (" ✅" if drift == 0 else " ⚠️"))
             if CONFIG['score'] != 'bad3':
                 print(f"   Stereo bad3 Mittel {np.nanmean([r['bad3'] for r in res.values() if r]):.2f} %")
             visualize(model, step + 1, writer, static, 'tartan', 'Model_Progress/Dashboard', teacher)
@@ -1710,6 +1885,48 @@ def _train(model, criterion, optimizer, scaler, writer, static, teacher, eval_se
     noise.handle and noise.handle.remove()
     print(f"🏁 Ende bei Schritt {step + 1 if CONFIG['tune_steps'] > start_step else start_step} nach "
           f"{(time.time() - t0) / 3600:.1f} h")
+
+
+
+def head_tuning_run(init_checkpoint, out_dir, variants=None, steps=10000, **overrides):
+    """[1.18] Varianten nacheinander: je Variante Start vom selben Checkpoint, eigener Ordner und Log.
+
+    CONFIG und V5 kommen aus dem Checkpoint (tuning_config, v5_config = Einstellungen des Laufs, der ihn
+    geschrieben hat), darüber HT_DEFAULTS, dann die V5-Änderungen der Variante und overrides (CONFIG-Schlüssel).
+    Fertige Varianten (Datei DONE) werden übersprungen, eine abgebrochene setzt ab ihrem _last fort.
+    TensorBoard: tensorboard --logdir <out_dir>/logs (Varianten nebeneinander).
+    """
+    variants = variants or HT_VARIANTS
+    ck = torch.load(os.path.expanduser(init_checkpoint), map_location='cpu', weights_only=False)
+    base_cfg = {**CONFIG, **(ck.get('tuning_config') or {})}
+    base_v5 = {**V5, **(ck.get('v5_config') or {})}
+    print(f"Head-Tuning: Start {init_checkpoint} (Schritt {ck.get('global_step')}), {steps} Schritte je Variante, "
+          f"Varianten {[v['name'] for v in variants]}")
+    del ck
+    out_dir = os.path.expanduser(out_dir)
+    for i, v in enumerate(variants):
+        vdir = os.path.join(out_dir, v['name'])
+        if os.path.exists(os.path.join(vdir, 'DONE')):
+            print(f"\n⏭ Variante {v['name']} schon fertig ({vdir}/DONE)")
+            continue
+        CONFIG.clear()
+        CONFIG.update(copy.deepcopy(base_cfg))
+        CONFIG.update(copy.deepcopy(HT_DEFAULTS))
+        CONFIG.update(copy.deepcopy(overrides))
+        CONFIG.update(init_checkpoint=os.path.expanduser(init_checkpoint), tune_steps=int(steps),
+                      save_dir=os.path.join(vdir, 'checkpoints'), log_dir=os.path.join(out_dir, 'logs', v['name']))
+        V5.clear()
+        V5.update(copy.deepcopy(base_v5))
+        V5.update(v.get('v5', {}))
+        print(f"\n{'=' * 70}\n🔧 Variante {i + 1}/{len(variants)}: {v['name']}  V5 {v.get('v5', {})}\n{'=' * 70}")
+        t0 = time.time()
+        main()
+        os.makedirs(vdir, exist_ok=True)
+        with open(os.path.join(vdir, 'DONE'), 'w') as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M')} {(time.time() - t0) / 3600:.1f} h\n")
+        if DEVICE.type == 'cuda':
+            torch.cuda.empty_cache()
+    print("\n🏁 Head-Tuning: alle Varianten fertig")
 
 
 if __name__ == '__main__':
