@@ -1,7 +1,11 @@
 """
 benchmark_hailo_V6.py — 3-HEF-Pipeline: Schnittstelle zwischen den HEFs als UINT8 statt FLOAT32
 
-Version 6.6 (06.12.2026)
+Version 6.7 (22.12.2026)
+    6.7: Detection mit Eingang disp_s4 (Seg-Decoder, step1 1.18): Quelle 'disp' = Geometry-Ausgang disp_s4,
+         bei uint8 wie die Normalen als UINT8 gelesen und per LUT umgerechnet (auch in --clip-stats).
+         Zuordnung der Eingänge aus hexapod_v5_<teil>_inputs.json neben der HEF (step3 1.14), sonst feste
+         Tabelle (hef_layout 1.3). Ausgabe der Zuordnung beim Start.
     6.6: --clip-stats: Anteil der echten Merkmalswerte, die an den HEF-Grenzen abgeschnitten werden
          (Anlass: V5.2-Geometry ist auf etwa ±3 kalibriert, die Backbone-Ausgänge reichen bis ±30).
     6.5: Routing über die feste Zuordnung in ../hef_layout.py (input_layerN laut Compiler-HN) statt
@@ -195,13 +199,22 @@ def build_plan(stage, dest_infos, bb_out_infos):
         if role is None:
             raise ValueError(f"Backbone-Ausgang {o.name} {tuple(o.shape)} unbekannt")
         bb_role_to_name[role] = o.name
-    table = hef_layout.GEOMETRY_INPUTS if stage == 'geo' else hef_layout.DETECTION_INPUTS
+    table = INPUT_TABLES.get(stage) or (hef_layout.GEOMETRY_INPUTS if stage == 'geo'
+                                        else hef_layout.DETECTION_INPUTS)                 # [V6.7]
     return hef_layout.plan_inputs([(i.name, i.shape) for i in dest_infos], table, bb_role_to_name)
 
 
+INPUT_TABLES = {}      # [V6.7] 'geo'/'det' → Tabelle input_layerN → (Quelle, Merkmal), aus main()
+
+
 def find_normals_info(geo_out_infos):
+    return find_geo_info(geo_out_infos, 'normals_s4')
+
+
+def find_geo_info(geo_out_infos, role):
+    """[V6.7] Geometry-Ausgang mit dieser Rolle (Form eindeutig: disp_s4 120×160×1, normals_s4 120×160×3)."""
     for info in geo_out_infos:
-        if hef_layout.role_by_shape(info.shape, hef_layout.GEOMETRY_OUT_SHAPES) == 'normals_s4':
+        if hef_layout.role_by_shape(info.shape, hef_layout.GEOMETRY_OUT_SHAPES) == role:
             return info
     return None
 
@@ -239,10 +252,16 @@ class Pipeline3HEF:
         self.det_in = list(hefs['detection'].get_input_vstream_infos())
         self.det_out = list(hefs['detection'].get_output_vstream_infos())
         self.normals_info = find_normals_info(self.geo_out)
+        self.geo_plan = build_plan('geo', self.geo_in, self.bb_out)
+        self.det_plan = build_plan('det', self.det_in, self.bb_out)
+        used = {src for _, src, _ in self.det_plan if src in hef_layout.GEO_SOURCES}     # [V6.7]
+        self.geo_src = {src: find_geo_info(self.geo_out, hef_layout.GEO_SOURCES[src]) for src in used}
+        if 'normals' not in self.geo_src:
+            self.geo_src['normals'] = self.normals_info
 
         u8 = iface == 'uint8'
         F32 = FormatType.FLOAT32
-        normals_name = self.normals_info.name if self.normals_info else None
+        geo_u8 = {i.name for i in self.geo_src.values() if i is not None}              # [V6.7]
 
         def t_bb_out(i):
             return format_of(hw_dtype(i)) if u8 else F32
@@ -251,7 +270,7 @@ class Pipeline3HEF:
             return format_of(hw_dtype(i)) if u8 else F32
 
         def t_geo_out(i):
-            return format_of(hw_dtype(i)) if (u8 and i.name == normals_name) else F32
+            return format_of(hw_dtype(i)) if (u8 and i.name in geo_u8) else F32
 
         ng = self.ng
         self.p = {
@@ -265,8 +284,6 @@ class Pipeline3HEF:
                                    lambda i: F32)),
         }
 
-        self.geo_plan = build_plan('geo', self.geo_in, self.bb_out)
-        self.det_plan = build_plan('det', self.det_in, self.bb_out)
         self.luts = {}
         self.clip_info = {}        # [V6.6] (stage, dest) → Masken, LUT, Quelle, Bereiche
         self.clip_hist = None      # [V6.6] None = aus; sonst (stage, dest) → Liste Histogramme je Aufruf
@@ -283,9 +300,9 @@ class Pipeline3HEF:
         """(scale, zp, dtype) der Quelle einer Verbindung."""
         if src == 'img':
             return 1.0, 0.0, np.uint8          # Rohbild 0..255, wie V5 (img.astype(float32))
-        if src == 'normals':
-            s, z, _, _ = quant_of(self.normals_info)
-            return s, z, hw_dtype(self.normals_info)
+        if src in self.geo_src:                                      # [V6.7] Normalen, disp_s4
+            s, z, _, _ = quant_of(self.geo_src[src])
+            return s, z, hw_dtype(self.geo_src[src])
         info = next(o for o in self.bb_out if o.name == key)
         s, z, _, _ = quant_of(info)
         return s, z, hw_dtype(info)
@@ -302,7 +319,7 @@ class Pipeline3HEF:
                                    ('det', self.det_plan, self.det_in)):
             by_name = {i.name: i for i in infos}
             for dest, src, key in plan:
-                if src == 'zeros' or (src == 'normals' and self.normals_info is None):
+                if src == 'zeros' or (src in self.geo_src and self.geo_src[src] is None):
                     continue
                 d = by_name[dest]
                 ds, dz, dmin, dmax = quant_of(d)
@@ -322,6 +339,9 @@ class Pipeline3HEF:
         print(f"   Routing Geometry: {[(d, s, k) for d, s, k in self.geo_plan]}")
         print(f"   Routing Detection: {[(d, s, k) for d, s, k in self.det_plan]}")
         print(f"   Normalen: {self.normals_info.name if self.normals_info else 'nicht gefunden'}")
+        if 'disp' in self.geo_src:                                      # [V6.7]
+            d = self.geo_src['disp']
+            print(f"   disp_s4 → Detection: {d.name if d else 'nicht gefunden'}")
         if self.iface == 'uint8':
             print(f"   LUT-Backend: {'cv2.LUT' if cv2 is not None else 'NumPy (langsamer, cv2 fehlt)'}")
 
@@ -351,7 +371,8 @@ class Pipeline3HEF:
                 return [pipe.infer(f) for f in feeds]
 
     # -----------------------------------------------------------------
-    def _feed(self, stage, plan, in_infos, img, normals, feat_l, feat_r):
+    def _feed(self, stage, plan, in_infos, img, geo, feat_l, feat_r):
+        """geo: Quelle ('normals', 'disp') → Array aus der Geometry oder None. [V6.7]"""
         feed = {}
         u8 = self.iface == 'uint8'
         by_name = {i.name: i for i in in_infos}
@@ -362,8 +383,8 @@ class Pipeline3HEF:
                 a = feat_r[key]
             elif src == 'img':
                 a = img if u8 else img.astype(np.float32)
-            elif src == 'normals' and normals is not None:
-                a = normals
+            elif src in hef_layout.GEO_SOURCES and (geo or {}).get(src) is not None:
+                a = geo[src]
             else:
                 shape = (1,) + tuple(by_name[dest].shape)
                 feed[dest] = np.zeros(shape, dtype=hw_dtype(by_name[dest]) if u8 else np.float32)
@@ -414,16 +435,18 @@ class Pipeline3HEF:
         t2 = time.perf_counter()
         geo_out = self._infer_many('geo', 'geometry', [geo_feed])[0]
         t3 = time.perf_counter()
-        normals = geo_out.get(self.normals_info.name) if self.normals_info else None
-        det_feed = self._feed('det', self.det_plan, self.det_in, img_l, normals, feat_l, feat_r)
+        geo = {src: (geo_out.get(i.name) if i is not None else None) for src, i in self.geo_src.items()}
+        det_feed = self._feed('det', self.det_plan, self.det_in, img_l, geo, feat_l, feat_r)
         t4 = time.perf_counter()
         det_out = self._infer_many('det', 'detection', [det_feed])[0]
         t5 = time.perf_counter()
         # Nachbearbeitung: Normalen für Brain/Planung als float (nur bei uint8 nötig)
-        if self.iface == 'uint8' and normals is not None:
-            s, z, _, _ = quant_of(self.normals_info)
+        if self.iface == 'uint8':                                       # [V6.7] alle UINT8-Ausgänge
             geo_out = dict(geo_out)
-            geo_out[self.normals_info.name] = (normals.astype(np.float32) - z) * s
+            for src, i in self.geo_src.items():
+                if i is not None and geo.get(src) is not None:
+                    s, z, _, _ = quant_of(i)
+                    geo_out[i.name] = (geo[src].astype(np.float32) - z) * s
         t6 = time.perf_counter()
 
         t['backbone'] = (t1 - t0) * 1000
@@ -689,6 +712,11 @@ def main():
     print(f"Bildpaare: {len(pairs)} ({', '.join(p[0] for p in pairs)}); Zeitmessung auf dem ersten")
 
     hefs = {k: HEF(os.path.join(args.hef_dir, n)) for k, n in HEF_NAMES.items()}
+    for stage, part in (('geo', 'geometry'), ('det', 'detection')):            # [V6.7]
+        p = os.path.join(args.hef_dir, HEF_NAMES[part])
+        INPUT_TABLES[stage] = hef_layout.load_input_table(part, p)
+        src = 'Datei' if os.path.exists(hef_layout.inputs_json_path(p, part)) else 'feste Tabelle'
+        print(f"Eingänge {part} ({src}): {INPUT_TABLES[stage]}")
 
     # Referenz zuerst, damit der Sweep im ersten uint8-Lauf gegen sie rechnen kann
     ref_key = ('float', 'activate') if ('float', 'activate') in configs else configs[0]

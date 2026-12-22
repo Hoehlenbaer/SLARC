@@ -1,7 +1,9 @@
 """
 compare_hef_fp32.py — Quantisierungsverlust der HEFs gegenüber FP32 (WSL)
 
-Version 1.3 (12.12.2026)
+Version 1.4 (22.12.2026)
+    1.4: Detection mit Eingang disp_s4 (Seg-Decoder): ONNX- und HAR-Eingänge nach Namen (hef_layout 1.3);
+         HarQuant.detection(bl, geo) nimmt die Geometry-Ausgänge (Dict) statt nur der Normalen.
     1.3: mit convex_up (Geometry-Ausgang disp_full): zusätzlich Fehler auf voller Auflösung gegen FP32
          ('disp_full') und gegen GT ('gt_full', alle gültigen Pixel 480×640). Bisherige Kennzahlen auf disp_s4.
     1.2: Emulation im Stapel: je Teil ein infer_context für alle Bilder (DFC rechnet intern in Stapeln von
@@ -93,9 +95,9 @@ class OnnxRef(OnnxChain):
         src = {'feat_l': bl, 'feat_r': br}
         feed = {name: nchw(src[s_][f]) for name, (s_, f) in hl.ONNX_GEOMETRY_INPUTS.items()}
         geo = _to_roles(self._run('geometry', feed), hl.GEOMETRY_OUT_SHAPES)
-        n = geo['normals_s4'] if normals is None else normals
-        feed = {'f_s4_l': nchw(bl['f_s4']), 'f_s8_l': nchw(bl['f_s8']), 'f_s16_l': nchw(bl['f_s16']),
-                'f_s32_l': nchw(bl['f_s32']), 'normals_s4': nchw(n)}
+        g = geo if normals is None else {**geo, 'normals_s4': normals}
+        feed = hl.onnx_feed('detection', [i.name for i in self.s['detection'].get_inputs()],
+                            {'feat_l': bl}, g)                                     # [1.4]
         det = _to_roles(self._run('detection', feed), hl.DETECTION_OUT_SHAPES)
         return geo, det
 
@@ -144,13 +146,22 @@ class HarQuant(HarChain):
 
     def geometry(self, bl, br):
         src = {'feat_l': bl, 'feat_r': br}
-        plan = hl.plan_inputs(self.inputs['geometry'], hl.GEOMETRY_INPUTS, self.to_name)
+        plan = hl.plan_inputs(self.inputs['geometry'], self.tables['geometry'], self.to_name)
         return _to_roles(self._infer('geometry', {name: src[s_][f] for name, s_, f in plan}),
                          hl.GEOMETRY_OUT_SHAPES)
 
-    def detection(self, bl, normals):
-        plan = hl.plan_inputs(self.inputs['detection'], hl.DETECTION_INPUTS, self.to_name)
-        feed = {name: (normals if s_ == 'normals' else bl[f]) for name, s_, f in plan}
+    def detection(self, bl, geo):
+        """[1.4] geo: Geometry-Ausgänge (Dict mit normals_s4, disp_s4) oder nur die Normalen (Array)."""
+        geo = geo if isinstance(geo, dict) else {'normals_s4': geo}
+        plan = hl.plan_inputs(self.inputs['detection'], self.tables['detection'], self.to_name)
+        feed = {}
+        for name, s_, f in plan:
+            if s_ in hl.GEO_SOURCES:
+                if hl.GEO_SOURCES[s_] not in geo:
+                    sys.exit(f"Detection braucht {hl.GEO_SOURCES[s_]} aus der Geometry")
+                feed[name] = geo[hl.GEO_SOURCES[s_]]
+            else:
+                feed[name] = bl[f]
         return _to_roles(self._infer('detection', feed), hl.DETECTION_OUT_SHAPES)
 
 
@@ -494,9 +505,9 @@ def main():
         FGEO = stack([f[2] for f in fp])
         ql, qr = har.backbone(GL), har.backbone(GR)
         q['qgeo'] = har.geometry(ql, qr)
-        q['qdet'] = har.detection(ql, q['qgeo']['normals_s4'])
+        q['qdet'] = har.detection(ql, q['qgeo'])
         q['ggeo'] = har.geometry(FBL, FBR)                               # nur Geometry quantisiert
-        q['gdet'] = har.detection(FBL, FGEO['normals_s4'])               # nur Detection quantisiert
+        q['gdet'] = har.detection(FBL, FGEO)                             # nur Detection quantisiert
         del ql, qr, FBL, FBR
     n_gt = 0
     for i, (name, gl, gr, gt, dump) in enumerate(items):

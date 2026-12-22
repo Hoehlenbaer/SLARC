@@ -1,7 +1,8 @@
 """
 det_eval_coco.py — Detection gegen echte COCO-Labels: FP32 gegen quantisiert (WSL)
 
-Version 1.0 (07.12.2026)
+Version 1.1 (22.12.2026)
+    1.1: Detection bekommt alle Geometry-Ausgänge (optional disp_s4 für den Seg-Decoder, compare_hef_fp32 1.4).
 
 Anlass: compare_hef_fp32.py zeigt quantisiert nur 199 von 394 FP32-Detektionen gleich. Ob die Erkennung dadurch
 schlechter wird, sagt nur ein Vergleich gegen Labels. Hier: mAP auf COCO val2017 für die 41 Klassen des Modells
@@ -194,9 +195,9 @@ def main():
             G = np.stack(grays)
             ql = har.backbone(G)
             qgeo = har.geometry(ql, ql)
-            qdet = har.detection(ql, qgeo['normals_s4'])
+            qdet = har.detection(ql, qgeo)
             FBL = stack([f[0] for f in fp]); FGEO = stack([f[2] for f in fp])
-            gdet = har.detection(FBL, FGEO['normals_s4'])
+            gdet = har.detection(FBL, FGEO)
             for i, it in enumerate(part):
                 acc['chain_q'].add(dets(qdet, i), it)
                 acc['det_q'].add(dets(gdet, i), it)

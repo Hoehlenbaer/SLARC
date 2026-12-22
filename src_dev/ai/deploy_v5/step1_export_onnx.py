@@ -1,7 +1,9 @@
 """
 step1_export_onnx.py — Schritt 1: Gewichte laden und die drei ONNX-Teile exportieren
 
-Version 1.17 (18.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+Version 1.18 (22.12.2026)          Environment: stereo_wsl (torch, timm, onnx, onnxruntime, onnxsim)
+    1.18: Eingang disp_s4 der Detection auch in der Prüfung (vorher nur im Export → Prüfung brach ab);
+          Pipeline/step3/hef_layout kennen ihn jetzt (hef_layout 1.3, step3 1.14, benchmark 6.7).
     1.17: seg_aspp aus dem Checkpoint (fused_hexapod_v5 1.19).
     1.16: fpn_ch und yolo_width aus dem Checkpoint (fused_hexapod_v5 1.18).
     1.15: seg_decoder und seg_disp_input aus dem Checkpoint (fused_hexapod_v5 1.17); mit seg_disp_input bekommt
@@ -222,6 +224,16 @@ def set_stereo_impl(model, impl):
     head.impl = impl
 
 
+def part_spec(model, part):
+    """[1.18] PARTS[part] mit den optionalen Aus-/Eingängen dieses Modells."""
+    spec = PARTS[part]
+    if part == 'geometry' and getattr(model, 'convex_up', None) is not None:         # [1.7]
+        spec = dict(spec, outputs=spec['outputs'] + ['disp_full'])
+    if part == 'detection' and getattr(model.seg_head, 'disp_input', False):         # [1.15]
+        spec = dict(spec, inputs=spec['inputs'] + [('disp_s4', (1, 1, 120, 160))])
+    return spec
+
+
 def export(model, out_dir, opset, simplify):
     try:
         import onnx
@@ -231,12 +243,9 @@ def export(model, out_dir, opset, simplify):
     if 'dynamo' in inspect.signature(torch.onnx.export).parameters:
         kw['dynamo'] = False                      # alter Exporter wie im Notebook (torch 2.5)
     paths = {}
-    for part, spec in PARTS.items():
+    for part in PARTS:
+        spec = part_spec(model, part)                                                 # [1.18]
         wrapper = spec['wrapper'](model).eval()
-        if part == 'geometry' and getattr(model, 'convex_up', None) is not None:     # [1.7]
-            spec = dict(spec, outputs=spec['outputs'] + ['disp_full'])
-        if part == 'detection' and getattr(model.seg_head, 'disp_input', False):     # [1.15]
-            spec = dict(spec, inputs=spec['inputs'] + [('disp_s4', (1, 1, 120, 160))])
         dummy = tuple(torch.randn(*s) for _, s in spec['inputs'])
         raw = os.path.join(out_dir, f'hexapod_v5_{part}.onnx')
         with torch.no_grad():
@@ -267,7 +276,8 @@ def validate(model, paths, image=None):
     torch.manual_seed(0)
     ok_all = True
     report = {}
-    for part, spec in PARTS.items():
+    for part in PARTS:
+        spec = part_spec(model, part)                                     # [1.18]
         wrapper = spec['wrapper'](model).eval()
         if part == 'backbone' and image is not None:
             x = [torch.from_numpy(((image.astype(np.float32) - hl.NORM_MEAN) / hl.NORM_STD)[None, None])]

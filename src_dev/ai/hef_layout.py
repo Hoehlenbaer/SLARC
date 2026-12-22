@@ -1,7 +1,13 @@
 """
 hef_layout.py — Feste Zuordnung der Ein- und Ausgänge der 3-HEF-Pipeline (FusedHexapodModel V5.x)
 
-Version 1.2 (12.12.2026)
+Version 1.3 (22.12.2026)
+    1.3: Detection optional mit Eingang disp_s4 (Seg-Decoder mit Disparität, fused_hexapod_v5 1.17,
+         Quelle 'disp' = Geometry-Ausgang disp_s4). Mit zusätzlichem Eingang nummeriert der DFC die Eingänge
+         anders (seg_dec32_disp: normals_s4 → input_layer6), die feste Tabelle gilt dann nicht. Deshalb
+         Zuordnung über die ONNX-Namen: aus dem HN der HAR (original_names, table_from_hn) bzw. auf dem Pi aus
+         der Datei hexapod_v5_<teil>_inputs.json neben der HEF (schreibt step3 1.14, load_input_table).
+         Ohne Datei gilt die feste Tabelle wie bisher.
     1.2: GEOMETRY_OPT_SHAPES: optionaler Ausgang 'disp_full' (480×640×1, Vollbild-px) mit convex_up.
     1.1: Detection optional mit getrennten Ausgängen je Skala (reg 4 | obj 1 | cls 41, step1 --split-det):
          merge_split_det() fügt sie wieder zu 46 Kanälen zusammen.
@@ -25,6 +31,9 @@ V4.0 … V5.2 gleich:
 Die Ausgangsnamen der HEFs (conv7, ew_mult5 …) ändern sich mit jedem Compile; deshalb Ausgänge
 über die Form, Eingänge über input_layerN.
 """
+
+import json
+import os
 
 import numpy as np
 
@@ -55,6 +64,56 @@ DETECTION_INPUTS = {
 # Rollennamen der ONNX-Eingänge (Deploy-Notebook) zu denselben Quellen
 ONNX_GEOMETRY_INPUTS = {'f_s4_l': ('feat_l', 'f_s4'), 'f_s8_l': ('feat_l', 'f_s8'),
                         'f_s4_r': ('feat_r', 'f_s4'), 'f_s8_r': ('feat_r', 'f_s8')}
+ONNX_DETECTION_INPUTS = {'f_s4_l': ('feat_l', 'f_s4'), 'f_s8_l': ('feat_l', 'f_s8'),          # [1.3]
+                         'f_s16_l': ('feat_l', 'f_s16'), 'f_s32_l': ('feat_l', 'f_s32'),
+                         'normals_s4': ('normals', 'normals_s4'), 'disp_s4': ('disp', 'disp_s4')}
+ONNX_INPUTS = {'geometry': ONNX_GEOMETRY_INPUTS, 'detection': ONNX_DETECTION_INPUTS}
+FIXED_INPUTS = {'geometry': GEOMETRY_INPUTS, 'detection': DETECTION_INPUTS}
+GEO_SOURCES = {'normals': 'normals_s4', 'disp': 'disp_s4'}           # [1.3] Quelle → Geometry-Ausgang
+
+
+def table_from_names(har_to_onnx, part):
+    """[1.3] {input_layerN: ONNX-Name} → Tabelle input_layerN → (Quelle, Merkmal)."""
+    roles = ONNX_INPUTS[part]
+    unknown = {k: v for k, v in har_to_onnx.items() if v not in roles}
+    if unknown:
+        raise ValueError(f"{part}: unbekannte ONNX-Eingänge {unknown}")
+    return {short(k): roles[v] for k, v in har_to_onnx.items()}
+
+
+def table_from_hn(hn, part):
+    """[1.3] Tabelle aus dem HN (original_names der Eingangsschichten); None, wenn die Namen fehlen."""
+    m = {}
+    for name, layer in hn['layers'].items():
+        if layer.get('type') == 'input_layer':
+            for o in layer.get('original_names') or []:
+                if o in ONNX_INPUTS[part]:
+                    m[short(name)] = o
+    return table_from_names(m, part) if m else None
+
+
+def inputs_json_path(model_path, part):
+    """[1.3] hexapod_v5_<teil>_inputs.json im Ordner der HEF/HAR."""
+    return os.path.join(os.path.dirname(os.path.abspath(model_path)), f'hexapod_v5_{part}_inputs.json')
+
+
+def load_input_table(part, model_path=None):
+    """[1.3] Zuordnung der Eingänge: Datei neben der HEF, sonst feste Tabelle (V5.0 … V5.4)."""
+    p = inputs_json_path(model_path, part) if model_path else None
+    if p and os.path.exists(p):
+        with open(p) as f:
+            return table_from_names(json.load(f), part)
+    return dict(FIXED_INPUTS[part])
+
+
+def onnx_feed(part, input_names, feats, geo=None, nchw=True):
+    """[1.3] Feed für eine ONNX-Session nach Eingangsnamen; feats: Quelle → {Merkmal: NHWC}, geo: Ausgänge."""
+    out = {}
+    for name in input_names:
+        src, feat = ONNX_INPUTS[part][name]
+        a = geo[GEO_SOURCES[src]] if src in GEO_SOURCES else feats[src][feat]
+        out[name] = np.transpose(a, (0, 3, 1, 2)) if nchw else a
+    return out
 
 
 def short(name):
@@ -84,10 +143,10 @@ def plan_inputs(dest_names_shapes, table, bb_role_to_name, feature_shapes=BACKBO
         if key not in table:
             raise ValueError(f"Eingang {name} nicht in der festen Zuordnung ({sorted(table)})")
         src, feat = table[key]
-        expect = (GEOMETRY_OUT_SHAPES['normals_s4'] if src == 'normals' else feature_shapes[feat])
+        expect = (GEOMETRY_OUT_SHAPES[GEO_SOURCES[src]] if src in GEO_SOURCES else feature_shapes[feat])
         if tuple(int(s) for s in shape) != expect:
             raise ValueError(f"Eingang {name}: Form {tuple(shape)}, erwartet {expect} für {src}/{feat}")
-        plan.append((name, src, None if src == 'normals' else bb_role_to_name[feat]))
+        plan.append((name, src, None if src in GEO_SOURCES else bb_role_to_name[feat]))   # [1.3]
     return plan
 
 
