@@ -1,7 +1,11 @@
 """
 step3_quantize_compile.py — Schritt 3: ONNX → HAR → Quantisierung → HEF (Hailo-8)
 
-Version 1.13 (18.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
+Version 1.14 (22.12.2026)          Environment: hailo8_dfc (hailo_sdk_client, onnxruntime, numpy)
+    1.14: Detection mit Eingang disp_s4 (step1 1.15/1.18): Eingänge aus der ONNX-Datei; Kalibrierung mit
+          disp_s4 aus der FP32-Geometry (wie die Normalen); Zuordnung input_layerN → ONNX-Name wird neben
+          HEF/HAR als hexapod_v5_<teil>_inputs.json gespeichert (für Benchmark/Pi, hef_layout 1.3). Mit
+          zusätzlichem Eingang wird nicht gegen die feste Tabelle geprüft (Nummerierung des DFC weicht ab).
     1.13: input_map(strict=False): HAR-Eingänge, die hef_layout nicht kennt (z. B. input_layer6 bei zusätzlichem
           Eingang disp_s4), nur melden statt KeyError. Der DFC nummeriert die Eingänge je nach Graph anders
           (seg_dec32_disp: normals_s4 → input_layer6).
@@ -112,13 +116,8 @@ PARTS = {
     },
 }
 # ONNX-Eingangsname → (Quelle, Merkmal) wie in hef_layout
-ONNX_INPUTS = {
-    'geometry': {'f_s4_l': ('feat_l', 'f_s4'), 'f_s8_l': ('feat_l', 'f_s8'),
-                 'f_s4_r': ('feat_r', 'f_s4'), 'f_s8_r': ('feat_r', 'f_s8')},
-    'detection': {'f_s4_l': ('feat_l', 'f_s4'), 'f_s8_l': ('feat_l', 'f_s8'),
-                  'f_s16_l': ('feat_l', 'f_s16'), 'f_s32_l': ('feat_l', 'f_s32'),
-                  'normals_s4': ('normals', 'normals_s4')},
-}
+ONNX_INPUTS = hl.ONNX_INPUTS                                            # [1.14] eine Tabelle für alle Skripte
+OPTIONAL_INPUTS = {'detection': {'disp_s4': [1, 1, 120, 160]}}         # [1.14] nur wenn die ONNX ihn hat
 
 
 def md5(path):
@@ -167,11 +166,12 @@ class OnnxFeatures:
                 sys.exit(f"Backbone-ONNX: Ausgang {k} fehlt oder hat falsche Form")
         return out
 
-    def normals(self, fl, fr):
+    def geometry(self, fl, fr):
+        """[1.14] alle Geometry-Ausgänge (normals_s4, disp_s4 …) als NHWC."""
         nchw = lambda a: np.ascontiguousarray(np.transpose(a, (0, 3, 1, 2)))
         feeds = {'f_s4_l': nchw(fl['f_s4']), 'f_s8_l': nchw(fl['f_s8']),
                  'f_s4_r': nchw(fr['f_s4']), 'f_s8_r': nchw(fr['f_s8'])}
-        return self._run('geometry', feeds, len(fl['f_s4']))['normals_s4']
+        return self._run('geometry', feeds, len(fl['f_s4']))
 
 
 # =====================================================================
@@ -190,7 +190,9 @@ def input_map(runner, part, strict=True):
     missing = [w for w in want if w not in m]
     if missing:
         sys.exit(f"{part}: HN kennt die Eingänge {missing} nicht (original_names: {m})")
-    if part in ONNX_INPUTS:
+    if part in OPTIONAL_INPUTS and set(want) & set(OPTIONAL_INPUTS[part]):        # [1.14]
+        print(f"   {part}: zusätzlicher Eingang → Zuordnung über die Namen (hexapod_v5_{part}_inputs.json)")
+    elif part in ONNX_INPUTS:
         table = hl.GEOMETRY_INPUTS if part == 'geometry' else hl.DETECTION_INPUTS
         for onnx_name, har_name in m.items():
             if onnx_name in ONNX_INPUTS[part] and table.get(hl.short(har_name)) != ONNX_INPUTS[part][onnx_name]:
@@ -316,9 +318,12 @@ def calib_feed(part, d, feats, n_calib):
         fr = feats.backbone(gr)
         return {'f_s4_l': fl['f_s4'], 'f_s8_l': fl['f_s8'], 'f_s4_r': fr['f_s4'], 'f_s8_r': fr['f_s8']}, n
     fr = feats.backbone(gr) if S[idx].any() else fl
-    nrm = feats.normals(fl, fr)
-    return {'f_s4_l': fl['f_s4'], 'f_s8_l': fl['f_s8'], 'f_s16_l': fl['f_s16'], 'f_s32_l': fl['f_s32'],
-            'normals_s4': nrm}, n
+    geo = feats.geometry(fl, fr)                                        # [1.14] Normalen und disp_s4
+    feed = {'f_s4_l': fl['f_s4'], 'f_s8_l': fl['f_s8'], 'f_s16_l': fl['f_s16'], 'f_s32_l': fl['f_s32'],
+            'normals_s4': geo['normals_s4']}
+    if 'disp_s4' in PARTS[part]['inputs']:
+        feed['disp_s4'] = geo['disp_s4']
+    return feed, n
 
 
 def process(part, args, feats):
@@ -331,6 +336,16 @@ def process(part, args, feats):
     print("\n" + "=" * 70 + f"\n🚀 {part}\n" + "=" * 70)
     name = f'hexapod_v5_{part}_simplified'           # Netzname wie V5.2 → gleiche Schichtnamen
     src = onnx_path(d, part)
+    if part in OPTIONAL_INPUTS:                                         # [1.14] optionale Eingänge laut ONNX
+        try:
+            import onnx
+            have = {i.name for i in onnx.load(src).graph.input}
+        except ImportError:
+            have = set()
+        PARTS[part]['inputs'] = {**{k: v for k, v in PARTS[part]['inputs'].items()
+                                    if k not in OPTIONAL_INPUTS[part]},
+                                 **{k: v for k, v in OPTIONAL_INPUTS[part].items() if k in have}}
+        cfg = PARTS[part]
     parsed_har = os.path.join(out, f'hexapod_v5_{part}_parsed.har')
     print(f"① Parsen {os.path.basename(src)} → {os.path.basename(parsed_har)}")
     runner = ClientRunner(hw_arch='hailo8')
@@ -347,6 +362,9 @@ def process(part, args, feats):
 
     har_inputs, hn = input_map(runner, part)
     print(f"② Eingänge: {', '.join(f'{k} → {hl.short(v)}' for k, v in har_inputs.items())}")
+    if part in ONNX_INPUTS:                                             # [1.14] Zuordnung für Benchmark/Pi
+        with open(hl.inputs_json_path(os.path.join(out, 'x'), part), 'w') as f:
+            json.dump({hl.short(v): k for k, v in har_inputs.items()}, f, indent=2)
     alls = os.path.join(out, f'{part}_script.alls')
     lines = write_alls(alls, part, hn, har_inputs, args.opt, args.calibset_size, args.compiler_level,
                        args.clip, args.clip_layers, args.qft_epochs, args.n_calib, args.max_control,

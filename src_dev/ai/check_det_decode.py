@@ -1,7 +1,9 @@
 """
 check_det_decode.py — Prüft die Dekodierung der YOLO-Köpfe gegen die FP32-Referenz (WSL)
 
-Version 1.6 (12.12.2026)
+Version 1.7 (22.12.2026)
+    1.7: Detection-Eingänge nach Namen (hef_layout 1.3): ONNX über die Eingangsnamen der Session, HAR über
+         original_names im HN; optionaler Eingang disp_s4 (Seg-Decoder) aus der Geometry.
     1.6: Geometry-Tabelle am Schlüssel erkannt statt über die Objekt-Identität (disp_full wurde sonst nicht zugeordnet).
     1.5: optionaler Geometry-Ausgang disp_full (convex_up) wird zugeordnet und durchgereicht.
     1.4: OnnxChain akzeptiert getrennte Detection-Ausgänge (step1 --split-det, reg/obj/cls 4/1/41).
@@ -170,8 +172,8 @@ class OnnxChain:
         src = {'feat_l': bl, 'feat_r': br}
         feed = {name: nchw(src[s_][f]) for name, (s_, f) in hl.ONNX_GEOMETRY_INPUTS.items()}
         geo = _to_roles(self._run('geometry', feed), hl.GEOMETRY_OUT_SHAPES)
-        feed = {'f_s4_l': nchw(bl['f_s4']), 'f_s8_l': nchw(bl['f_s8']), 'f_s16_l': nchw(bl['f_s16']),
-                'f_s32_l': nchw(bl['f_s32']), 'normals_s4': nchw(geo['normals_s4'])}
+        feed = hl.onnx_feed('detection', [i.name for i in self.s['detection'].get_inputs()],
+                            {'feat_l': bl}, geo)                                  # [1.7]
         det = _to_roles(self._run('detection', feed), hl.DETECTION_OUT_SHAPES)
         return _roles_per_image(bl, geo, det, n)
 
@@ -193,7 +195,7 @@ class HarChain:
         self.ctx = {'native': InferenceContext.SDK_NATIVE,
                     'fp_optimized': InferenceContext.SDK_FP_OPTIMIZED}[context]
         self.normalize = context == 'native'
-        self.r, self.inputs = {}, {}
+        self.r, self.inputs, self.tables = {}, {}, {}
         for part in ('backbone', 'geometry', 'detection'):
             p = os.path.join(har_dir, f'hexapod_v5_{part}.har')
             if not os.path.exists(p):
@@ -201,6 +203,10 @@ class HarChain:
             print(f"   HAR {part}: {p}")
             self.r[part] = ClientRunner(har=p)
             self.inputs[part] = self._input_layers(self.r[part])
+            if part != 'backbone':                                      # [1.7] Zuordnung aus dem HN
+                hn = self.r[part].get_hn()
+                hn = json.loads(hn) if isinstance(hn, str) else hn
+                self.tables[part] = hl.table_from_hn(hn, part) or dict(hl.FIXED_INPUTS[part])
         print(f"   Kontext: {context}")
 
     @staticmethod
@@ -238,11 +244,12 @@ class HarChain:
         br = _to_roles(self._infer('backbone', {name_in: img(grays_r)}), hl.BACKBONE_OUT_SHAPES)
         src = {'feat_l': bl, 'feat_r': br}
         to_name = {r: r for r in hl.BACKBONE_OUT_SHAPES}
-        plan = hl.plan_inputs(self.inputs['geometry'], hl.GEOMETRY_INPUTS, to_name)
+        plan = hl.plan_inputs(self.inputs['geometry'], self.tables['geometry'], to_name)
         geo = _to_roles(self._infer('geometry', {name: src[s_][f] for name, s_, f in plan}),
                         hl.GEOMETRY_OUT_SHAPES)
-        plan = hl.plan_inputs(self.inputs['detection'], hl.DETECTION_INPUTS, to_name)
-        feed = {name: (geo['normals_s4'] if s_ == 'normals' else src[s_][f]) for name, s_, f in plan}
+        plan = hl.plan_inputs(self.inputs['detection'], self.tables['detection'], to_name)
+        feed = {name: (geo[hl.GEO_SOURCES[s_]] if s_ in hl.GEO_SOURCES else src[s_][f])
+                for name, s_, f in plan}                                                  # [1.7]
         det = _to_roles(self._infer('detection', feed), hl.DETECTION_OUT_SHAPES)
         return _roles_per_image(bl, geo, det, n)
 
