@@ -1,6 +1,6 @@
 # SLARC – Stand und Entscheidungen (Mechanik, Elektronik, Simulation)
 
-Stand: 25.10.2026, Brain-Punkte 08.11.2026. Zusammenfassung aus dem CAD-, Hardware- und Sim-Chat (Oktober 2026). Quelle der Wahrheit für Code und CAD ist das Repo **Hoehlenbaer/SLARC** (`master`). Dieses Dokument hält Entscheidungen, Begründungen und Messwerte fest, die nicht direkt im Code stehen.
+Stand: 25.10.2026, Brain-Punkte 08.11.2026, Perzeption (Abschnitt 9) 22.12.2026. Zusammenfassung aus dem CAD-, Hardware- und Sim-Chat (Oktober 2026). Quelle der Wahrheit für Code und CAD ist das Repo **Hoehlenbaer/SLARC** (`master`). Dieses Dokument hält Entscheidungen, Begründungen und Messwerte fest, die nicht direkt im Code stehen.
 
 ---
 
@@ -20,6 +20,9 @@ Stand: 25.10.2026, Brain-Punkte 08.11.2026. Zusammenfassung aus dem CAD-, Hardwa
 | CAD-URDF + Meshes + Doku | `utilities/Motion_development/slarc_sim/urdf/` |
 | STL-Exporte und Cura-Projekte `AKP_*.3mf` | `Drawings/STL files/` |
 | Cura-Generator + Vorlagen (Quelle: Stückliste, Blatt Druckteile) | `Drawings/Cura/` |
+| Perzeption: Training und Auswertung | `src_dev/ai/training/` |
+| Perzeption: Export, Kalibrierung, Compile, Compile-Tests (README) | `src_dev/ai/deploy_v5/` |
+| Pi-Benchmark der 3-HEF-Pipeline | `src_dev/ai/hefs/benchmark_hailo_V6.py` |
 
 Arbeitsweise mit Claude: jede Änderung auf eigenem Branch + PR, Marco merged. Nach dem Merge Branch löschen. Zu Beginn einer Sitzung frischen `master` holen. Mehrere offene PRs, die dieselbe Binärdatei (Stückliste) ändern, werden in einem PR zusammengeführt (Konflikte in .xlsx lassen sich auf GitHub nicht lösen). Auf einen Branch nur weiter pushen, solange sein PR nachweislich noch offen ist – sonst neuer Branch/PR vom aktuellen master.
 
@@ -179,11 +182,42 @@ Arbeitsweise mit Claude: jede Änderung auf eigenem Branch + PR, Marco merged. N
 
 ---
 
-## 9. Perzeption (unverändert)
+## 9. Perzeption (Stand V5.4A, 22.12.2026)
 
-- FusedHexapodModel V5.0, 3 HEFs, **1+3+1 Kontexte, 16,5 FPS**.
-- INT8-Check: EPE FP32 1,134 px / INT8 1,121 px.
-- Schwäche Himmel → Nachtraining mit echten SLARC-Bildern.
+Kurzfassung. Messwerte, Versuche und Begründungen stehen in den offenen Punkten 14–22 und den Nachträgen darunter.
+
+**Produktivmodell: V5.4A** (Vorschlag Perzeptions-Chat 22.12.2026). Gewichte `v54_ht/A_dw_fpn96/checkpoints/checkpoint_v5_3_last.pth` (v54 Schritt 78 000 + 10 000 Schritte Head-Tuning Variante A). Backbone- und Geometry-HEF von V5.4, Detection neu. Pi: `~/hefs_V5.4A`.
+
+**Architektur** (`src_dev/ai/deploy_v5/fused_hexapod_v5.py` 1.19, Entscheidung 15.12.2026):
+- Backbone resnet18 (ImageNet, erste Conv auf 1 Kanal summiert), ChannelAligner 64/128/128/256. Grund: im Quant-Test bestes Matching ohne Training und 7–10 dB mehr SNR an s4/s8 als mnv2_140, HW-Latenz 3,9 statt 8,1 ms (Punkt 21).
+- Stereo: gelerntes Kostenvolumen + Korrelationsvolumen (GwC, 8 Gruppen), Hourglass 2 Ebenen, Soft-Argmax voll, convex_up_s4 (s8 → s4) und convex_up (s4 → Vollbild, Ausgang `disp_full`). Export `--stereo-impl shiftconv`. `cv_reduction.1` in 16 Bit (in 8 Bit nur ~20 von 256 Codes genutzt). Kein Konfidenz-Gate im Netz (griff nie).
+- Normalen ungenormt (`normals_raw`), Länge über Hilfsverlust nahe 1, genormt wird auf dem Pi. Sie dienen vor allem der Seg (ohne sie WALKABLE −8 bis −10 Pp), Stereo nutzt sie kaum.
+- Seg: 6 Klassen WALKABLE, STEP, WALL, OBSTACLE, VOID, TERRAIN; Seg-Decoder 64 auf s4 mit disp_s4 als Eingang (V5.4A); STEP-Labelregel (Tuning 1.8). Ausgewertet auch als 5 Klassen mit BLOCKED = WALL ∪ OBSTACLE (segT5).
+- Detection: 41 Klassen (40 COCO + UNKNOWN), FPN 96, Köpfe 128. Tür, Fenster, Dose fehlen weiterhin (Punkt 12).
+
+**Training** (`src_dev/ai/training/FusedHexapodModel_V5_3-Tuning.py`): v54 von Anfang an mit resnet18, TartanAir + TartanGround, 78 001 Schritte in 42,5 h (Punkt „v54 Training abgeschlossen“). Auswertung auf TartanAir_eval (13 Sequenzen) und TG-Holdout, je 128 Paare, gegen GT in Vollbild-px. Head-Tuning V5.4A: nur sppf, fpn_neck, seg_head, yolo_head, Rest eingefroren.
+
+**Deploy** (`src_dev/ai/deploy_v5/`, Schritte 1–3 und 5, DFC 3.33.1): 3 HEFs, Kontexte Backbone 1 / Geometry 2 / Detection 1, Größe 12,6 / 7,7 / 4,3 MB. Schnittstelle uint8:scheduler mit LUT `f32` (Entscheidung 06.12.2026, bitgleich mit float), Zuordnung der Eingänge über `hexapod_v5_<teil>_inputs.json` (`hef_layout.py` 1.3).
+
+**Messwerte V5.4A** (quantisierte Kette, in Klammern FP32):
+
+| Größe | Wert |
+|---|---|
+| Pi, `benchmark_hailo_V6.py`, uint8:scheduler | 51,4 ms / 19,5 FPS, CPU 45 % eines Kerns (Detection 10,2 ms; Backbone 21,7 und Geometry 17,5 ms wie V5.4) |
+| Stereo bad3 gegen GT, 65 Paare TartanAir_eval | 7,1 % (6,2 %); Geometry identisch mit V5.4 |
+| Rauigkeit auf laut GT ebenen Flächen | 0,43 px (0,15 px) → für das Höhenraster je Zelle mitteln |
+| Normalen gegen FP32 | 2,5° Mittel, 7,0° p95 |
+| COCO val2017, 500 Bilder, AP50 | 37,6 (39,4); V5.4: 37,3 (38,9) |
+| Seg TG STEP-IoU / segT5 | 22,68 % / 50,88 % (V5.4: 19,34 / 50,22) |
+| Seg TA segT5 | 44,77 % |
+
+Die Zahlen von V5.0 (EPE 0,97 px auf s4, mAP@50 0,253, mIoU 22,6 %) sind wegen anderer Auswertung nicht vergleichbar.
+
+**Offen:**
+- Himmel und echte Bilder: alle Zahlen synthetisch bzw. COCO; Nachtraining mit SLARC-Bildern braucht zuerst die Stereo-Kalibrierung.
+- AI-Worker (`ai_worker.py`) und Höhenraster sind noch Gerüst (Punkt 22).
+- disp_s4 ist auf −20,9…43,3 quantisiert, ein Drittel der Codes für negative Werte; für das Höhenraster prüfen.
+- Neue Klassen Tür, Fenster, Dose (Punkt 12); zeitliche Fusion der Tiefe (Punkt 14).
 - **Ziel Bildrate (13.12.2026, bestätigt): ≥ 15 FPS reine Inferenz auf dem Pi (≤ 66,7 ms je Bildpaar).** Plausibilisiert: Tripod in der Ebene ≈ 0,43 m/s laut Sim (V10.17, `--no-stairs --auto 4800 --gait tripod`, cmd_vx 1,0, Mittel über 4800 Frames bei 240 Hz; ob die echten ST3215 unter Last so schnell sind, ist offen), Klettern im Mittel 1–2 cm/s. Bei 15 FPS bewegt sich SLARC ≈ 3 cm je Bild; vom Ereignis bis zum Ergebnis der Perzeption vergehen höchstens ≈ 130 ms (ein Bildtakt warten + Inferenz), weniger als die menschliche Reaktionszeit (≈ 200–250 ms). Die ganze Kette (Brain, ESP32, Servo) kommt dazu und liegt damit etwa in der Größenordnung des Menschen, nicht deutlich darunter. Stand V5.3C: 44,7 ms / 22,4 FPS (uint8:scheduler) – ≈ 22 ms Reserve, die für Qualität (z. B. stärkere Backbone) genutzt werden darf; Rest für CPU-Arbeit nebenher (Rektifizierung, Dekodierung, Tiefe) nicht ganz verplanen.
 
 ### 9b. Wiedererkennen von Objekten und Personen (08.11.2026, fest)
