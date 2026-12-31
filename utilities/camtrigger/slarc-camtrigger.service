@@ -1,0 +1,14 @@
+# slarc-camtrigger.service — Hardware-Trigger der Kameras beim Booten einschalten (Version 1.0, 31.12.2026)
+[Unit]
+Description=SLARC Kamera-Hardware-Trigger (PWM an GPIO18)
+After=sysinit.target
+DefaultDependencies=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/slarc-camtrigger start
+ExecStop=/usr/local/sbin/slarc-camtrigger stop
+
+[Install]
+WantedBy=multi-user.target
