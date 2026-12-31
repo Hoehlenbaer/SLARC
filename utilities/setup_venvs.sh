@@ -2,10 +2,13 @@
 
 # =============================================================================
 # setup_venvs.sh
-# Version 2.1 (01.12.2026)
+# Version 2.2 (31.12.2026)
 # Richtet alle virtuellen Environments für das SLARC-Projekt ein, installiert den
 # Hailo-Stack (hailo-all), baut llama-server für das High-Level-Brain und lädt die Modelle.
 #
+# V2.2: - Kamera-Hardware-Trigger einrichten (utilities/camtrigger/install.sh, sudo): Moduloption
+#         trigger_mode=1, Dienst slarc-camtrigger (GPIO18 = PWM0 Kanal 2), udev-Regel.
+#         Abschalten mit --no-camtrigger.
 # V2.1: - venvs im Projektordner (<Repo>/venvs, per .gitignore ausgenommen) statt fest
 #         ~/projects/slarc/venvs; der Ordner heißt auf dem Pi inzwischen SLARC. SLARC_VENVS
 #         überschreibt. Aliase in ~/.bashrc mit altem Pfad werden ersetzt.
@@ -30,6 +33,7 @@
 #     --llama-ref REF    llama.cpp-Stand für llama-server (Commit, Tag, Branch; Standard: gemessener Stand)
 #     --legacy-llm       zusätzlich Qwen3-4B-Instruct-2507 laden (exploration_manager, LlamaBrain)
 #     --no-models        keine Modelle laden
+#     --no-camtrigger    Kamera-Trigger-Dienst nicht einrichten
 #     -h, --help         Hilfe
 # =============================================================================
 
@@ -55,6 +59,7 @@ LLAMA_CPP_REF="a691b2345844ce1b430201fc5fd404ce062e05f2"
 UPDATE_LLAMA=0
 LEGACY_LLM=0
 NO_MODELS=0
+NO_CAMTRIGGER=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -62,6 +67,7 @@ while [ $# -gt 0 ]; do
         --llama-ref)    shift; LLAMA_CPP_REF="${1:?--llama-ref braucht einen Wert}"; UPDATE_LLAMA=1 ;;
         --legacy-llm)   LEGACY_LLM=1 ;;
         --no-models)    NO_MODELS=1 ;;
+        --no-camtrigger) NO_CAMTRIGGER=1 ;;
         -h|--help)      sed -n '/^# Verwendung:/,/^# ====/{/^# ====/d;s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
         *) echo "⚠️ Unbekannte Option: $1 (siehe --help)"; exit 1 ;;
     esac
@@ -488,6 +494,36 @@ install_system_deps
 install_hailo
 
 # =============================================================================
+# 2b. Kamera-Hardware-Trigger [V2.2] – Moduloption wirkt erst nach Reboot
+# =============================================================================
+
+install_camtrigger() {
+    local inst="$SCRIPT_DIR/camtrigger/install.sh"
+    echo ""
+    if [ "$NO_CAMTRIGGER" = 1 ]; then
+        echo "ℹ️  --no-camtrigger: Kamera-Trigger übersprungen."
+        return 0
+    fi
+    if [ ! -f "$inst" ]; then
+        echo "⚠️ $inst fehlt – Kamera-Trigger übersprungen."
+        return 0
+    fi
+    if ! grep -q "Raspberry Pi 5" /proc/device-tree/model 2>/dev/null; then
+        echo "ℹ️  Kein Raspberry Pi 5 – Kamera-Trigger übersprungen (GPIO18 = PWM0 Kanal 2 gilt nur für den Pi 5)."
+        return 0
+    fi
+    echo "📷 Kamera-Trigger einrichten (sudo)..."
+    if sudo sh "$inst"; then
+        CAMTRIGGER_NEW=1
+    else
+        echo "⚠️ Kamera-Trigger-Einrichtung fehlgeschlagen – Setup wird fortgesetzt."
+    fi
+}
+
+CAMTRIGGER_NEW=0
+install_camtrigger
+
+# =============================================================================
 # 3. Venvs anlegen
 # =============================================================================
 
@@ -615,6 +651,7 @@ echo "🎉 All venvs checked, created if needed, and configured successfully."
 echo ""
 echo "ℹ️  Hinweise:"
 echo "   - Falls Hailo neu installiert wurde: sudo reboot"
+[ "$CAMTRIGGER_NEW" = 1 ] && echo "   - Kamera-Trigger: trigger_mode=1 gilt nach dem nächsten Reboot; prüfen mit slarc-camtrigger status"
 echo "   - Hailo-Verify nach Reboot: hailortcli fw-control identify"
 echo "   - Brain-Server starten:      llm-server   (bzw. bash ${SCRIPT_DIR}/llm_server.sh)"
 echo "   - llama-server:             $LLAMA_SERVER_BIN"

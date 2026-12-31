@@ -1,3 +1,8 @@
+# HINWEIS (31.12.2026): Auf dem Pi 5 ist GPIO18 PWM0 Kanal 2 (Pin-Funktion a3), nicht pwm0.
+# Richtig: sudo pinctrl set 18 a3 pn; echo 2 > .../export; Werte in pwmchip0/pwm2/.
+# Dauerhaft einrichten: utilities/camtrigger (systemd-Dienst slarc-camtrigger, Moduloption trigger_mode=1).
+# Die Befehle unten sind der alte Stand und schalten Kanal 0 (GPIO12).
+
 sudo su
 echo 1 > /sys/module/imx296/parameters/trigger_mode
 

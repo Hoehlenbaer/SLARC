@@ -1,0 +1,4 @@
+# /etc/default/slarc-camtrigger — Takt und Belichtung des Kamera-Triggers
+# Nach Änderung: sudo systemctl restart slarc-camtrigger
+FPS=50
+EXPOSURE_US=8000
