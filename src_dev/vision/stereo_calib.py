@@ -8,6 +8,7 @@ Version 1.3 (31.12.2026)
          (Modell, volles D, R, Ausgabe-P für 640 × 480, raw_rotation). Maps in rectify_640x480.npz gelten jetzt
          für das echte Rohbild (Drehung eingerechnet) und ein vorher flächengemittelt halbiertes Bild
          (720 × 540, gegen Aliasing; vorher direkt 1440 → 640 bilinear); Anwendung mit rectify_raw().
+         capture --look: nur Live-Ansicht (Drehung, links/rechts, Ecken, Trigger prüfen), speichert nichts.
     1.2: Live-Ansicht beider Kameras im Browser (Standard, Port 8080: http://slarc:8080), auch über SSH ohne
          Bildschirm: beide Bilder nebeneinander, erkannte Ecken, Abdeckung (3 × 3, Ecken gespeicherter Paare),
          Status und Zeitversatz. --web 0 schaltet sie ab; --preview (Fenster am Pi) bleibt.
@@ -290,6 +291,11 @@ def capture(args):
     board, d = make_board(args.square, args.marker)
     det = Detector(board, d)
     n_all = len(board_points(board))
+    if args.look:                                                       # [1.3] nur ansehen
+        args.out = args.out or '/tmp/stereo_calib_look'
+        print("Nur Live-Ansicht (--look): es wird nichts gespeichert.")
+    elif not args.out:
+        sys.exit("--out fehlt (oder --look für nur ansehen)")
     os.makedirs(args.out, exist_ok=True)
     trig = check_trigger(args)                                          # [1.1]
     cams = open_cameras(args.exposure, args.gain, args.fps)
@@ -341,7 +347,7 @@ def capture(args):
             else:
                 hist, novel = [], False
             dt_ms = abs(tl - tr) / 1e6
-            take = (args.manual and want['go']) or (not args.manual and ok and still and novel)
+            take = not args.look and ((args.manual and want['go']) or (not args.manual and ok and still and novel))
             if args.manual and want['go']:
                 want['go'] = False
                 if not ok:
@@ -368,7 +374,7 @@ def capture(args):
                     empty = [f"{['oben', 'mitte', 'unten'][i]}-{['links', 'mitte', 'rechts'][j]}"
                              for i, j in zip(*np.where(cover[0] == 0))]
                     print(f"   noch ohne Ecken: {', '.join(empty)}")
-            state = ('gespeichert' if take else 'ruhig halten …' if ok and not still else
+            state = (f"nur ansehen, Drehung {args.rotate}°" if args.look else 'gespeichert' if take else 'ruhig halten …' if ok and not still else
                      'Pose schon vorhanden – Brett bewegen' if ok and not novel else 'Brett nicht in beiden Bildern')
             if not take:
                 print(f"\r   L {nl:2d}  R {nr:2d}  gemeinsam {common:2d}  Δt {dt_ms:5.2f} ms  {state:<38}",
@@ -682,7 +688,8 @@ def main():
         p.add_argument('--square', type=float, default=BOARD['square_mm'], help='gemessene Feldgröße in mm')
         p.add_argument('--marker', type=float, default=BOARD['marker_mm'], help='Markergröße in mm (Feld × 0,72)')
     c = sub._name_parser_map['capture']
-    c.add_argument('--out', required=True)
+    c.add_argument('--out', help='Ordner für die Paare (entfällt mit --look)')
+    c.add_argument('--look', action='store_true', help='nur Live-Ansicht, nichts speichern')
     c.add_argument('--exposure', type=int, default=8000, help='Belichtung µs, nur im Freilauf')
     c.add_argument('--gain', type=float, default=2.0)
     c.add_argument('--fps', type=float, default=10.0, help='nur im Freilauf; mit Trigger gibt der PWM den Takt')
