@@ -1,7 +1,10 @@
 """
 stereo_calib.py — Stereo-Kalibrierung und Rektifikation der SLARC-Kameras mit ChArUco
 
-Version 1.1 (31.12.2026)
+Version 1.2 (31.12.2026)
+    1.2: Live-Ansicht beider Kameras im Browser (Standard, Port 8080: http://slarc:8080), auch über SSH ohne
+         Bildschirm: beide Bilder nebeneinander, erkannte Ecken, Abdeckung (3 × 3, Ecken gespeicherter Paare),
+         Status und Zeitversatz. --web 0 schaltet sie ab; --preview (Fenster am Pi) bleibt.
     1.1: capture prüft beim Start den Hardware-Trigger (trigger_mode des imx296-Treibers, PWM-Kanal) und
          gibt Bildrate und Belichtung aus dem PWM aus; ohne Trigger Abbruch mit Hinweis, außer --free-run.
          Im Trigger-Modus wirken --fps und --exposure nicht (Belichtung = Periode − Duty-Cycle).
@@ -39,6 +42,8 @@ skalierten Rohbilds genommen (≈ 357 px bei 2,8 mm), mit alpha/balance 0 (nur g
 nutzt TartanAir fx 320 und TartanGround fx 360,6 bei 640 × 480; mit --fx-out lässt sich das angleichen.
 """
 import argparse
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import glob
 import json
 import os
@@ -207,6 +212,74 @@ def pose_key(corners, ids, n_all):
     return np.array([c[0], c[1], size, aspect / 3.0, len(ids) / n_all])
 
 
+class WebView:
+    """[1.2] MJPEG-Stream der Vorschau: / zeigt die Seite, /stream die Bilder (~10 Hz)."""
+
+    def __init__(self, port):
+        self.jpg, self.lock = None, threading.Lock()
+        view = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith('/stream'):
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=f')
+                    self.end_headers()
+                    try:
+                        while True:
+                            with view.lock:
+                                j = view.jpg
+                            if j is not None:
+                                self.wfile.write(b'--f\r\nContent-Type: image/jpeg\r\nContent-Length: '
+                                                 + str(len(j)).encode() + b'\r\n\r\n' + j + b'\r\n')
+                            time.sleep(0.1)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                else:
+                    page = (b'<html><head><title>SLARC Kalibrierung</title></head>'
+                            b'<body style="margin:0;background:#111"><img src="/stream" style="width:100%"></body></html>')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.end_headers()
+                    self.wfile.write(page)
+
+        self.srv = ThreadingHTTPServer(('0.0.0.0', port), H)
+        self.srv.daemon_threads = True
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def put(self, bgr):
+        ok, buf = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        if ok:
+            with self.lock:
+                self.jpg = buf.tobytes()
+
+
+def draw_view(l, r, res, cover_pts, status, n_saved, dt_ms):
+    """[1.2] Beide Bilder 640 × 480 nebeneinander: Ecken grün, Abdeckung gespeicherter Paare gelb, 3 × 3-Raster."""
+    W, H = 640, 480
+    sx, sy = W / RAW_W, H / RAW_H
+    vis = np.hstack([cv2.cvtColor(cv2.resize(i, (W, H), interpolation=cv2.INTER_AREA), cv2.COLOR_GRAY2BGR)
+                     for i in (l, r)])
+    for k in range(2):
+        for x in (W // 3, 2 * W // 3):
+            cv2.line(vis, (k * W + x, 0), (k * W + x, H - 1), (90, 90, 90), 1)
+        for y in (H // 3, 2 * H // 3):
+            cv2.line(vis, (k * W, y), (k * W + W - 1, y), (90, 90, 90), 1)
+        for x, y in cover_pts[k][-4000:]:
+            cv2.circle(vis, (int(x * sx) + k * W, int(y * sy)), 1, (0, 200, 255), -1)
+        for x, y in res[k][0]:
+            cv2.circle(vis, (int(x * sx) + k * W, int(y * sy)), 3, (0, 255, 0), -1)
+        cv2.putText(vis, ['links (CAM0)', 'rechts (CAM1)'][k] + f'  Ecken {len(res[k][1])}', (k * W + 8, 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+    cv2.line(vis, (W, 0), (W, H - 1), (255, 255, 255), 2)
+    cv2.putText(vis, f'{status}   Paare {n_saved}   dt {dt_ms:.2f} ms', (8, H - 12),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+    return vis
+
+
 def capture(args):
     board, d = make_board(args.square, args.marker)
     det = Detector(board, d)
@@ -215,6 +288,14 @@ def capture(args):
     trig = check_trigger(args)                                          # [1.1]
     cams = open_cameras(args.exposure, args.gain, args.fps)
     print(f"Kameras offen (Verstärkung {args.gain}). Strg+C beendet.")
+    web = None
+    if args.web:                                                        # [1.2]
+        try:
+            web = WebView(args.web)
+            print(f"Live-Ansicht: http://{os.uname().nodename}:{args.web}  (oder IP des Pi)")
+        except OSError as e:
+            print(f"   Live-Ansicht nicht möglich (Port {args.web}): {e}")
+    cover_pts = ([], [])
     saved = sorted(glob.glob(os.path.join(args.out, 'pair_*_left.png')))
     keys, cover = [], np.zeros((2, 3, 3), int)
     meta_path = os.path.join(args.out, 'capture_meta.json')
@@ -264,6 +345,7 @@ def capture(args):
                 cv2.imwrite(base + '_right.png', r)
                 keys.append(pose_key(*res[0], n_all))
                 for ci_, (cc, _) in enumerate(res):
+                    cover_pts[ci_].extend(cc.tolist())                  # [1.2] für die Ansicht
                     for x, y in cc:
                         cover[ci_, min(int(y / RAW_H * 3), 2), min(int(x / RAW_W * 3), 2)] += 1
                 meta['pairs'].append({'n': n, 'ts_left': int(tl), 'ts_right': int(tr), 'dt_ms': dt_ms,
@@ -278,17 +360,16 @@ def capture(args):
                     empty = [f"{['oben', 'mitte', 'unten'][i]}-{['links', 'mitte', 'rechts'][j]}"
                              for i, j in zip(*np.where(cover[0] == 0))]
                     print(f"   noch ohne Ecken: {', '.join(empty)}")
-            else:
-                state = ('ruhig halten …' if ok and not still else 'Pose schon vorhanden – Brett bewegen'
-                         if ok and not novel else 'Brett nicht in beiden Bildern')
+            state = ('gespeichert' if take else 'ruhig halten …' if ok and not still else
+                     'Pose schon vorhanden – Brett bewegen' if ok and not novel else 'Brett nicht in beiden Bildern')
+            if not take:
                 print(f"\r   L {nl:2d}  R {nr:2d}  gemeinsam {common:2d}  Δt {dt_ms:5.2f} ms  {state:<38}",
                       end='', flush=True)
+            if web:                                                     # [1.2]
+                web.put(draw_view(l, r, res, cover_pts, state.replace('–', '-').replace('…', '...'), n, dt_ms))
             if args.preview:
-                vis = np.hstack([cv2.cvtColor(cv2.resize(i, (720, 540)), cv2.COLOR_GRAY2BGR) for i in (l, r)])
-                for k_, (cc, _) in enumerate(res):
-                    for x, y in cc * 0.5:
-                        cv2.circle(vis, (int(x) + 720 * k_, int(y)), 3, (0, 255, 0), -1)
-                cv2.imshow('stereo_calib', vis)
+                cv2.imshow('stereo_calib', draw_view(l, r, res, cover_pts, state.replace('–', '-')
+                                                     .replace('…', '...'), n, dt_ms))
                 if cv2.waitKey(1) & 0xFF == 27:
                     break
     except KeyboardInterrupt:
@@ -566,6 +647,7 @@ def main():
     c.add_argument('--manual', action='store_true', help='speichern mit Enter statt automatisch')
     c.add_argument('--free-run', action='store_true', help='ohne Hardware-Trigger (nicht synchron) erlauben')
     c.add_argument('--preview', action='store_true', help='Vorschaufenster (nur mit Bildschirm)')
+    c.add_argument('--web', type=int, default=8080, help='Live-Ansicht im Browser auf diesem Port (0 = aus)')
     c.add_argument('--still-s', type=float, default=0.5, help='so lange ruhig halten')
     c.add_argument('--still-px', type=float, default=4.0, help='erlaubte Bewegung des Mittelpunkts (px, Rohbild)')
     c.add_argument('--novelty', type=float, default=0.12, help='Mindestabstand zu gespeicherten Posen')
