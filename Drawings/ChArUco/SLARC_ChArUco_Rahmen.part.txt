@@ -1,0 +1,73 @@
+partdown 3
+part "ChArUco-Rahmen" {
+  material "PLA"
+  color "#d8d4ca"
+  // why: Klebefläche liegt beim Druck auf dem Bett, damit sie eben wird
+  made by print(walls: 3, infill: 20)
+  or made by print(walls: 3, infill: 20), material "PETG"
+  or made by print(process: "SLS"), material "PA12"
+
+  param w = 285 mm in 275..295 mm "Breite"
+  param h = 195 mm in 175..205 mm "Höhe"
+  param face_t = 1 mm in 0.8..2 mm "Dicke der Klebefläche"
+  param skin_t = 0.6 mm in 0.4..1 mm "Haut über den Fenstern"
+  param depth = 8 mm in 5..15 mm "Tiefe der Rippen"
+  param rib_t = 1.6 mm in 1.2..3 mm "Rippenstärke"
+  param rim_t = 2.4 mm in 1.6..4 mm "Randstärke"
+  param cells_x: count = 6 in 4..8 "Felder quer"
+  param cells_z: count = 4 in 2..6 "Felder hoch"
+  param land = 6 mm in 4..12 mm "Klebesteg neben den Rippen"
+  param grip_d = 30 mm in 24..40 mm "Griffdurchmesser"
+  param grip_len = 100 mm in 60..140 mm "Grifflänge"
+
+  let px = w / cells_x
+  let pz = h / cells_z
+  let tip = depth + grip_len
+
+  // Dünne Klebefläche für das laminierte Blatt, Vorderseite bei y = 0
+  sketch face_plan on xz(-face_t) { outline = rect(w, h, center: [0, h / 2], corner: 6 mm) }
+  plate = extrude(face_plan, face_t)
+
+  // Umlaufender Rand gibt der Platte die Biegesteifigkeit an den Kanten
+  sketch rim_plan on xz(-depth) {
+    ring = rect(w, h, center: [0, h / 2], corner: 6 mm) - rect(w - 2 * rim_t, h - 2 * rim_t, center: [0, h / 2], corner: 6 mm - rim_t)
+  }
+  rim = extrude(rim_plan, depth)
+
+  // Rippengitter hält die Fläche eben, bei wenig Material
+  sketch rib_plan on xz(-depth) {
+    ribs_v = repeat(rect(rib_t, h - rim_t), at: row(from: [-w / 2 + px, h / 2], to: [w / 2 - px, h / 2], count: cells_x - 1))
+    ribs_h = repeat(rect(w - rim_t, rib_t), at: row(from: [0, pz], to: [0, h - pz], count: cells_z - 1))
+    outline = ribs_v + ribs_h
+  }
+  ribs = extrude(rib_plan, depth)
+
+  // Griff in der Mitte der Rückseite, mit breitem Fuß auf dem Rippenkreuz
+  sketch grip_profile on xy(h / 2) {
+    half = polygon([[0, 0], [25 mm, 0], [25 mm, depth + 2 mm], [grip_d / 2, depth + 14 mm], [grip_d / 2, tip - 8 mm], [grip_d / 2 + 2 mm, tip - 6 mm], [grip_d / 2 + 2 mm, tip - 1 mm], [grip_d / 2 + 1 mm, tip], [0, tip]])
+  }
+  grip = revolve(grip_profile, axis: y)
+
+  // Fenster sparen Material; die Haut darunter schließt sie wieder
+  sketch window_plan on plate.front {
+    wins = repeat(rect(px - rib_t - 2 * land, pz - rib_t - 2 * land, corner: 4 mm), at: grid(center: [0, h / 2], count: [cells_x, cells_z], step: [px, pz]))
+    outline = wins - circle(d: 62 mm, center: [0, h / 2])
+  }
+  windows = cut(window_plan)
+
+  // Geschlossene dünne Haut (3 Lagen) bündig mit der Klebefläche, damit Papier direkt plan aufliegt
+  sketch skin_plan on xz(-skin_t) { outline = rect(w, h, center: [0, h / 2], corner: 6 mm) }
+  skin = extrude(skin_plan, skin_t)
+
+  // Optional: Stativgewinde 1/4"-20 über eine eingeschobene Mutter
+  frame grip_end = place(origin: [0, tip, h / 2], z: [0, 1, 0])
+  tripod_bore = hole(grip_end, at: [0, 0], d: 6.6 mm, depth: 30 mm)
+  // why: 2 mm Wand vor der Mutter, damit eine kurze Stativschraube (≈ 5,5 mm) noch greift
+  sketch nut_plan on yz { nut = rect(6 mm, 11.5 mm, center: [tip - 5 mm, h / 2]) }
+  nut_slot = cut(nut_plan, depth: 20 mm)
+
+  frame print_bed = place(plate.front, at: [0, h / 2])
+
+  // why: die Haut ist bewusst 0,6 mm (3 Lagen); alles Tragende ist dicker
+  check min_wall >= 0.5 mm
+}
