@@ -12,7 +12,7 @@ und PWM an GPIO18 (Stiftleiste Pin 12).
 Einrichten (einmal, auf dem Pi):
 
     cd ~/projects/SLARC/utilities/camtrigger
-    sudo ./install.sh
+    sudo ./install.sh        (oder automatisch über utilities/setup_venvs.sh, ab V2.2)
     sudo reboot                      # trigger_mode=1 wirkt ab dem nächsten Laden des Treibers
 
 Prüfen:
