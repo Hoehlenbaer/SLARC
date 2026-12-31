@@ -1,5 +1,8 @@
 #!/bin/sh
 # slarc-camtrigger — Hardware-Trigger der beiden IMX296 (Pi 5) einschalten/ausschalten
+# Version 1.2 (31.12.2026): PWM0 statt PWM1. GPIO18/PWM0_CHAN2 gehört zum RP1-Baustein PWM0 (1f00098000),
+#   den erst `dtoverlay=pwm,pin=18,func=3` in config.txt einschaltet. 1.0/1.1 griffen auf PWM1 (1f0009c000,
+#   Lüfter) zu, dessen Kanal 2 an keinem Pin liegt: am Pin kam nichts an (pinctrl lev 18 immer 0).
 # Version 1.1 (31.12.2026): status nennt den Grund, wenn trigger_mode nicht lesbar ist
 #
 # GPIO18 (Stiftleiste Pin 12) ist beim Pi 5 PWM0 Kanal 2 (Funktion a3, `pinctrl funcs 18`).
@@ -13,14 +16,14 @@ EXPOSURE_US=8000
 PIN=18
 PIN_FUNC=a3
 CHANNEL=2
-CHIP_MATCH=1f0009c000.pwm          # RP1-PWM0; die Nummer von pwmchipN kann sich mit dem Kernel ändern
+CHIP_MATCH=1f00098000.pwm          # RP1-PWM0 (Overlay pwm,pin=18,func=3); Nummer von pwmchipN kann wechseln
 [ -r /etc/default/slarc-camtrigger ] && . /etc/default/slarc-camtrigger
 
 find_chip() {
     for c in /sys/class/pwm/pwmchip*; do
         case "$(readlink -f "$c")" in *"$CHIP_MATCH"*) echo "$c"; return 0 ;; esac
     done
-    echo "slarc-camtrigger: PWM-Baustein $CHIP_MATCH nicht gefunden" >&2
+    echo "slarc-camtrigger: PWM-Baustein $CHIP_MATCH nicht gefunden – fehlt dtoverlay=pwm,pin=18,func=3 in config.txt?" >&2
     return 1
 }
 
@@ -61,6 +64,9 @@ status)
         echo "trigger_mode=$mode  $PWM nicht exportiert"
     fi
     pinctrl get "$PIN"
+    # Pegel stichprobenartig lesen: bei laufendem PWM gemischt 0/1
+    lev=$(for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do pinctrl lev "$PIN"; sleep 0.007; done | sort | uniq -c | tr '\n' ' ')
+    echo "Pegel an GPIO$PIN (20 Proben): $lev"
     ;;
 *)
     echo "Aufruf: slarc-camtrigger start|stop|status" >&2; exit 2 ;;

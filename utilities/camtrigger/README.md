@@ -4,6 +4,9 @@ Stand 31.12.2026. Schaltet beim Booten den externen Trigger der beiden IMX296 ei
 und PWM an GPIO18 (Stiftleiste Pin 12).
 
 - GPIO18 ist beim Pi 5 **PWM0 Kanal 2**, Pin-Funktion **a3** (`pinctrl funcs 18` → PWM0_CHAN2), sysfs `pwm2`.
+  PWM0 ist der RP1-Baustein `1f00098000.pwm` und braucht `dtoverlay=pwm,pin=18,func=3` in `config.txt`
+  (setzt `install.sh`). Der ohne Overlay sichtbare `1f0009c000.pwm` ist PWM1 (Lüfter); dessen Kanal 2 liegt
+  an keinem Pin (bis 1.1 irrtümlich benutzt).
   Die frühere Anleitung (`Documentation/Setup HW trigger.txt`) schaltete `pwm0` ein (Kanal 0 = GPIO12) und
   setzte den Pin nicht um.
 - Die Kamera belichtet, solange der Pegel low ist: Belichtung = Periode − Duty-Cycle.
