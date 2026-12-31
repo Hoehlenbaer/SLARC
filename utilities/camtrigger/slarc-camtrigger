@@ -1,6 +1,6 @@
 #!/bin/sh
 # slarc-camtrigger — Hardware-Trigger der beiden IMX296 (Pi 5) einschalten/ausschalten
-# Version 1.0 (31.12.2026)
+# Version 1.1 (31.12.2026): status nennt den Grund, wenn trigger_mode nicht lesbar ist
 #
 # GPIO18 (Stiftleiste Pin 12) ist beim Pi 5 PWM0 Kanal 2 (Funktion a3, `pinctrl funcs 18`).
 # Die Kamera belichtet, solange der Pegel low ist: Belichtung = Periode − Duty-Cycle.
@@ -50,7 +50,11 @@ stop)
     echo "slarc-camtrigger: aus"
     ;;
 status)
-    mode=$(cat /sys/module/imx296/parameters/trigger_mode 2>/dev/null || echo "?")
+    if [ ! -d /sys/module/imx296 ]; then
+        mode="? (Treiber imx296 nicht geladen – Kameras angeschlossen?)"
+    else
+        mode=$(cat /sys/module/imx296/parameters/trigger_mode 2>/dev/null || echo "? (nur als root lesbar: sudo slarc-camtrigger status)")
+    fi
     if [ -d "$PWM" ]; then
         echo "trigger_mode=$mode  $PWM enable=$(cat "$PWM/enable") period=$(cat "$PWM/period") duty=$(cat "$PWM/duty_cycle")"
     else
