@@ -179,9 +179,9 @@ Watchdog: Hängt die Firmware mit gezogenen Relais, muss der Task-Watchdog den E
 | GPIO (Pin) | Funktion |
 |---|---|
 | GPIO2 / GPIO3 (3 / 5) | I²C1 → ICM-20948 (Pimoroni, 0x68, alternativ 0x69) |
-| GPIO24 (18) | ICM-20948 INT (Data Ready) |
+| GPIO24 (18) | ICM-20948 INT (Data Ready); derzeit nicht verbunden, IMU wird gepollt (31.12.2026), bei Bedarf nachrüsten |
 | GPIO18 (12) | PWM Kameratrigger: Pi 5 PWM0 Kanal 2, Pin-Funktion a3, sysfs `pwm2`; Belichtung = Periode − Duty-Cycle. Einrichtung per Dienst `slarc-camtrigger` (`utilities/camtrigger`, 31.12.2026) |
-| GPIO23 (16) | Trigger-Rückführung, Flanken-Zeitstempel (libgpiod v2) |
+| GPIO23 (16) | Trigger-Rückführung, Flanken-Zeitstempel (libgpiod v2); derzeit nicht verbunden (31.12.2026), Paarbildung über SensorTimestamp der Kameras |
 | GPIO26 (37) | K1 halten, high = halten (über BC547) |
 | GPIO14 / GPIO15 (8 / 10) | UART zum ESP32, alternativ USB-C (CP2102) am Treiber (offen) |
 | 5 V (2, 4), GND (6, 9) | Versorgung vom DC-DC, falls nicht über USB-C |
