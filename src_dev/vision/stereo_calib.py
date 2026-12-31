@@ -1,0 +1,532 @@
+"""
+stereo_calib.py — Stereo-Kalibrierung und Rektifikation der SLARC-Kameras mit ChArUco
+
+Version 1.0 (31.12.2026)
+
+Brett: SLARC_ChArUco_11x7_25mm_A4.pdf, 11 × 7 Felder, Feld 25 mm, Marker 18 mm, DICT_5X5_100.
+Die Feldgröße vor dem Kalibrieren mit dem Messschieber über 10 Felder nachmessen (--square).
+
+Ablauf
+  1. capture (Pi, venv mit picamera2 und OpenCV): Bildpaare in voller Auflösung 1440 × 1080 aufnehmen.
+       python stereo_calib.py capture --out ~/calib/run1
+     Standard ist die Automatik: Ein Paar wird gespeichert, wenn beide Kameras genug Ecken sehen, das Brett
+     etwa 0,5 s ruhig gehalten wird und die Pose neu ist (anderer Bildbereich, andere Größe oder Neigung).
+     --manual: speichern mit Enter. Konsole zeigt erkannte Ecken und die Abdeckung des Bildes (3 × 3).
+     Mit --preview (nur mit Bildschirm/X): Vorschaufenster mit den erkannten Ecken.
+     Kameras: CAM0 = links, CAM1 = rechts (Hardware_Interfaces.md). Mit Hardware-Trigger
+     (trigger_mode = 1, PWM an GPIO18) gehören die Bilder zum selben Puls; die Zeitstempel werden geprüft
+     (--max-dt-ms). Ohne Trigger reicht ein ruhig gehaltenes Brett.
+
+  2. calibrate (PC/WSL oder Pi): beide Modelle rechnen, vergleichen, Rektifikation erzeugen.
+       python stereo_calib.py calibrate --pairs ~/calib/run1 --out ~/calib/run1/result --square 25.0
+     Modelle: pinhole (Brown-Conrady k1,k2,p1,p2,k3), rational (k1…k6, p1, p2) und fisheye (k1…k4).
+     Ausreißer-Ansichten werden einmal verworfen (Reprojektionsfehler > 2,5 × Median).
+     Ergebnis: stereo_calib.json (alle Parameter, Fehler je Modell), rectify_640x480.npz
+     (Maps für cv2.remap, Q-Matrix, fx und Basis), Kontrollbilder rectified_*.png mit Hilfslinien.
+     Gütemaß: Abweichung der Bildzeilen gleicher Ecken links/rechts nach der Rektifikation
+     (epipolar_px, im 640er-Bild); gut ist < 0,3 px im Mittel.
+
+  3. Anwenden (Pi-Pipeline, später): maps = np.load('rectify_640x480.npz');
+       links = cv2.remap(roh_links, maps['map1x'], maps['map1y'], cv2.INTER_LINEAR) usw.
+     Die Maps bilden das 1440 × 1080-Rohbild direkt auf 640 × 480 ab (verkleinern und rektifizieren in einem
+     Schritt).
+
+Ausgabe-Brennweite (--fx-out): Hardware_Interfaces.md, offener Punkt. Ohne Angabe wird die Brennweite des
+skalierten Rohbilds genommen (≈ 357 px bei 2,8 mm), mit alpha/balance 0 (nur gültige Pixel). Das Training
+nutzt TartanAir fx 320 und TartanGround fx 360,6 bei 640 × 480; mit --fx-out lässt sich das angleichen.
+"""
+import argparse
+import glob
+import json
+import os
+import sys
+import time
+
+import numpy as np
+import cv2
+
+BOARD = dict(squares=(11, 7), square_mm=25.0, marker_mm=18.0, dict_name='DICT_5X5_100')
+RAW_W, RAW_H = 1440, 1080
+# Fisheye-Flags: in OpenCV 4 unter cv2.fisheye, in OpenCV 5 unter cv2
+FE = lambda n: getattr(cv2.fisheye, n, None) or getattr(cv2, n)
+OUT_W, OUT_H = 640, 480
+MIN_CORNERS = 12                    # je Bild für eine brauchbare Ansicht
+MIN_COMMON = 12                     # gemeinsame Ecken links/rechts für die Stereo-Kalibrierung
+
+
+# =====================================================================
+# BRETT UND ERKENNUNG (alte und neue OpenCV-API)
+# =====================================================================
+def make_board(square_mm, marker_mm):
+    d = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, BOARD['dict_name']))
+    sx, sy = BOARD['squares']
+    if hasattr(cv2.aruco, 'CharucoBoard') and not hasattr(cv2.aruco, 'CharucoBoard_create'):
+        board = cv2.aruco.CharucoBoard((sx, sy), square_mm / 1000, marker_mm / 1000, d)
+    elif hasattr(cv2.aruco, 'CharucoBoard_create'):
+        board = cv2.aruco.CharucoBoard_create(sx, sy, square_mm / 1000, marker_mm / 1000, d)
+    else:
+        board = cv2.aruco.CharucoBoard((sx, sy), square_mm / 1000, marker_mm / 1000, d)
+    return board, d
+
+
+class Detector:
+    """Ecken (Nx2 float32) und IDs (N int) eines Grauwertbilds; leer, wenn zu wenig erkannt."""
+
+    def __init__(self, board, dictionary):
+        self.board, self.dict = board, dictionary
+        self.new = hasattr(cv2.aruco, 'CharucoDetector')
+        if self.new:
+            cp = cv2.aruco.CharucoParameters()
+            dp = cv2.aruco.DetectorParameters()
+            dp.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_NONE      # Ecken verfeinert ChArUco selbst
+            self.det = cv2.aruco.CharucoDetector(board, cp, dp)
+        else:
+            self.params = cv2.aruco.DetectorParameters_create()
+
+    def __call__(self, gray):
+        if self.new:
+            cc, ci, _, _ = self.det.detectBoard(gray)
+        else:
+            mc, mi, _ = cv2.aruco.detectMarkers(gray, self.dict, parameters=self.params)
+            if mi is None or len(mi) == 0:
+                return np.zeros((0, 2), np.float32), np.zeros(0, np.int32)
+            _, cc, ci = cv2.aruco.interpolateCornersCharuco(mc, mi, gray, self.board)
+        if ci is None or len(ci) == 0:
+            return np.zeros((0, 2), np.float32), np.zeros(0, np.int32)
+        return cc.reshape(-1, 2).astype(np.float32), ci.reshape(-1).astype(np.int32)
+
+
+def board_points(board):
+    """Objektpunkte aller inneren Ecken in mm (z = 0), Index = Ecken-ID."""
+    p = board.getChessboardCorners() if hasattr(board, 'getChessboardCorners') else board.chessboardCorners
+    return np.asarray(p, np.float32).reshape(-1, 3) * 1000.0
+
+
+# =====================================================================
+# 1. AUFNAHME (Pi)
+# =====================================================================
+def open_cameras(exposure_us, gain, fps):
+    from picamera2 import Picamera2
+    cams = []
+    for idx in (0, 1):
+        cam = Picamera2(idx)
+        cfg = cam.create_video_configuration(
+            main={"size": (RAW_W, RAW_H), "format": "YUV420"}, buffer_count=4,
+            controls={"FrameDurationLimits": (int(1e6 / fps), int(1e6 / fps)),
+                      "ExposureTime": int(exposure_us), "AnalogueGain": float(gain), "AeEnable": False})
+        cam.configure(cfg)
+        cams.append(cam)
+    for cam in cams:
+        cam.start()
+    return cams
+
+
+def grab(cam):
+    """Y-Ebene (1080 × 1440 uint8) und SensorTimestamp (ns)."""
+    req = cam.capture_request()
+    try:
+        cfg = cam.stream_configuration("main")
+        stride, h = cfg["stride"], cfg["size"][1]
+        y = np.frombuffer(req.make_buffer("main"), np.uint8, count=stride * h).reshape(h, stride)[:, :RAW_W].copy()
+        ts = req.get_metadata().get("SensorTimestamp", time.time_ns())
+    finally:
+        req.release()
+    return y, ts
+
+
+def grab_pair(cams, max_dt_ns, tries=10):
+    """Paar mit passenden Zeitstempeln; bei Versatz das ältere Bild nachholen."""
+    (l, tl), (r, tr) = grab(cams[0]), grab(cams[1])
+    for _ in range(tries):
+        if abs(tl - tr) <= max_dt_ns:
+            return l, r, tl, tr
+        if tl < tr:
+            l, tl = grab(cams[0])
+        else:
+            r, tr = grab(cams[1])
+    return l, r, tl, tr
+
+
+def pose_key(corners, ids, n_all):
+    """Lage des Bretts im Bild: Mittelpunkt (0…1), Größe und Neigung (Seitenverhältnis), für die Neuheit."""
+    c = corners.mean(0) / (RAW_W, RAW_H)
+    rect = cv2.minAreaRect(corners)
+    w, h = rect[1]
+    size = np.sqrt(max(w * h, 1.0)) / RAW_W
+    aspect = (max(w, h) / max(min(w, h), 1.0))
+    return np.array([c[0], c[1], size, aspect / 3.0, len(ids) / n_all])
+
+
+def capture(args):
+    board, d = make_board(args.square, args.marker)
+    det = Detector(board, d)
+    n_all = len(board_points(board))
+    os.makedirs(args.out, exist_ok=True)
+    cams = open_cameras(args.exposure, args.gain, args.fps)
+    print(f"Kameras offen (Belichtung {args.exposure} µs, Verstärkung {args.gain}). Strg+C beendet.")
+    saved = sorted(glob.glob(os.path.join(args.out, 'pair_*_left.png')))
+    keys, cover = [], np.zeros((2, 3, 3), int)
+    meta_path = os.path.join(args.out, 'capture_meta.json')
+    meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {'pairs': []}
+    n = len(saved)
+    hist = []
+    scale = 0.5                                                         # Erkennung schneller auf halber Größe
+    if args.manual:
+        import threading
+        want = {'go': False}
+
+        def wait_enter():
+            while True:
+                sys.stdin.readline()
+                want['go'] = True
+        threading.Thread(target=wait_enter, daemon=True).start()
+    try:
+        while True:
+            l, r, tl, tr = grab_pair(cams, args.max_dt_ms * 1e6)
+            res = []
+            for img in (l, r):
+                small = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                cc, ci = det(small)
+                res.append((cc / scale, ci))
+            nl, nr = len(res[0][1]), len(res[1][1])
+            common = len(np.intersect1d(res[0][1], res[1][1]))
+            ok = nl >= MIN_CORNERS and nr >= MIN_CORNERS and common >= MIN_COMMON
+            still = False
+            if ok:
+                k = pose_key(*res[0], n_all)
+                hist = (hist + [(time.time(), res[0][0].mean(0))])[-15:]
+                recent = [p for t, p in hist if time.time() - t < args.still_s]
+                still = len(recent) >= 3 and np.ptp(np.array(recent), axis=0).max() < args.still_px
+                novel = not keys or min(np.abs(np.array(keys) - k).sum(1)) > args.novelty
+            else:
+                hist, novel = [], False
+            dt_ms = abs(tl - tr) / 1e6
+            take = (args.manual and want['go']) or (not args.manual and ok and still and novel)
+            if args.manual and want['go']:
+                want['go'] = False
+                if not ok:
+                    print("   nicht gespeichert: zu wenig Ecken in einem der Bilder")
+                    take = False
+            if take:
+                base = os.path.join(args.out, f'pair_{n:03d}')
+                cv2.imwrite(base + '_left.png', l)
+                cv2.imwrite(base + '_right.png', r)
+                keys.append(pose_key(*res[0], n_all))
+                for ci_, (cc, _) in enumerate(res):
+                    for x, y in cc:
+                        cover[ci_, min(int(y / RAW_H * 3), 2), min(int(x / RAW_W * 3), 2)] += 1
+                meta['pairs'].append({'n': n, 'ts_left': int(tl), 'ts_right': int(tr), 'dt_ms': dt_ms,
+                                      'corners_left': nl, 'corners_right': nr, 'common': common})
+                json.dump({**meta, 'exposure_us': args.exposure, 'gain': args.gain}, open(meta_path, 'w'), indent=1)
+                n += 1
+                hist = []
+                grid = '  '.join('/'.join(f'{min(v, 99):2d}' for v in row) for row in cover[0])
+                print(f"💾 Paar {n:3d}  Ecken L {nl:2d} R {nr:2d} gemeinsam {common:2d}  Δt {dt_ms:.2f} ms  "
+                      f"Abdeckung links (Zeilen oben/mitte/unten): {grid}")
+                if np.any(cover[0] == 0) and n >= 15:
+                    empty = [f"{['oben', 'mitte', 'unten'][i]}-{['links', 'mitte', 'rechts'][j]}"
+                             for i, j in zip(*np.where(cover[0] == 0))]
+                    print(f"   noch ohne Ecken: {', '.join(empty)}")
+            else:
+                state = ('ruhig halten …' if ok and not still else 'Pose schon vorhanden – Brett bewegen'
+                         if ok and not novel else 'Brett nicht in beiden Bildern')
+                print(f"\r   L {nl:2d}  R {nr:2d}  gemeinsam {common:2d}  Δt {dt_ms:5.2f} ms  {state:<38}",
+                      end='', flush=True)
+            if args.preview:
+                vis = np.hstack([cv2.cvtColor(cv2.resize(i, (720, 540)), cv2.COLOR_GRAY2BGR) for i in (l, r)])
+                for k_, (cc, _) in enumerate(res):
+                    for x, y in cc * 0.5:
+                        cv2.circle(vis, (int(x) + 720 * k_, int(y)), 3, (0, 255, 0), -1)
+                cv2.imshow('stereo_calib', vis)
+                if cv2.waitKey(1) & 0xFF == 27:
+                    break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for cam in cams:
+            cam.stop()
+        print(f"\n{n} Paare in {args.out}")
+
+
+# =====================================================================
+# 2. KALIBRIERUNG
+# =====================================================================
+def load_views(pairs_dir, det, objp):
+    views = []
+    for lf in sorted(glob.glob(os.path.join(pairs_dir, 'pair_*_left.png'))):
+        rf = lf.replace('_left.png', '_right.png')
+        if not os.path.exists(rf):
+            continue
+        l, r = cv2.imread(lf, cv2.IMREAD_GRAYSCALE), cv2.imread(rf, cv2.IMREAD_GRAYSCALE)
+        if l is None or r is None or l.shape != (RAW_H, RAW_W):
+            print(f"   übersprungen (Größe/Datei): {os.path.basename(lf)}")
+            continue
+        (cl, il), (cr, ir) = det(l), det(r)
+        views.append({'name': os.path.basename(lf)[:-9], 'L': (cl, il), 'R': (cr, ir)})
+    return views
+
+
+def mono_sets(views, side, objp):
+    obj, img, names = [], [], []
+    for v in views:
+        c, i = v[side]
+        if len(i) >= MIN_CORNERS:
+            obj.append(objp[i]); img.append(c); names.append(v['name'])
+    return obj, img, names
+
+
+def stereo_sets(views, objp):
+    obj, il, ir, names = [], [], [], []
+    for v in views:
+        (cl, idl), (cr, idr) = v['L'], v['R']
+        common, a, b = np.intersect1d(idl, idr, return_indices=True)
+        if len(common) >= MIN_COMMON:
+            obj.append(objp[common]); il.append(cl[a]); ir.append(cr[b]); names.append(v['name'])
+    return obj, il, ir, names
+
+
+def view_errors(model, obj, img, K, D, rvecs, tvecs):
+    out = []
+    for o, i, rv, tv in zip(obj, img, rvecs, tvecs):
+        if model == 'fisheye':
+            p, _ = cv2.fisheye.projectPoints(o.reshape(-1, 1, 3).astype(np.float64), rv, tv, K, D)
+        else:
+            p, _ = cv2.projectPoints(o, rv, tv, K, D)
+        out.append(float(np.sqrt(np.mean(np.sum((p.reshape(-1, 2) - i) ** 2, 1)))))
+    return np.array(out)
+
+
+def calib_mono(model, obj, img):
+    size = (RAW_W, RAW_H)
+    if model == 'fisheye':
+        K = np.array([[RAW_W * 0.6, 0, RAW_W / 2], [0, RAW_W * 0.6, RAW_H / 2], [0, 0, 1]], np.float64)
+        D = np.zeros((4, 1))
+        flags = FE('CALIB_RECOMPUTE_EXTRINSIC') | FE('CALIB_FIX_SKEW') | FE('CALIB_USE_INTRINSIC_GUESS')
+        crit = (cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 200, 1e-9)
+        rms, K, D, rv, tv = cv2.fisheye.calibrate([o.reshape(1, -1, 3).astype(np.float64) for o in obj],
+                                                   [i.reshape(1, -1, 2).astype(np.float64) for i in img],
+                                                   size, K, D, flags=flags, criteria=crit)
+    else:
+        flags = cv2.CALIB_RATIONAL_MODEL if model == 'rational' else 0
+        rms, K, D, rv, tv = cv2.calibrateCamera(obj, img, size, None, None, flags=flags)
+    return rms, K, D, rv, tv
+
+
+def calib_mono_robust(model, obj, img, names, thr):
+    rms, K, D, rv, tv = calib_mono(model, obj, img)
+    err = view_errors(model, obj, img, K, D, rv, tv)
+    bad = err > thr * np.median(err)
+    if bad.any() and (~bad).sum() >= 8:
+        keep = ~bad
+        obj = [o for o, k in zip(obj, keep) if k]
+        img = [i for i, k in zip(img, keep) if k]
+        rms, K, D, rv, tv = calib_mono(model, obj, img)
+    return {'rms': float(rms), 'K': K, 'D': D, 'dropped': [n for n, b in zip(names, bad) if b] if bad.any() else []}
+
+
+def calib_stereo(model, sets, mL, mR):
+    obj, il, ir, _ = sets
+    size = (RAW_W, RAW_H)
+    if model == 'fisheye':
+        # cv2.fisheye.stereoCalibrate bricht ab, wenn die Ansichten verschieden viele Punkte haben
+        # (OpenCV 4/5): alle auf dieselbe Anzahl bringen (gleichmäßig ausdünnen, zu kleine Ansichten weg)
+        n_eq = max(MIN_COMMON, int(np.percentile([len(o) for o in obj], 20)))
+        sel = [np.linspace(0, len(o) - 1, n_eq).astype(int) if len(o) >= n_eq else None for o in obj]
+        obj = [o[k] for o, k in zip(obj, sel) if k is not None]
+        il = [i[k] for i, k in zip(il, sel) if k is not None]
+        ir = [i[k] for i, k in zip(ir, sel) if k is not None]
+        crit = (cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 200, 1e-9)
+        res = cv2.fisheye.stereoCalibrate([o.reshape(1, -1, 3).astype(np.float64) for o in obj],
+                                          [i.reshape(1, -1, 2).astype(np.float64) for i in il],
+                                          [i.reshape(1, -1, 2).astype(np.float64) for i in ir],
+                                          mL['K'].copy(), mL['D'].copy(), mR['K'].copy(), mR['D'].copy(), size,
+                                          flags=FE('CALIB_FIX_INTRINSIC'), criteria=crit)
+        rms, R, T = res[0], res[5], res[6]
+    else:
+        crit = (cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 200, 1e-9)
+        res = cv2.stereoCalibrate(obj, il, ir, mL['K'], mL['D'], mR['K'], mR['D'], size,
+                                  flags=cv2.CALIB_FIX_INTRINSIC | (cv2.CALIB_RATIONAL_MODEL if model == 'rational'
+                                                                   else 0), criteria=crit)
+        rms, R, T = res[0], res[5], res[6]
+    return float(rms), np.asarray(R, np.float64), np.asarray(T, np.float64).reshape(3, 1)
+
+
+def rectify(model, mL, mR, R, T, fx_out, alpha):
+    """Rektifikation direkt vom Rohbild (1440 × 1080) auf 640 × 480; liefert Maps und Projektionen."""
+    size = (RAW_W, RAW_H)
+    s = OUT_W / RAW_W
+    if model == 'fisheye':
+        R1, R2, P1, P2, Q = cv2.fisheye.stereoRectify(mL['K'], mL['D'], mR['K'], mR['D'], size, R, T,
+                                                      flags=cv2.CALIB_ZERO_DISPARITY, newImageSize=size,
+                                                      balance=alpha, fov_scale=1.0)
+    else:
+        R1, R2, P1, P2, Q, _, _ = cv2.stereoRectify(mL['K'], mL['D'], mR['K'], mR['D'], size, R, T,
+                                                    flags=cv2.CALIB_ZERO_DISPARITY, alpha=alpha)
+    P1o, P2o = P1.copy() * 1.0, P2.copy() * 1.0
+    for P in (P1o, P2o):
+        P[:2, :] *= s                                                   # Bildmaßstab 1440 → 640
+    if fx_out:
+        f_old = P1o[0, 0]
+        for P in (P1o, P2o):
+            P[0, 3] *= fx_out / f_old
+            P[0, 0] = P[1, 1] = fx_out
+            P[0, 2], P[1, 2] = OUT_W / 2 - 0.5, OUT_H / 2 - 0.5
+    maps = []
+    for (m, Rr, P) in ((mL, R1, P1o), (mR, R2, P2o)):
+        if model == 'fisheye':
+            mx, my = cv2.fisheye.initUndistortRectifyMap(m['K'], m['D'], Rr, P[:3, :3], (OUT_W, OUT_H), cv2.CV_32FC1)
+        else:
+            mx, my = cv2.initUndistortRectifyMap(m['K'], m['D'], Rr, P[:3, :3], (OUT_W, OUT_H), cv2.CV_32FC1)
+        maps.append((mx, my))
+    fx = float(P1o[0, 0])
+    baseline_mm = float(-P2o[0, 3] / P2o[0, 0])
+    Qo = np.array([[1, 0, 0, -P1o[0, 2]], [0, 1, 0, -P1o[1, 2]], [0, 0, 0, fx],
+                   [0, 0, 1 / baseline_mm, (P1o[0, 2] - P2o[0, 2]) / baseline_mm]], np.float64)
+    return {'R1': R1, 'R2': R2, 'P1': P1o, 'P2': P2o, 'Q': Qo, 'maps': maps, 'fx': fx, 'baseline_mm': baseline_mm}
+
+
+def epipolar_check(model, mL, mR, rect, sets):
+    """Zeilenabweichung gleicher Ecken im rektifizierten 640er-Bild (px) und Anteil gültiger Pixel."""
+    obj, il, ir, _ = sets
+    dy = []
+    for a, b in zip(il, ir):
+        if model == 'fisheye':
+            ua = cv2.fisheye.undistortPoints(a.reshape(-1, 1, 2).astype(np.float64), mL['K'], mL['D'], R=rect['R1'], P=rect['P1'][:3, :3])
+            ub = cv2.fisheye.undistortPoints(b.reshape(-1, 1, 2).astype(np.float64), mR['K'], mR['D'], R=rect['R2'], P=rect['P2'][:3, :3])
+        else:
+            ua = cv2.undistortPoints(a.reshape(-1, 1, 2), mL['K'], mL['D'], R=rect['R1'], P=rect['P1'])
+            ub = cv2.undistortPoints(b.reshape(-1, 1, 2), mR['K'], mR['D'], R=rect['R2'], P=rect['P2'])
+        dy.append(np.abs(ua.reshape(-1, 2)[:, 1] - ub.reshape(-1, 2)[:, 1]))
+    dy = np.concatenate(dy)
+    valid = []
+    for mx, my in rect['maps']:
+        valid.append(float(((mx >= 0) & (mx <= RAW_W - 1) & (my >= 0) & (my <= RAW_H - 1)).mean() * 100))
+    return {'epipolar_px_mean': float(dy.mean()), 'epipolar_px_p95': float(np.percentile(dy, 95)),
+            'valid_pct_left': valid[0], 'valid_pct_right': valid[1]}
+
+
+def hfov_deg(model, m):
+    """Horizontaler Bildwinkel aus der Kalibrierung (Randpunkte der Bildmitte entzerrt)."""
+    pts = np.array([[[0, RAW_H / 2]], [[RAW_W - 1, RAW_H / 2]]], np.float64)
+    if model == 'fisheye':
+        u = cv2.fisheye.undistortPoints(pts, m['K'], m['D']).reshape(-1, 2)
+    else:
+        u = cv2.undistortPoints(pts, m['K'], m['D']).reshape(-1, 2)
+    return float(np.degrees(np.arctan(abs(u[0, 0])) + np.arctan(abs(u[1, 0]))))
+
+
+def calibrate(args):
+    board, d = make_board(args.square, args.marker)
+    det = Detector(board, d)
+    objp = board_points(board)
+    print(f"Brett {BOARD['squares'][0]} × {BOARD['squares'][1]}, Feld {args.square} mm, Marker {args.marker} mm")
+    views = load_views(args.pairs, det, objp)
+    if not views:
+        sys.exit(f"Keine Bildpaare in {args.pairs}")
+    sets = stereo_sets(views, objp)
+    print(f"   {len(views)} Paare, mit ≥ {MIN_COMMON} gemeinsamen Ecken: {len(sets[0])}")
+    if len(sets[0]) < 10:
+        sys.exit("Zu wenige brauchbare Paare (mindestens 10, besser 25–40)")
+    os.makedirs(args.out, exist_ok=True)
+    models = [args.model] if args.model != 'all' else ['pinhole', 'rational', 'fisheye']
+    results = {}
+    for model in models:
+        try:
+            mL = calib_mono_robust(model, *mono_sets(views, 'L', objp), args.outlier)
+            mR = calib_mono_robust(model, *mono_sets(views, 'R', objp), args.outlier)
+            drop = set(mL['dropped']) | set(mR['dropped'])
+            st = tuple(list(x) for x in sets)
+            keep = [n not in drop for n in sets[3]]
+            st = tuple([v for v, k in zip(lst, keep) if k] for lst in st)
+            rms_st, R, T = calib_stereo(model, st, mL, mR)
+            rect = rectify(model, mL, mR, R, T, args.fx_out, args.alpha)
+            chk = epipolar_check(model, mL, mR, rect, st)
+        except cv2.error as e:
+            print(f"   {model}: Kalibrierung fehlgeschlagen ({str(e).splitlines()[-1][:120]})")
+            continue
+        results[model] = {'mL': mL, 'mR': mR, 'R': R, 'T': T, 'rms_stereo': rms_st, 'rect': rect, 'check': chk,
+                          'n_stereo': len(st[0]), 'dropped': sorted(drop)}
+        print(f"\n== {model}")
+        print(f"   RMS links {mL['rms']:.3f} px, rechts {mR['rms']:.3f} px, Stereo {rms_st:.3f} px "
+              f"({len(st[0])} Paare, verworfen {len(drop)})")
+        print(f"   Basis {np.linalg.norm(T):.2f} mm (CAD 65), HFOV links {hfov_deg(model, mL):.1f}°, "
+              f"rechts {hfov_deg(model, mR):.1f}°")
+        print(f"   rektifiziert 640 × 480: fx {rect['fx']:.1f} px, fB {rect['fx'] * rect['baseline_mm'] / 1000:.2f} px·m, "
+              f"Zeilenfehler {chk['epipolar_px_mean']:.3f} px (p95 {chk['epipolar_px_p95']:.3f}), "
+              f"gültige Pixel L {chk['valid_pct_left']:.1f} % R {chk['valid_pct_right']:.1f} %")
+    if not results:
+        sys.exit("Kein Modell erfolgreich")
+    # Einfachstes Modell, das beim Zeilenfehler und beim Stereo-RMS höchstens 5 % schlechter ist als das beste
+    e_min = min(r['check']['epipolar_px_mean'] for r in results.values())
+    s_min = min(r['rms_stereo'] for r in results.values())
+    best = next(m for m in ('pinhole', 'rational', 'fisheye') if m in results
+                and results[m]['check']['epipolar_px_mean'] <= 1.05 * e_min and results[m]['rms_stereo'] <= 1.05 * s_min)
+    print(f"\n→ gewählt: {best} (einfachstes Modell innerhalb 5 % des besten Zeilenfehlers und Stereo-RMS)")
+    r = results[best]
+    mx1, my1 = r['rect']['maps'][0]
+    mx2, my2 = r['rect']['maps'][1]
+    m1x, m1y = cv2.convertMaps(mx1, my1, cv2.CV_16SC2)
+    m2x, m2y = cv2.convertMaps(mx2, my2, cv2.CV_16SC2)
+    np.savez_compressed(os.path.join(args.out, 'rectify_640x480.npz'), map1x=m1x, map1y=m1y, map2x=m2x, map2y=m2y,
+                        Q=r['rect']['Q'], fx=r['rect']['fx'], baseline_mm=r['rect']['baseline_mm'],
+                        model=best, raw_size=np.array([RAW_W, RAW_H]), out_size=np.array([OUT_W, OUT_H]))
+    js = lambda a: np.asarray(a).tolist()
+    out = {'version': '1.0', 'date': time.strftime('%Y-%m-%d'), 'pairs': args.pairs, 'square_mm': args.square,
+           'marker_mm': args.marker, 'chosen': best, 'fx_out': args.fx_out, 'alpha': args.alpha, 'models': {}}
+    for m, x in results.items():
+        out['models'][m] = {'K_left': js(x['mL']['K']), 'D_left': js(x['mL']['D']),
+                            'K_right': js(x['mR']['K']), 'D_right': js(x['mR']['D']),
+                            'R': js(x['R']), 'T_mm': js(x['T']), 'rms_left': x['mL']['rms'],
+                            'rms_right': x['mR']['rms'], 'rms_stereo': x['rms_stereo'], 'n_stereo': x['n_stereo'],
+                            'dropped': x['dropped'], 'baseline_mm': float(np.linalg.norm(x['T'])),
+                            'hfov_left_deg': hfov_deg(m, x['mL']), 'hfov_right_deg': hfov_deg(m, x['mR']),
+                            'rect': {'P1': js(x['rect']['P1']), 'P2': js(x['rect']['P2']), 'R1': js(x['rect']['R1']),
+                                     'R2': js(x['rect']['R2']), 'Q': js(x['rect']['Q']), 'fx': x['rect']['fx'],
+                                     'baseline_mm': x['rect']['baseline_mm']}, **x['check']}
+    with open(os.path.join(args.out, 'stereo_calib.json'), 'w') as f:
+        json.dump(out, f, indent=1)
+    # Kontrollbilder: drei Paare rektifiziert nebeneinander, Hilfslinien alle 40 px
+    names = sorted(glob.glob(os.path.join(args.pairs, 'pair_*_left.png')))
+    for lf in [names[i] for i in np.linspace(0, len(names) - 1, min(3, len(names))).astype(int)]:
+        l = cv2.imread(lf, cv2.IMREAD_GRAYSCALE)
+        rr = cv2.imread(lf.replace('_left.png', '_right.png'), cv2.IMREAD_GRAYSCALE)
+        a = cv2.remap(l, m1x, m1y, cv2.INTER_LINEAR)
+        b = cv2.remap(rr, m2x, m2y, cv2.INTER_LINEAR)
+        vis = cv2.cvtColor(np.hstack([a, b]), cv2.COLOR_GRAY2BGR)
+        for y in range(20, OUT_H, 40):
+            cv2.line(vis, (0, y), (2 * OUT_W - 1, y), (0, 200, 0), 1)
+        cv2.imwrite(os.path.join(args.out, 'rectified_' + os.path.basename(lf).replace('_left', '')), vis)
+    print(f"💾 {args.out}: stereo_calib.json, rectify_640x480.npz, rectified_*.png")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    for p in (sub.add_parser('capture', help='Bildpaare aufnehmen (Pi)'),
+              sub.add_parser('calibrate', help='kalibrieren und rektifizieren')):
+        p.add_argument('--square', type=float, default=BOARD['square_mm'], help='gemessene Feldgröße in mm')
+        p.add_argument('--marker', type=float, default=BOARD['marker_mm'], help='Markergröße in mm (Feld × 0,72)')
+    c = sub._name_parser_map['capture']
+    c.add_argument('--out', required=True)
+    c.add_argument('--exposure', type=int, default=8000, help='Belichtung µs (fest, wie vision_capture)')
+    c.add_argument('--gain', type=float, default=2.0)
+    c.add_argument('--fps', type=float, default=10.0)
+    c.add_argument('--max-dt-ms', type=float, default=2.0, help='max. Zeitversatz links/rechts')
+    c.add_argument('--manual', action='store_true', help='speichern mit Enter statt automatisch')
+    c.add_argument('--preview', action='store_true', help='Vorschaufenster (nur mit Bildschirm)')
+    c.add_argument('--still-s', type=float, default=0.5, help='so lange ruhig halten')
+    c.add_argument('--still-px', type=float, default=4.0, help='erlaubte Bewegung des Mittelpunkts (px, Rohbild)')
+    c.add_argument('--novelty', type=float, default=0.12, help='Mindestabstand zu gespeicherten Posen')
+    k = sub._name_parser_map['calibrate']
+    k.add_argument('--pairs', required=True)
+    k.add_argument('--out', required=True)
+    k.add_argument('--model', choices=['all', 'pinhole', 'rational', 'fisheye'], default='all')
+    k.add_argument('--fx-out', type=float, default=None, help='Brennweite im rektifizierten 640er-Bild (px)')
+    k.add_argument('--alpha', type=float, default=0.0, help='0 = nur gültige Pixel, 1 = ganzes Bild (balance bei fisheye)')
+    k.add_argument('--outlier', type=float, default=2.5, help='Ansicht verwerfen ab Fehler > Faktor × Median')
+    args = ap.parse_args()
+    capture(args) if args.cmd == 'capture' else calibrate(args)
+
+
+if __name__ == '__main__':
+    main()
