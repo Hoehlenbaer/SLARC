@@ -215,6 +215,12 @@ Kurzfassung. Messwerte, Versuche und Begründungen stehen in den offenen Punkten
 
 Die Zahlen von V5.0 (EPE 0,97 px auf s4, mAP@50 0,253, mIoU 22,6 %) sind wegen anderer Auswertung nicht vergleichbar.
 
+**Rektifikation (31.12.2026, `stereo_calib.py` 1.3, `vision_processor.py` 1.4, `rectify_check.py` 1.0):**
+- Kameras kopfüber; `rotation=180` im Overlay wirkungslos (Treiber kann nicht spiegeln). Entscheidung: Drehung in Software, Kalibrierung auf aufrechten Bildern, Rektifikation liest das echte Rohbild und rechnet die Drehung in Shader/Maps ein (kostet nichts).
+- GPU-Shader (`vision_processor.py`) korrigiert: vorher nur k1,k2,p1,p2 (k3 fiel weg, bei −0,3er Verzeichnung am Rand mehrere Pixel), 0,5 px Versatz durch Pixelmitten, Aliasing beim Verkleinern 1440 → 640 ohne Mipmaps, eigene Skalierung von K statt der P aus `stereoRectify`. Jetzt: Brown-Conrady/rational (k1…k6, p1, p2) und Fisheye, Pixelmitten wie OpenCV, Mipmaps, P aus `calibration.json`. Alte `calibration.json` ohne `out_dim` läuft wie bisher (alter Shader).
+- CPU-Referenz (`rectify_640x480.npz`): erst flächengemittelt auf 720 × 540, dann remap; Maps gelten für das Rohbild.
+- Test (synthetische Paare, 30 Stück, k1 −0,32, Basis 65 mm, fx_out 360, llvmpipe-EGL): Ecken GPU gegen CPU Mittel 0,019 px, p99 0,11 px (pinhole), rational 0,020/0,13, fisheye 0,029/0,50 px (Ausreißer am Bildrand); Zeilenfehler GPU 0,10 px Mittel, p95 0,29 px; Grauwerte im Mittel 0,15/255 verschieden. Drehung 0° und 180° gleich. Auf dem Pi (V3D) noch nicht gemessen, auch nicht die Zeit.
+
 **Offen:**
 - Himmel und echte Bilder: alle Zahlen synthetisch bzw. COCO; Nachtraining mit SLARC-Bildern braucht zuerst die Stereo-Kalibrierung.
 - AI-Worker (`ai_worker.py`) und Höhenraster sind noch Gerüst (Punkt 22).

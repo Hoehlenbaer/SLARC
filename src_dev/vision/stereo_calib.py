@@ -1,7 +1,13 @@
 """
 stereo_calib.py — Stereo-Kalibrierung und Rektifikation der SLARC-Kameras mit ChArUco
 
-Version 1.2 (31.12.2026)
+Version 1.3 (31.12.2026)
+    1.3: Kameras sind kopfüber eingebaut, der Sensor kann nicht spiegeln (rotation=180 im Overlay wirkungslos):
+         capture dreht beide Bilder um 180° (--rotate, Standard 180) und speichert sie aufrecht; die Kalibrierung
+         gilt für aufrechte Bilder. calibrate schreibt zusätzlich calibration.json für vision_processor.py 1.4
+         (Modell, volles D, R, Ausgabe-P für 640 × 480, raw_rotation). Maps in rectify_640x480.npz gelten jetzt
+         für das echte Rohbild (Drehung eingerechnet) und ein vorher flächengemittelt halbiertes Bild
+         (720 × 540, gegen Aliasing; vorher direkt 1440 → 640 bilinear); Anwendung mit rectify_raw().
     1.2: Live-Ansicht beider Kameras im Browser (Standard, Port 8080: http://slarc:8080), auch über SSH ohne
          Bildschirm: beide Bilder nebeneinander, erkannte Ecken, Abdeckung (3 × 3, Ecken gespeicherter Paare),
          Status und Zeitversatz. --web 0 schaltet sie ab; --preview (Fenster am Pi) bleibt.
@@ -315,6 +321,8 @@ def capture(args):
     try:
         while True:
             l, r, tl, tr = grab_pair(cams, args.max_dt_ms * 1e6)
+            if args.rotate == 180:                                      # [1.3] Kameras kopfüber
+                l, r = cv2.rotate(l, cv2.ROTATE_180), cv2.rotate(r, cv2.ROTATE_180)
             res = []
             for img in (l, r):
                 small = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
@@ -350,7 +358,7 @@ def capture(args):
                         cover[ci_, min(int(y / RAW_H * 3), 2), min(int(x / RAW_W * 3), 2)] += 1
                 meta['pairs'].append({'n': n, 'ts_left': int(tl), 'ts_right': int(tr), 'dt_ms': dt_ms,
                                       'corners_left': nl, 'corners_right': nr, 'common': common})
-                json.dump({**meta, **trig, 'gain': args.gain}, open(meta_path, 'w'), indent=1)
+                json.dump({**meta, **trig, 'gain': args.gain, 'raw_rotation': args.rotate}, open(meta_path, 'w'), indent=1)
                 n += 1
                 hist = []
                 grid = '  '.join('/'.join(f'{min(v, 99):2d}' for v in row) for row in cover[0])
@@ -547,6 +555,23 @@ def hfov_deg(model, m):
     return float(np.degrees(np.arctan(abs(u[0, 0])) + np.arctan(abs(u[1, 0]))))
 
 
+HALF_W, HALF_H = RAW_W // 2, RAW_H // 2
+
+
+def raw_maps(mx, my, rotation):
+    """[1.3] Maps (aufrechtes Rohbild, volle Auflösung) → Maps für das echte Rohbild, halbiert (720 × 540)."""
+    if rotation == 180:
+        mx, my = (RAW_W - 1) - mx, (RAW_H - 1) - my
+    return ((mx + 0.5) / 2 - 0.5).astype(np.float32), ((my + 0.5) / 2 - 0.5).astype(np.float32)
+
+
+def rectify_raw(raw, maps, side):
+    """[1.3] Rohbild (1080 × 1440 uint8, wie von der Kamera) → rektifiziert 480 × 640. side: 'left'/'right'."""
+    half = cv2.resize(raw, (HALF_W, HALF_H), interpolation=cv2.INTER_AREA)
+    k = '1' if side == 'left' else '2'
+    return cv2.remap(half, maps[f'map{k}x'], maps[f'map{k}y'], cv2.INTER_LINEAR)
+
+
 def calibrate(args):
     board, d = make_board(args.square, args.marker)
     det = Detector(board, d)
@@ -560,6 +585,11 @@ def calibrate(args):
     if len(sets[0]) < 10:
         sys.exit("Zu wenige brauchbare Paare (mindestens 10, besser 25–40)")
     os.makedirs(args.out, exist_ok=True)
+    meta_path = os.path.join(args.pairs, 'capture_meta.json')                   # [1.3]
+    rotation = json.load(open(meta_path)).get('raw_rotation', 0) if os.path.exists(meta_path) else 0
+    if args.raw_rotation is not None:
+        rotation = args.raw_rotation
+    print(f"   Rohbild-Drehung: {rotation}° (gespeicherte Paare sind aufrecht)")
     models = [args.model] if args.model != 'all' else ['pinhole', 'rational', 'fisheye']
     results = {}
     for model in models:
@@ -595,13 +625,24 @@ def calibrate(args):
                 and results[m]['check']['epipolar_px_mean'] <= 1.05 * e_min and results[m]['rms_stereo'] <= 1.05 * s_min)
     print(f"\n→ gewählt: {best} (einfachstes Modell innerhalb 5 % des besten Zeilenfehlers und Stereo-RMS)")
     r = results[best]
-    mx1, my1 = r['rect']['maps'][0]
-    mx2, my2 = r['rect']['maps'][1]
-    m1x, m1y = cv2.convertMaps(mx1, my1, cv2.CV_16SC2)
-    m2x, m2y = cv2.convertMaps(mx2, my2, cv2.CV_16SC2)
-    np.savez_compressed(os.path.join(args.out, 'rectify_640x480.npz'), map1x=m1x, map1y=m1y, map2x=m2x, map2y=m2y,
+    m1x, m1y = cv2.convertMaps(*raw_maps(*r['rect']['maps'][0], rotation), cv2.CV_16SC2)      # [1.3]
+    m2x, m2y = cv2.convertMaps(*raw_maps(*r['rect']['maps'][1], rotation), cv2.CV_16SC2)
+    maps = {'map1x': m1x, 'map1y': m1y, 'map2x': m2x, 'map2y': m2y}
+    np.savez_compressed(os.path.join(args.out, 'rectify_640x480.npz'), **maps,
                         Q=r['rect']['Q'], fx=r['rect']['fx'], baseline_mm=r['rect']['baseline_mm'],
-                        model=best, raw_size=np.array([RAW_W, RAW_H]), out_size=np.array([OUT_W, OUT_H]))
+                        model=best, raw_size=np.array([RAW_W, RAW_H]), out_size=np.array([OUT_W, OUT_H]),
+                        src_size=np.array([HALF_W, HALF_H]), raw_rotation=rotation)
+    # [1.3] calibration.json für vision_processor.py 1.4 (GPU-Rektifikation)
+    jl = lambda a: np.asarray(a, np.float64).tolist()
+    vp = {'version': '1.3', 'date': time.strftime('%Y-%m-%d'), 'model': best, 'dim': [RAW_W, RAW_H],
+          'out_dim': [OUT_W, OUT_H], 'raw_rotation': rotation, 'fx': r['rect']['fx'],
+          'baseline_mm': r['rect']['baseline_mm'], 'Q': jl(r['rect']['Q']),
+          'left': {'K': jl(r['mL']['K']), 'D': jl(np.ravel(r['mL']['D'])), 'R': jl(r['rect']['R1']),
+                   'P': jl(r['rect']['P1'])},
+          'right': {'K': jl(r['mR']['K']), 'D': jl(np.ravel(r['mR']['D'])), 'R': jl(r['rect']['R2']),
+                    'P': jl(r['rect']['P2'])}}
+    with open(os.path.join(args.out, 'calibration.json'), 'w') as f:
+        json.dump(vp, f, indent=1)
     js = lambda a: np.asarray(a).tolist()
     out = {'version': '1.0', 'date': time.strftime('%Y-%m-%d'), 'pairs': args.pairs, 'square_mm': args.square,
            'marker_mm': args.marker, 'chosen': best, 'fx_out': args.fx_out, 'alpha': args.alpha, 'models': {}}
@@ -622,13 +663,15 @@ def calibrate(args):
     for lf in [names[i] for i in np.linspace(0, len(names) - 1, min(3, len(names))).astype(int)]:
         l = cv2.imread(lf, cv2.IMREAD_GRAYSCALE)
         rr = cv2.imread(lf.replace('_left.png', '_right.png'), cv2.IMREAD_GRAYSCALE)
-        a = cv2.remap(l, m1x, m1y, cv2.INTER_LINEAR)
-        b = cv2.remap(rr, m2x, m2y, cv2.INTER_LINEAR)
+        if rotation == 180:                                     # [1.3] gespeichert aufrecht, Maps fürs Rohbild
+            l, rr = cv2.rotate(l, cv2.ROTATE_180), cv2.rotate(rr, cv2.ROTATE_180)
+        a = rectify_raw(l, maps, 'left')
+        b = rectify_raw(rr, maps, 'right')
         vis = cv2.cvtColor(np.hstack([a, b]), cv2.COLOR_GRAY2BGR)
         for y in range(20, OUT_H, 40):
             cv2.line(vis, (0, y), (2 * OUT_W - 1, y), (0, 200, 0), 1)
         cv2.imwrite(os.path.join(args.out, 'rectified_' + os.path.basename(lf).replace('_left', '')), vis)
-    print(f"💾 {args.out}: stereo_calib.json, rectify_640x480.npz, rectified_*.png")
+    print(f"💾 {args.out}: stereo_calib.json, calibration.json (für vision_processor), rectify_640x480.npz, rectified_*.png")
 
 
 def main():
@@ -648,6 +691,8 @@ def main():
     c.add_argument('--free-run', action='store_true', help='ohne Hardware-Trigger (nicht synchron) erlauben')
     c.add_argument('--preview', action='store_true', help='Vorschaufenster (nur mit Bildschirm)')
     c.add_argument('--web', type=int, default=8080, help='Live-Ansicht im Browser auf diesem Port (0 = aus)')
+    c.add_argument('--rotate', type=int, choices=[0, 180], default=180,
+                   help='Rohbilder drehen (180: Kameras kopfüber eingebaut, Hardware_Interfaces.md)')
     c.add_argument('--still-s', type=float, default=0.5, help='so lange ruhig halten')
     c.add_argument('--still-px', type=float, default=4.0, help='erlaubte Bewegung des Mittelpunkts (px, Rohbild)')
     c.add_argument('--novelty', type=float, default=0.12, help='Mindestabstand zu gespeicherten Posen')
@@ -658,6 +703,8 @@ def main():
     k.add_argument('--fx-out', type=float, default=None, help='Brennweite im rektifizierten 640er-Bild (px)')
     k.add_argument('--alpha', type=float, default=0.0, help='0 = nur gültige Pixel, 1 = ganzes Bild (balance bei fisheye)')
     k.add_argument('--outlier', type=float, default=2.5, help='Ansicht verwerfen ab Fehler > Faktor × Median')
+    k.add_argument('--raw-rotation', type=int, choices=[0, 180], default=None,
+                   help='Drehung der Rohbilder (Standard: aus capture_meta.json)')
     args = ap.parse_args()
     capture(args) if args.cmd == 'capture' else calibrate(args)
 
