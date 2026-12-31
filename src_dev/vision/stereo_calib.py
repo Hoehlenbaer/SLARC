@@ -1,7 +1,10 @@
 """
 stereo_calib.py — Stereo-Kalibrierung und Rektifikation der SLARC-Kameras mit ChArUco
 
-Version 1.0 (31.12.2026)
+Version 1.1 (31.12.2026)
+    1.1: capture prüft beim Start den Hardware-Trigger (trigger_mode des imx296-Treibers, PWM-Kanal) und
+         gibt Bildrate und Belichtung aus dem PWM aus; ohne Trigger Abbruch mit Hinweis, außer --free-run.
+         Im Trigger-Modus wirken --fps und --exposure nicht (Belichtung = Periode − Duty-Cycle).
 
 Brett: SLARC_ChArUco_11x7_25mm_A4.pdf, 11 × 7 Felder, Feld 25 mm, Marker 18 mm, DICT_5X5_100.
 Die Feldgröße vor dem Kalibrieren mit dem Messschieber über 10 Felder nachmessen (--square).
@@ -105,6 +108,53 @@ def board_points(board):
 # =====================================================================
 # 1. AUFNAHME (Pi)
 # =====================================================================
+TRIGGER_PARAM = '/sys/module/imx296/parameters/trigger_mode'
+
+
+def trigger_state():
+    """[1.1] Hardware-Trigger: trigger_mode des Treibers und aktive PWM-Kanäle (Periode, Duty-Cycle in ns)."""
+    try:
+        mode = open(TRIGGER_PARAM).read().strip()
+    except OSError:
+        mode = None
+    pwms = []
+    for ch in sorted(glob.glob('/sys/class/pwm/pwmchip*/pwm*')):
+        try:
+            rd = lambda f: open(os.path.join(ch, f)).read().strip()
+            if rd('enable') == '1':
+                pwms.append({'path': ch, 'period_ns': int(rd('period')), 'duty_ns': int(rd('duty_cycle'))})
+        except (OSError, ValueError):
+            continue
+    return mode, pwms
+
+
+def check_trigger(args):
+    """[1.1] Gibt aus, woher Bildrate und Belichtung kommen; bricht ohne Trigger ab, außer --free-run."""
+    mode, pwms = trigger_state()
+    if mode == '1' and pwms:
+        p = pwms[0]
+        fps = 1e9 / p['period_ns']
+        exp_us = (p['period_ns'] - p['duty_ns']) / 1000
+        print(f"Hardware-Trigger aktiv: trigger_mode 1, PWM {p['path']} → {fps:.1f} Hz, "
+              f"Belichtung {exp_us:.0f} µs (Periode − Duty-Cycle). --fps und --exposure wirken nicht.")
+        if len(pwms) > 1:
+            print(f"   Hinweis: {len(pwms)} PWM-Kanäle aktiv, angenommen der erste")
+        if fps > 15:
+            print("   Hinweis: Die Erkennung schafft etwa 10 Paare/s; mehr Hz bringen hier nichts.")
+        if exp_us > 15000:
+            print("   Hinweis: Belichtung > 15 ms, das Brett verwischt beim Halten leicht.")
+        return {'trigger': True, 'fps': fps, 'exposure_us': exp_us, 'pwm': p['path']}
+    why = ('trigger_mode nicht lesbar (Treiber imx296 nicht geladen?)' if mode is None else
+           f'trigger_mode = {mode}' if mode != '1' else 'kein PWM-Kanal aktiv')
+    if not args.free_run:
+        sys.exit(f"Kein Hardware-Trigger: {why}. Einschalten wie in Documentation/Setup HW trigger.txt "
+                 f"(trigger_mode vor dem Öffnen der Kameras), oder --free-run für freilaufende Kameras.")
+    args.max_dt_ms = max(args.max_dt_ms, 500.0 / args.fps)
+    print(f"Freilauf ({why}): Kameras nicht synchron, Paare bis {args.max_dt_ms:.0f} ms Versatz. "
+          f"Brett beim Speichern ganz ruhig halten. Bildrate {args.fps} Hz, Belichtung {args.exposure} µs.")
+    return {'trigger': False, 'fps': args.fps, 'exposure_us': args.exposure}
+
+
 def open_cameras(exposure_us, gain, fps):
     from picamera2 import Picamera2
     cams = []
@@ -162,8 +212,9 @@ def capture(args):
     det = Detector(board, d)
     n_all = len(board_points(board))
     os.makedirs(args.out, exist_ok=True)
+    trig = check_trigger(args)                                          # [1.1]
     cams = open_cameras(args.exposure, args.gain, args.fps)
-    print(f"Kameras offen (Belichtung {args.exposure} µs, Verstärkung {args.gain}). Strg+C beendet.")
+    print(f"Kameras offen (Verstärkung {args.gain}). Strg+C beendet.")
     saved = sorted(glob.glob(os.path.join(args.out, 'pair_*_left.png')))
     keys, cover = [], np.zeros((2, 3, 3), int)
     meta_path = os.path.join(args.out, 'capture_meta.json')
@@ -217,7 +268,7 @@ def capture(args):
                         cover[ci_, min(int(y / RAW_H * 3), 2), min(int(x / RAW_W * 3), 2)] += 1
                 meta['pairs'].append({'n': n, 'ts_left': int(tl), 'ts_right': int(tr), 'dt_ms': dt_ms,
                                       'corners_left': nl, 'corners_right': nr, 'common': common})
-                json.dump({**meta, 'exposure_us': args.exposure, 'gain': args.gain}, open(meta_path, 'w'), indent=1)
+                json.dump({**meta, **trig, 'gain': args.gain}, open(meta_path, 'w'), indent=1)
                 n += 1
                 hist = []
                 grid = '  '.join('/'.join(f'{min(v, 99):2d}' for v in row) for row in cover[0])
@@ -508,11 +559,12 @@ def main():
         p.add_argument('--marker', type=float, default=BOARD['marker_mm'], help='Markergröße in mm (Feld × 0,72)')
     c = sub._name_parser_map['capture']
     c.add_argument('--out', required=True)
-    c.add_argument('--exposure', type=int, default=8000, help='Belichtung µs (fest, wie vision_capture)')
+    c.add_argument('--exposure', type=int, default=8000, help='Belichtung µs, nur im Freilauf')
     c.add_argument('--gain', type=float, default=2.0)
-    c.add_argument('--fps', type=float, default=10.0)
+    c.add_argument('--fps', type=float, default=10.0, help='nur im Freilauf; mit Trigger gibt der PWM den Takt')
     c.add_argument('--max-dt-ms', type=float, default=2.0, help='max. Zeitversatz links/rechts')
     c.add_argument('--manual', action='store_true', help='speichern mit Enter statt automatisch')
+    c.add_argument('--free-run', action='store_true', help='ohne Hardware-Trigger (nicht synchron) erlauben')
     c.add_argument('--preview', action='store_true', help='Vorschaufenster (nur mit Bildschirm)')
     c.add_argument('--still-s', type=float, default=0.5, help='so lange ruhig halten')
     c.add_argument('--still-px', type=float, default=4.0, help='erlaubte Bewegung des Mittelpunkts (px, Rohbild)')
