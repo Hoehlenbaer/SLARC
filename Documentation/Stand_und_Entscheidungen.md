@@ -28,7 +28,7 @@ Arbeitsweise mit Claude: jede Änderung auf eigenem Branch + PR, Marco merged. N
 
 ---
 
-## 2. Bein (Makro V9.14)
+## 2. Bein (Makro V9.15)
 
 **Standardparameter (von Marco festgelegt):** Coxa 60 mm, Femur 150 mm, Tibia-Sehne 175 mm (Knieachse → Fußspitze), Knick 38,6° nach unten, Fußsegment 140 mm → Segment 1 (`tib_a`) = 42,2 mm. Standardpose im Makro: q_femur −15°, q_tibia 100°.
 
@@ -93,6 +93,7 @@ Arbeitsweise mit Claude: jede Änderung auf eigenem Branch + PR, Marco merged. N
 - **TPU-Druckqualität Kugelkuppe (14.11.2026):** Der erste Fuß (Cura V1.6) war sauber, der zweite (V1.8) hatte Fäden und Löcher an der Kuppe. Im Projekt unterschieden sich nur Beschleunigung, Ruck und Fahrt (3000/5000 → 500/1000 mm/s², Ruck 20/30 → 5/8, Fahrt 120 → 80). Cura V1.9: Fahrt wieder 120 mm/s, Fahrbeschleunigung 1000 und Ruck 8 bleiben. Dazu Brim 5 mm am Fuß. Nicht getrennt geprüft, welche der beiden Maßnahmen wirkt.
 - **Kabelbinder-Öse auf der Coxa (Bein V9.13, 19.12.2026, Marco):** Zugentlastung für das Servokabel über das Coxa-Gelenk (Coxa-Servo → Femur-Servo). Öse oben auf der Femur-Servo-Aufnahme, direkt hinter der Gabel: Kanal 4,2 × 2 mm quer zum Glied, das Kabel liegt längs darüber. Die Kanaldecke ist ein 45°-Spitzdach, sonst bräuchte der Kanal beim Druck eine 4-mm-Brücke oder Stützen. Höhe über der Aufnahme 5,7 mm, Coxa 21,68 cm³. Am Modell geprüft: Die Öse hält zur oberen Platte über den ganzen Coxa-Bereich ±95° mindestens 8,4 mm Abstand. Das Femur kommt ihr bei −112° (IK-Grenze) auf 7,2 mm und bei −117° (Anschlag) auf 5,6 mm nahe. Kabel und Binderkopf darauf sollten deshalb flach bleiben.
 - **Haltestift-Löcher mit Spitzdach (Bein V9.14, 19.12.2026, Marco):** Die beiden Vierkantlöcher für die Haltestifte des Mikroschalters (1,2 mm, quer durch die Seitenwände der Tibia) liegen beim Druck waagerecht, Cura hat sie gestützt. Jetzt sitzt über jedem Loch ein 45°-Spitzdach, Spitze 0,6 mm über der Oberkante. Unter dem Dach bleibt das Loch 1,2 × 1,2 mm. Rechte und gespiegelte Tibia geprüft, 57,01 cm³.
+- **Mittelloch der unteren Gabelwange Ø8 (Bein V9.15, 31.12.2026, Marco):** Die Mittelschraube der Rückseitenscheibe hat einen Kopf mit Bund Ø7, 2 mm hoch. Er ging nicht durch das 7-mm-Mittelloch der unteren Wange. Neu `center_b_d` = 8,0 mm für die untere Wange samt Distanzbund, an allen drei Gabeln (Coxa, Femur, Tibia). Die obere Wange am Horn bleibt bei 7 mm. Montage: Servo mit Horn und Rückseitenscheibe in die Gabel setzen, dann die Mittelschraube von außen durch das Loch einschrauben. So muss die Gabel nicht aufgebogen werden. Wand zu den M3-Löchern auf dem Lochkreis 14: 1,4 mm. Marco hat die schon gedruckten Teile auf 8 mm aufgebohrt, ohne Kollision mit den Löchern. Volumen: Coxa 21,62, Femur 48,55, Tibia 56,95 cm³.
 - **Gabelmontage:** Die obere Wange (ohne Bund) kommt auf das Servohorn. Die untere Wange mit dem 1-mm-Distanzbund kommt auf die Rückseitenscheibe (passive Lagerung), Bund zum Servo.
 
 ## 3. Baseplates (V2.7)
