@@ -190,6 +190,7 @@ Watchdog: Hängt die Firmware mit gezogenen Relais, muss der Task-Watchdog den E
 - `config.txt`: `POWER_OFF_ON_HALT=0`.
 - Bei Versorgung ohne USB-PD in der EEPROM-Konfiguration `PSU_MAX_CURRENT=5000` (`sudo rpi-eeprom-config -e`).
 - Kameras: CAM0 = links, CAM1 = rechts (fest, so verkabeln).
+- `config.txt` für die Kameras (31.12.2026, nach dem Wechsel auf Trixie nötig, `camera_auto_detect=1` erkennt die IMX296-Module nicht): `camera_auto_detect=0`, `dtoverlay=imx296,cam0`, `dtoverlay=imx296` (CAM1). libcamera-Index 0 = CAM0 (csi@110000), 1 = CAM1 (csi@128000). Sensoren melden sich als IMX296LL, 1456 × 1088, 10 bit mono. Die Meldungen „Fixed dependency cycle(s)“ in `dmesg` sind harmlos.
 
 **Abschalten:**
 - Der Pi erkennt das Ende über das Protokoll: ESP32-Heartbeat fehlt oder ein Shutdown-Befehl kommt.
