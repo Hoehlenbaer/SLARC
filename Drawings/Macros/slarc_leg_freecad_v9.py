@@ -1,8 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-SLARC – parametrisches Bein (Coxa/Femur/Tibia) mit 3x ST3215, doppelt gelagert.   V9.14
+SLARC – parametrisches Bein (Coxa/Femur/Tibia) mit 3x ST3215, doppelt gelagert.   V9.15
 FreeCAD 0.21 / 1.0 – Makro ausführen oder in der Python-Konsole:
     exec(open(r"PFAD/slarc_leg_freecad_v8.py", encoding="utf-8").read())
+
+V9.15 (Mittelloch der unteren Gabelwange Ø8, 31.12.2026)
+- Die Mittelschraube der Rückseitenscheibe hat einen Kopf mit Bund Ø7 (2 mm hoch, Marco). Er ging nicht durch
+  das 7-mm-Mittelloch (center_d) der unteren Wange. Neu center_b_d = 8.0 nur für die untere Wange inkl. Bund
+  (Coxa-, Femur- und Tibia-Gabel); die obere Wange am Horn bleibt bei center_d. Montage (Marco): Servo mit
+  Horn und Rückseitenscheibe in die Gabel, dann die Mittelschraube von außen durch das Loch einsetzen.
+  Wand zu den M3-Löchern auf dem Lochkreis 14: 1.4 mm (Marco hat bestehende Teile auf 8 mm aufgebohrt, keine
+  Kollision).
 
 V9.14 (Haltestift-Löcher des Mikroschalters mit Spitzdach, 19.12.2026)
 - Die beiden Vierkantlöcher Tibia_swpin (sw_hd, quer durch die Seitenwände) liegen beim Druck waagerecht; Cura
@@ -185,6 +193,7 @@ PARAMS = [
     ("horn_pa",     0.0,  "Winkellage Lochbild [deg] (STEP: Löcher auf 0/90/180/270)"),
     ("horn_hole",   3.2,  "Durchgang Schrauben M3"),
     ("center_d",    7.0,  "Mittelbohrung in den Wangen (Hornschraube / Zapfen der Rückscheibe)"),
+    ("center_b_d",  8.0,  "V9.15: Mittelbohrung untere Wange + Bund (Kopf der Scheibenschraube Ø7 muss durch)"),
     ("boss_h",      1.0,  "Distanzbund untere Wange (Zapfen steht 0.55 über Rückscheibe)"),
     ("cheek_t",     4.0,  "Dicke obere Wange (Hornseite)"),
     ("cheek_b_t",   4.0,  "Dicke untere Wange (Rückscheibe)"),
@@ -557,7 +566,7 @@ def fork_neg(g, n, fr):
         t.append(cyl(g, f"{n}_hole_bot{i}", fr, hx, hy, "zb - 0.5", "horn_hole/2",
                      "cheek_b_t + boss_h + 1"))
     t.append(cyl(g, n + "_ctr_top", fr, 0, 0, "horn_t - 0.5", "center_d/2", "cheek_t + 1"))
-    t.append(cyl(g, n + "_ctr_bot", fr, 0, 0, "zb - 0.5", "center_d/2", "cheek_b_t + boss_h + 1"))
+    t.append(cyl(g, n + "_ctr_bot", fr, 0, 0, "zb - 0.5", "center_b_d/2", "cheek_b_t + boss_h + 1"))
     return t
 
 
