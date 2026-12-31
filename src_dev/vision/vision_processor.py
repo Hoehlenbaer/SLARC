@@ -1,4 +1,15 @@
 # vision_processor.py
+# version 1.4 (31.12.2026)
+#
+# 1.4: Rektifikation passend zu stereo_calib.py 1.3 (calibration.json):
+#      - Verzeichnung vollständig: Brown-Conrady k1,k2,p1,p2,k3, rational k4–k6, Fisheye k1–k4 (vorher nur
+#        k1,k2,p1,p2, k3 wurde verworfen).
+#      - Ausgabe-Projektionen P (640 × 480) aus der Kalibrierung direkt, kein eigenes Skalieren/Zentrieren mehr.
+#      - Pixelmitten wie OpenCV (+0,5 an Ziel- und Quellkoordinate; vorher 0,5 px Versatz).
+#      - Mipmaps gegen Aliasing beim Verkleinern 1440 → 640.
+#      - Rohbild-Drehung (raw_rotation 180: Kameras kopfüber eingebaut) im Shader, ohne Rechenzeit.
+#      - Klasse Rectifier (auch für rectify_check.py), Kontext mit EGL-Rückfall (headless).
+#      - calibration.json neben diesem Skript (oder SLARC_CALIB), nicht mehr im Arbeitsverzeichnis.
 # version 1.3 (Minimal change for launch_all.py compatibility)
 #
 # Post-Processing Worker Module
@@ -19,7 +30,7 @@ import posix_ipc # <--- NEU: Import for POSIX Semaphores
 IN_WIDTH, IN_HEIGHT = 1440, 1080
 OUT_WIDTH, OUT_HEIGHT = 640, 480 # Standard for StereoNet/YOLO
 FPS_REPORT_INTERVAL = 50
-CALIB_FILE = "calibration.json"
+CALIB_FILE = os.environ.get("SLARC_CALIB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "calibration.json"))
 CHANNELS = 3 # RGB
 
 # --- SHADERS (Unchanged) ---
@@ -35,6 +46,56 @@ void main() {
 """
 
 FRAGMENT_SHADER = """
+#version 300 es
+precision highp float;
+out vec4 fragColor;
+in vec2 v_uv;
+uniform sampler2D texImage;
+uniform mat3 K_new_inv;     // Ausgabe-Projektion (3x3 aus P), invertiert
+uniform mat3 R_inv;         // rektifiziert -> Original-Kamera
+uniform mat3 K_old;         // Kameramatrix der Kalibrierung (aufrechtes Rohbild)
+uniform float dist[8];      // k1,k2,p1,p2,k3,k4,k5,k6 bzw. Fisheye k1..k4
+uniform int model;          // 0 = Brown-Conrady/rational, 1 = Fisheye
+uniform int rot180;         // 1 = Rohbild steht auf dem Kopf
+uniform vec2 out_res;
+uniform vec2 in_res;
+
+void main() {
+    // [1.4] Pixelmitte wie OpenCV: Ausgabepixel i liegt bei v_uv*out_res = i + 0.5
+    vec3 pixel_dest = vec3(v_uv * out_res - 0.5, 1.0);
+    vec3 ray_cam = R_inv * (K_new_inv * pixel_dest);
+    if (ray_cam.z <= 0.0) { fragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+    vec2 xn = ray_cam.xy / ray_cam.z;
+    vec2 xd;
+    if (model == 1) {
+        float r = length(xn);
+        float th = atan(r);
+        float t2 = th * th;
+        float thd = th * (1.0 + t2 * (dist[0] + t2 * (dist[1] + t2 * (dist[2] + t2 * dist[3]))));
+        xd = (r > 1e-8) ? xn * (thd / r) : xn;
+    } else {
+        float r2 = dot(xn, xn);
+        float r4 = r2 * r2, r6 = r4 * r2;
+        float rad = (1.0 + dist[0] * r2 + dist[1] * r4 + dist[4] * r6)
+                  / (1.0 + dist[5] * r2 + dist[6] * r4 + dist[7] * r6);
+        float dx = 2.0 * dist[2] * xn.x * xn.y + dist[3] * (r2 + 2.0 * xn.x * xn.x);
+        float dy = dist[2] * (r2 + 2.0 * xn.y * xn.y) + 2.0 * dist[3] * xn.x * xn.y;
+        xd = xn * rad + vec2(dx, dy);
+    }
+    vec2 uv = (K_old * vec3(xd, 1.0)).xy;              // Pixel im aufrechten Rohbild
+    if (rot180 == 1) uv = in_res - 1.0 - uv;           // [1.4] im echten Rohbild (kopfüber)
+    vec2 final_uv = (uv + 0.5) / in_res;               // [1.4] Pixelmitte -> Texturkoordinate
+    if (final_uv.x < 0.0 || final_uv.x > 1.0 || final_uv.y < 0.0 || final_uv.y > 1.0) {
+        fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+    } else {
+        float y = texture(texImage, final_uv).r;       // [1.4] mit Mipmaps (trilinear)
+        fragColor = vec4(y, y, y, 1.0);
+    }
+}
+"""
+
+# [1.4] Shader bis 1.3 (k1,k2,p1,p2), nur noch für alte calibration.json ohne out_dim
+FRAGMENT_SHADER_LEGACY = """
 #version 300 es
 precision highp float;
 out vec4 fragColor;
@@ -90,6 +151,79 @@ def get_scaled_K_new(K_original, target_w, target_h, original_w, original_h, shr
     K_new[1, 2] = target_h / 2.0
     return K_new
 
+def load_stereo_calibration_v13(filepath):
+    """[1.4] calibration.json aus stereo_calib.py ≥ 1.3: Modell, volles D, Ausgabe-P für 640 × 480, Drehung."""
+    with open(filepath, 'r') as f:
+        data = json.load(f)
+    if 'out_dim' not in data:
+        return None
+    if tuple(data['out_dim']) != (OUT_WIDTH, OUT_HEIGHT) or tuple(data['dim']) != (IN_WIDTH, IN_HEIGHT):
+        raise ValueError(f"Kalibrierung für {data['dim']} → {data['out_dim']}, Pipeline {IN_WIDTH}x{IN_HEIGHT} → {OUT_WIDTH}x{OUT_HEIGHT}")
+    out = {'model': data['model'], 'raw_rotation': int(data.get('raw_rotation', 0))}
+    for side in ('left', 'right'):
+        d = np.zeros(8, 'f4')
+        dd = np.array(data[side]['D'], 'f4').ravel()
+        d[:min(8, len(dd))] = dd[:8]
+        out[side] = {'K': np.array(data[side]['K'], 'f4'), 'D': d, 'R': np.array(data[side]['R'], 'f4'),
+                     'P': np.array(data[side]['P'], 'f4')[:3, :3]}
+    return out
+
+
+class Rectifier:
+    """[1.4] Rektifikation eines Rohbilds (IN_HEIGHT × IN_WIDTH uint8) auf OUT_HEIGHT × OUT_WIDTH, auf der GPU."""
+
+    def __init__(self, calib, ctx=None):
+        self.ctx = ctx or make_context()
+        self.prog = self.ctx.program(vertex_shader=VERTEX_SHADER, fragment_shader=FRAGMENT_SHADER)
+        quad = np.array([-1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype='f4')
+        self.vbo = self.ctx.buffer(quad)
+        self.vao = self.ctx.vertex_array(self.prog, [(self.vbo, '2f 2f', 'in_vert', 'in_uv')])
+        self.tex = {}
+        for side in ('left', 'right'):
+            t = self.ctx.texture((IN_WIDTH, IN_HEIGHT), 1, dtype='f1')
+            t.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
+            self.tex[side] = t
+        self.fbo = self.ctx.simple_framebuffer((OUT_WIDTH, OUT_HEIGHT), components=3)
+        self.calib = calib
+        self.prog['in_res'].value = (IN_WIDTH, IN_HEIGHT)
+        self.prog['out_res'].value = (OUT_WIDTH, OUT_HEIGHT)
+        self.prog['texImage'].value = 0
+        self.prog['model'].value = 1 if calib['model'] == 'fisheye' else 0
+        self.prog['rot180'].value = 1 if calib['raw_rotation'] == 180 else 0
+        self.u = {}
+        for side in ('left', 'right'):
+            c = calib[side]
+            self.u[side] = (c['K'].T.astype('f4').tobytes(), np.linalg.inv(c['P']).T.astype('f4').tobytes(),
+                            np.linalg.inv(c['R']).T.astype('f4').tobytes(), c['D'].astype('f4').tobytes())
+
+    def render(self, raw, side, out_buf=None):
+        """raw: uint8 (IN_HEIGHT, IN_WIDTH); schreibt RGB (OUT_HEIGHT, OUT_WIDTH, 3) in out_buf oder gibt es zurück."""
+        k_old, k_new_inv, r_inv, d = self.u[side]
+        t = self.tex[side]
+        t.write(raw)
+        t.build_mipmaps()
+        t.use(location=0)
+        self.prog['K_old'].write(k_old)
+        self.prog['K_new_inv'].write(k_new_inv)
+        self.prog['R_inv'].write(r_inv)
+        self.prog['dist'].write(d)
+        self.fbo.use()
+        self.fbo.clear()
+        self.vao.render(moderngl.TRIANGLE_STRIP)
+        if out_buf is not None:
+            self.fbo.read_into(out_buf, components=3)
+            return None
+        return np.frombuffer(self.fbo.read(components=3), np.uint8).reshape(OUT_HEIGHT, OUT_WIDTH, 3)
+
+
+def make_context():
+    """[1.4] OpenGL-Kontext: erst Standard (X), sonst EGL (headless über SSH)."""
+    try:
+        return moderngl.create_context(standalone=True, require=300)
+    except Exception:
+        return moderngl.create_context(standalone=True, require=300, backend='egl')
+
+
 def load_stereo_calibration(filepath):
     """Loads calibration data from JSON and returns numpy arrays."""
     try:
@@ -126,12 +260,12 @@ def load_stereo_calibration(filepath):
 def post_process_worker(shm0_name, shm1_name, ts_shm_name, out_shm_l_name, out_shm_r_name, semaphore, ai_sem_name, headless=True):
     # 1. Setup OpenGL
     try:
-        ctx = moderngl.create_context(standalone=True, require=300)
+        ctx = make_context()                                    # [1.4] EGL-Rückfall
     except Exception as e:
         print(f"[post] OpenGL Context Failed: {e}")
         return
 
-    prog = ctx.program(vertex_shader=VERTEX_SHADER, fragment_shader=FRAGMENT_SHADER)
+    prog = ctx.program(vertex_shader=VERTEX_SHADER, fragment_shader=FRAGMENT_SHADER_LEGACY)
     quad = np.array([-1.0, -1.0, 0.0, 0.0,  1.0, -1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype='f4')
     vbo = ctx.buffer(quad)
     vao = ctx.vertex_array(prog, [(vbo, '2f 2f', 'in_vert', 'in_uv')])
@@ -162,8 +296,17 @@ def post_process_worker(shm0_name, shm1_name, ts_shm_name, out_shm_l_name, out_s
         print(f"[post] SHM Error: {e}")
         return
 
-    # 3. Load Matrices (Unchanged)
-    calib = load_stereo_calibration(CALIB_FILE)
+    # 3. Load Matrices
+    # [1.4] calibration.json aus stereo_calib ≥ 1.3 → Rectifier (Modell, Ausgabe-P, Drehung, Mipmaps)
+    rect = None
+    try:
+        c13 = load_stereo_calibration_v13(CALIB_FILE)
+        if c13:
+            rect = Rectifier(c13, ctx)
+            print(f"[post] Kalibrierung {CALIB_FILE}: Modell {c13['model']}, Rohbild-Drehung {c13['raw_rotation']}°")
+    except Exception as e:
+        print(f"[post] Kalibrierung (1.3) nicht nutzbar: {e}")
+    calib = None if rect else load_stereo_calibration(CALIB_FILE)
     
     if calib:
         K_l, D_l, R_l, P_l = calib["left"]["K"], calib["left"]["D"], calib["left"]["R"], calib["left"]["P"]
@@ -230,7 +373,24 @@ def post_process_worker(shm0_name, shm1_name, ts_shm_name, out_shm_l_name, out_s
             semaphore.acquire()
             if count == 0: start_t = time.time()
             
-            # --- RENDER LEFT & WRITE TO SHM ---
+            if rect:                                            # [1.4]
+                rect.render(raw_l, 'left', shm_out_l.buf)
+                rect.render(raw_r, 'right', shm_out_r.buf)
+                if ai_semaphore:
+                    ai_semaphore.release()
+                count += 1
+                if count % FPS_REPORT_INTERVAL == 0:
+                    print(f"[post] Pipeline FPS: {count / (time.time() - start_t):.2f}")
+                if not headless:
+                    vis = np.hstack((out_l_array, out_r_array)).copy()
+                    for y in range(0, OUT_HEIGHT, 24):
+                        cv2.line(vis, (0, y), (OUT_WIDTH * 2, y), (0, 255, 0), 1)
+                    cv2.imshow("Stereo Pipeline", vis)
+                    if cv2.waitKey(1) & 0xFF == ord('q'):
+                        break
+                continue
+
+            # --- RENDER LEFT & WRITE TO SHM (alte calibration.json, Verhalten wie 1.3) ---
             tex_l.write(raw_l)
             tex_l.use(location=0)
             prog['K_old'].write(u_kl_old); prog['K_new_inv'].write(u_kl_new_inv)
