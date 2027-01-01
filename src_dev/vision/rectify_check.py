@@ -4,6 +4,8 @@ rectify_check.py — GPU-Rektifikation (vision_processor.Rectifier) gegen die CP
 Version 1.1 (01.01.2027)
     1.1: --filter area|mipmap, Zeiten je GPU-Schritt, CPU-Zeit (alle Kerne) neben der Wanduhr, Schwelle p99 0,5 px
          (0,3 px war willkürlich; auf dem Pi 0,33 px bei Mittel 0,054 px, Zeilenfehler der Kalibrierung 0,18 px).
+    1.2: --readback: misst nur das Auslesen aus der GPU in verschiedenen Formaten (RGB, RGBA, einkanalig,
+         beide Bilder in einem Framebuffer). Auf dem Pi kostete RGB-Auslesen 2,9 ms von 4,9 ms je Bild.
 
 Nimmt Bildpaare aus einem capture-Ordner (aufrecht gespeichert), dreht sie wie die Kamera sie liefert
 zurück und rektifiziert sie zweimal: auf der GPU (Shader, Mipmaps) und mit cv2.remap (rectify_640x480.npz,
@@ -29,6 +31,32 @@ import stereo_calib as sc                                              # noqa: E
 import vision_processor as vp                                          # noqa: E402
 
 
+def readback_bench(ctx, repeat):
+    """[1.2] Nur Auslesen: Framebuffer-Format × gelesene Kanäle, je Bild und für beide Bilder nebeneinander."""
+    W, H = vp.OUT_WIDTH, vp.OUT_HEIGHT
+    print("Auslesen (Wanduhr / CPU-Zeit je Aufruf):")
+    for w, label in ((W, 'ein Bild 640 × 480'), (2 * W, 'beide 1280 × 480')):
+        for comps_fbo, comps_read, name in ((3, 3, 'RGB-FB, RGB lesen (heute)'), (4, 4, 'RGBA-FB, RGBA lesen'),
+                                            (4, 1, 'RGBA-FB, nur R lesen'), (1, 1, 'R8-FB, R lesen')):
+            try:
+                tex = ctx.texture((w, H), comps_fbo, dtype='f1')
+                fbo = ctx.framebuffer(color_attachments=[tex])
+                buf = bytearray(w * H * comps_read)
+                fbo.use(); fbo.clear(0.5, 0.5, 0.5, 1.0); ctx.finish()
+                for _ in range(3):
+                    fbo.read_into(buf, components=comps_read)
+                w0, c0 = time.perf_counter(), time.process_time()
+                for _ in range(repeat):
+                    fbo.clear(0.5, 0.5, 0.5, 1.0)
+                    fbo.read_into(buf, components=comps_read)
+                wt = (time.perf_counter() - w0) / repeat * 1000
+                ct = (time.process_time() - c0) / repeat * 1000
+                print(f"   {label:<20} {name:<28} {wt:5.2f} ms / {ct:5.2f} ms")
+                fbo.release(); tex.release()
+            except Exception as e:
+                print(f"   {label:<20} {name:<28} nicht möglich: {e}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--calib', required=True, help='Ordner mit calibration.json und rectify_640x480.npz')
@@ -38,6 +66,7 @@ def main():
     ap.add_argument('--save', help='Ordner für Vergleichsbilder')
     ap.add_argument('--filter', choices=['area', 'mipmap'], default='area', help='Tiefpass auf der GPU')
     ap.add_argument('--repeat', type=int, default=20, help='Wiederholungen für die Zeitmessung')
+    ap.add_argument('--readback', action='store_true', help='zusätzlich Auslese-Formate vergleichen (1.2)')
     args = ap.parse_args()
 
     c13 = vp.load_stereo_calibration_v13(os.path.join(args.calib, 'calibration.json'))
@@ -107,6 +136,8 @@ def main():
     print("Zeit je Bild (Mittel aus %d): " % args.repeat
           + ", ".join(f"{k} {w:.1f} ms Wanduhr / {c:.1f} ms CPU" for k, (w, c) in res_t.items()))
     print("   GPU-Schritte: " + ", ".join(f"{k} {np.median(v):.2f} ms" for k, v in tm.items()))
+    if args.readback:
+        readback_bench(rect.ctx, args.repeat)
     ok = geo.mean() < 0.1 and np.percentile(geo, 99) < 0.5
     print("✅ GPU und CPU stimmen geometrisch überein" if ok else "⚠️ GPU und CPU weichen geometrisch ab")
 
