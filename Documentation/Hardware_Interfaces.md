@@ -204,13 +204,14 @@ Watchdog: Hängt die Firmware mit gezogenen Relais, muss der Task-Watchdog den E
 
 **Kameras:**
 - 2× IMX296 (Global Shutter, 1440 × 1080) mit M12-Objektiv Richer-R 2,8 mm (CCTV, 3 MP, für 1/2"–1/3"). Korrigiert 08.11.2026: Die frühere Angabe ZH3019-14 (D 148° / H 118°, Verzeichnung < −17 %) gehört zu einem anderen Objektiv.
-- **Stereo-Kalibrierung (gemessen 01.01.2027, gilt):** `src_dev/vision/calibration.json` (für `vision_processor.py`, wird dort automatisch geladen) und `src_dev/vision/stereo_calib.json` (alle drei Modelle, Fehlerwerte). Aufnahme mit `stereo_calib.py` 1.3 auf dem Stativ, ChArUco 11 × 7, Feld 25,0 mm (bestätigt, Drucker verzeichnet nicht), 63 Paare, Rohbilder 1440 × 1080, um 180° gedreht.
-  - Modell pinhole (Brown-Conrady k1, k2, p1, p2, k3), automatisch gewählt; rational und fisheye nicht besser beim Zeilenfehler.
-  - Rohbild 1440 × 1080: fx ≈ 942 / 941 px (L/R), cx, cy L 727,3 / 576,5, R 736,4 / 529,9; k1 ≈ −0,39 (starke Tonnenverzeichnung). HFOV 92,6° / 92,7°. Die Bildmitten liegen senkrecht 47 px auseinander (Modul- bzw. Einbautoleranz), die Rektifikation gleicht das aus.
-  - Basis 64,89 mm (CAD 65); T = (−64,88; −0,61; −0,95) mm; Kameras zueinander um 0,6° um die Hochachse gedreht.
-  - Fehler: RMS L 0,258 px, R 0,240 px, Stereo 0,327 px (1 Paar verworfen); Zeilenfehler nach Rektifikation 0,123 px (p95 0,378).
-  - Rektifiziert 640 × 480: **fx_out 360,6 px (festgelegt, wie TartanGround)**, cx 319,5, cy 239,5, alpha 0; gültige Pixel L 98,5 %, R 99,9 % (schmale schwarze Ränder unten links bzw. oben rechts). fB = 23,40 px·m.
-  - Noch offen: unabhängige Prüfung der Tiefe (Brett in gemessenem Abstand).
+- **Stereo-Kalibrierung (gemessen 01.01.2027, gilt, zweiter Lauf):** `src_dev/vision/calibration.json` (für `vision_processor.py`, wird dort automatisch geladen) und `src_dev/vision/stereo_calib.json` (alle drei Modelle, Fehlerwerte). Aufnahme mit `stereo_calib.py` 1.3 auf dem Stativ, ChArUco 11 × 7, Feld 25,0 mm (bestätigt, Drucker verzeichnet nicht), 95 Paare davon ~30 deutlich gekippt (30–45°), Rohbilder 1440 × 1080, um 180° gedreht.
+  - Modell pinhole (Brown-Conrady k1, k2, p1, p2, k3), automatisch gewählt (bester Zeilenfehler; rational/fisheye kleinerer RMS, aber nicht besser nach der Rektifikation).
+  - Rohbild 1440 × 1080: fx ≈ 925,9 / 928,2 px (L/R), cx, cy L 730,2 / 575,8, R 739,1 / 527,9; k1 ≈ −0,39 (starke Tonnenverzeichnung). HFOV 93,8° / 93,7°. Die Bildmitten liegen senkrecht 48 px auseinander (Modul- bzw. Einbautoleranz), die Rektifikation gleicht das aus.
+  - Basis 64,80 mm (CAD 65); T = (−64,80; −0,52; +0,30) mm; Kameras zueinander um 0,6° um die Hochachse gedreht.
+  - Fehler: RMS L 0,305 px, R 0,286 px, Stereo 0,312 px (3 Paare verworfen); Zeilenfehler nach Rektifikation 0,089 px (p95 0,250).
+  - Rektifiziert 640 × 480: **fx_out 360,6 px (festgelegt, wie TartanGround)**, cx 319,5, cy 239,5, alpha 0; gültige Pixel L 99,0 %, R 100 % (schmaler schwarzer Bogen unten Mitte im linken Bild). fB = 23,37 px·m.
+  - **Tiefe geprüft** (`depth_check.py`, Brett frontal auf Stativ in 0,50 / 0,75 / 1,00 m, je 30 Paare, Maßband ab Frontlinse): berechnet = 1,0069 · gemessen + 6,5 mm, Rest ≤ 3,3 mm. Maßstab +0,7 % (bei 1 m ≈ 7 mm), Versatz 6,5 mm = Projektionszentrum hinter der Frontlinse. Feldgröße aus 3D 24,97–25,02 mm, Zeilenfehler der Ecken 0,03–0,05 px.
+  - Erster Lauf (63 Paare, fast nur frontal) hatte fx 942 / 941 px, also rund 1,5 % zu hoch: Tiefe +2,3 % zu groß. **Lehre: ohne deutlich gekippte Ansichten ist die Brennweite schlecht bestimmt; RMS und Zeilenfehler zeigen das nicht, nur der Tiefentest.**
 - Baseline 65 mm, Hardware-Trigger.
 - Kamerahöhe über Boden in Stehpose ≈ 175 mm (aus CAD gemessen, 07.12.2026). Verhältnis Basis/Höhe ≈ 0,37 – bestimmt, wie Disparität und Bildzeile auf ebenem Boden zusammenhängen (d = B/h · (v − c_y), unabhängig von f).
 
