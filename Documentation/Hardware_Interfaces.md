@@ -204,7 +204,13 @@ Watchdog: Hängt die Firmware mit gezogenen Relais, muss der Task-Watchdog den E
 
 **Kameras:**
 - 2× IMX296 (Global Shutter, 1440 × 1080) mit M12-Objektiv Richer-R 2,8 mm (CCTV, 3 MP, für 1/2"–1/3"). Korrigiert 08.11.2026: Die frühere Angabe ZH3019-14 (D 148° / H 118°, Verzeichnung < −17 %) gehört zu einem anderen Objektiv.
-- Bildwinkel und Verzeichnung (offen, messen): Der Hersteller nennt keine Werte. Erwartet wird ein rektilineares Weitwinkel mit Tonnenverzeichnung, horizontal etwa 85–100° (Annahme). Entscheidet über das Verzeichnungsmodell der Rektifikation (Brown-Conrady oder Fisheye). Messung: Breite b an einer Wand im Abstand d, HFOV = 2·atan(b/2d); Kalibrierung mit beiden Modellen vergleichen.
+- **Stereo-Kalibrierung (gemessen 01.01.2027, gilt):** `src_dev/vision/calibration.json` (für `vision_processor.py`, wird dort automatisch geladen) und `src_dev/vision/stereo_calib.json` (alle drei Modelle, Fehlerwerte). Aufnahme mit `stereo_calib.py` 1.3 auf dem Stativ, ChArUco 11 × 7, Feld 25,0 mm (bestätigt, Drucker verzeichnet nicht), 63 Paare, Rohbilder 1440 × 1080, um 180° gedreht.
+  - Modell pinhole (Brown-Conrady k1, k2, p1, p2, k3), automatisch gewählt; rational und fisheye nicht besser beim Zeilenfehler.
+  - Rohbild 1440 × 1080: fx ≈ 942 / 941 px (L/R), cx, cy L 727,3 / 576,5, R 736,4 / 529,9; k1 ≈ −0,39 (starke Tonnenverzeichnung). HFOV 92,6° / 92,7°. Die Bildmitten liegen senkrecht 47 px auseinander (Modul- bzw. Einbautoleranz), die Rektifikation gleicht das aus.
+  - Basis 64,89 mm (CAD 65); T = (−64,88; −0,61; −0,95) mm; Kameras zueinander um 0,6° um die Hochachse gedreht.
+  - Fehler: RMS L 0,258 px, R 0,240 px, Stereo 0,327 px (1 Paar verworfen); Zeilenfehler nach Rektifikation 0,123 px (p95 0,378).
+  - Rektifiziert 640 × 480: **fx_out 360,6 px (festgelegt, wie TartanGround)**, cx 319,5, cy 239,5, alpha 0; gültige Pixel L 98,5 %, R 99,9 % (schmale schwarze Ränder unten links bzw. oben rechts). fB = 23,40 px·m.
+  - Noch offen: unabhängige Prüfung der Tiefe (Brett in gemessenem Abstand).
 - Baseline 65 mm, Hardware-Trigger.
 - Kamerahöhe über Boden in Stehpose ≈ 175 mm (aus CAD gemessen, 07.12.2026). Verhältnis Basis/Höhe ≈ 0,37 – bestimmt, wie Disparität und Bildzeile auf ebenem Boden zusammenhängen (d = B/h · (v − c_y), unabhängig von f).
 
@@ -220,7 +226,7 @@ Watchdog: Hängt die Firmware mit gezogenen Relais, muss der Task-Watchdog den E
 
 - Die Neigung ändert nur die Lage Kamera/IMU → Körper. Stereo-Kalibrierung und Kamera-zu-IMU bleiben gültig, solange am Halter nichts gelöst wird. Im Bild liegt der Horizont bei 640 × 480 etwa 31 px über der Bildmitte (fx ≈ 357 px · tan 5°).
 - Kamera-zu-Kamera und Kamera-zu-IMU kalibriert Kalibr. Die CAD-Werte dienen nur als Startwerte.
-- Die Mindestdistanz der Stereo-Tiefe liegt bei ~12 cm (fx ≈ 357 px bei 640 × 480, 192 px Disparität). Annahme: fx ergibt sich aus 2,8 mm / 3,45 µm; die Ausgabe-fx der Rektifikation ist noch festzulegen (offen).
+- Die Mindestdistanz der Stereo-Tiefe liegt bei ~12 cm (fx_out 360,6 px bei 640 × 480, Basis 64,89 mm, 192 px Disparität; 01.01.2027 aus der Kalibrierung).
 
 **Was die Kameras sehen** (gerechnet 17.12.2026: Stehpose aus der Sim, Femur −21°, Tibia 89°, Kamera ≈ 174 mm über dem Boden; senkrechter Bildwinkel ±33,6° aus 2,8 mm und Sensorhöhe 3,73 mm, ohne Verzeichnung und ohne Beschnitt durch die Rektifikation):
 - Boden sichtbar ab etwa 22 cm vor dem Sensor (x ≈ 396 mm), also etwa 4 cm vor den Vorderfüßen (x 356). Ohne die 5° Neigung waren es 26 cm (x ≈ 440 mm).
