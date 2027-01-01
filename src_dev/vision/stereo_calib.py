@@ -11,6 +11,8 @@ Version 1.3 (31.12.2026)
          capture --look: nur Live-Ansicht (Drehung, links/rechts, Ecken, Trigger prüfen), speichert nichts.
          Live-Ansicht robuster: Seite holt Einzelbilder (/frame.jpg) per JavaScript und verbindet sich nach
          Aussetzern selbst neu (vorher MJPEG-Dauerstrom, blieb im Browser gelegentlich schwarz stehen).
+         Modellwahl: Absturz (StopIteration) behoben, wenn kein Modell bei Zeilenfehler und Stereo-RMS zugleich
+         innerhalb 5 % liegt; dann gewinnt das Modell mit der kleinsten größten Abweichung. --pick erzwingt ein Modell.
     1.2: Live-Ansicht beider Kameras im Browser (Standard, Port 8080: http://slarc:8080), auch über SSH ohne
          Bildschirm: beide Bilder nebeneinander, erkannte Ecken, Abdeckung (3 × 3, Ecken gespeicherter Paare),
          Status und Zeitversatz. --web 0 schaltet sie ab; --preview (Fenster am Pi) bleibt.
@@ -674,9 +676,20 @@ def calibrate(args):
     # Einfachstes Modell, das beim Zeilenfehler und beim Stereo-RMS höchstens 5 % schlechter ist als das beste
     e_min = min(r['check']['epipolar_px_mean'] for r in results.values())
     s_min = min(r['rms_stereo'] for r in results.values())
-    best = next(m for m in ('pinhole', 'rational', 'fisheye') if m in results
-                and results[m]['check']['epipolar_px_mean'] <= 1.05 * e_min and results[m]['rms_stereo'] <= 1.05 * s_min)
-    print(f"\n→ gewählt: {best} (einfachstes Modell innerhalb 5 % des besten Zeilenfehlers und Stereo-RMS)")
+    order = [m for m in ('pinhole', 'rational', 'fisheye') if m in results]
+    worst = {m: max(results[m]['check']['epipolar_px_mean'] / e_min, results[m]['rms_stereo'] / s_min) for m in order}
+    if args.pick:                                                       # [1.3]
+        if args.pick not in results:
+            sys.exit(f"--pick {args.pick}: Modell nicht berechnet ({', '.join(order)})")
+        best, why = args.pick, 'mit --pick festgelegt'
+    else:
+        best = next((m for m in order if worst[m] <= 1.05), None)
+        why = 'einfachstes Modell innerhalb 5 % des besten Zeilenfehlers und Stereo-RMS'
+        if best is None:                                                # [1.3] vorher StopIteration
+            best = min(order, key=lambda m: worst[m])
+            why = ('kein Modell bei beiden innerhalb 5 %; kleinste größte Abweichung vom Besten: '
+                   + ', '.join(f"{m} +{(worst[m] - 1) * 100:.0f} %" for m in order))
+    print(f"\n→ gewählt: {best} ({why})")
     r = results[best]
     m1x, m1y = cv2.convertMaps(*raw_maps(*r['rect']['maps'][0], rotation), cv2.CV_16SC2)      # [1.3]
     m2x, m2y = cv2.convertMaps(*raw_maps(*r['rect']['maps'][1], rotation), cv2.CV_16SC2)
@@ -754,6 +767,7 @@ def main():
     k.add_argument('--pairs', required=True)
     k.add_argument('--out', required=True)
     k.add_argument('--model', choices=['all', 'pinhole', 'rational', 'fisheye'], default='all')
+    k.add_argument('--pick', choices=['pinhole', 'rational', 'fisheye'], help='Modell festlegen statt automatisch')
     k.add_argument('--fx-out', type=float, default=None, help='Brennweite im rektifizierten 640er-Bild (px)')
     k.add_argument('--alpha', type=float, default=0.0, help='0 = nur gültige Pixel, 1 = ganzes Bild (balance bei fisheye)')
     k.add_argument('--outlier', type=float, default=2.5, help='Ansicht verwerfen ab Fehler > Faktor × Median')
