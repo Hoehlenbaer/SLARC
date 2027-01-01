@@ -6,6 +6,7 @@ Version 1.1 (01.01.2027)
          (0,3 px war willkürlich; auf dem Pi 0,33 px bei Mittel 0,054 px, Zeilenfehler der Kalibrierung 0,18 px).
     1.2: --readback: misst nur das Auslesen aus der GPU in verschiedenen Formaten (RGB, RGBA, einkanalig,
          beide Bilder in einem Framebuffer). Auf dem Pi kostete RGB-Auslesen 2,9 ms von 4,9 ms je Bild.
+    1.3: für vision_processor 1.6 (einkanalig, render_pair); Zeiten je Bildpaar.
 
 Nimmt Bildpaare aus einem capture-Ordner (aufrecht gespeichert), dreht sie wie die Kamera sie liefert
 zurück und rektifiziert sie zweimal: auf der GPU (Shader, Mipmaps) und mit cv2.remap (rectify_640x480.npz,
@@ -90,7 +91,7 @@ def main():
         res = {}
         for side in ('left', 'right'):
             t0 = time.perf_counter()
-            g = rect.render(raws[side], side)[..., 0]
+            g = rect.render(raws[side], side)
             t1 = time.perf_counter()
             c = sc.rectify_raw(raws[side], maps, side)
             t2 = time.perf_counter()
@@ -119,21 +120,23 @@ def main():
     print(f"Ecken GPU gegen CPU: Mittel {geo.mean():.3f} px, p99 {np.percentile(geo, 99):.3f} px, "
           f"max {geo.max():.3f} px ({len(geo)} Ecken; Einzelausreißer = Eckenerkennung am Bildrand)")
     print(f"Zeilenfehler GPU links/rechts: Mittel {ep.mean():.3f} px, p95 {np.percentile(ep, 95):.3f} px")
-    # [1.1] Zeitmessung getrennt: Wanduhr und CPU-Zeit des Prozesses (zählt alle Threads/Kerne)
-    raw = raws['left']
+    # [1.1] Zeitmessung getrennt: Wanduhr und CPU-Zeit des Prozesses (zählt alle Threads/Kerne); [1.3] je Paar
+    rl, rr = raws['left'], raws['right']
+    ol, orr = bytearray(vp.OUT_WIDTH * vp.OUT_HEIGHT), bytearray(vp.OUT_WIDTH * vp.OUT_HEIGHT)
+    gpu = lambda: rect.render_pair(rl, rr, ol, orr)
+    cpu = lambda: (sc.rectify_raw(rl, maps, 'left'), sc.rectify_raw(rr, maps, 'right'))
     for _ in range(3):
-        rect.render(raw, 'left'); sc.rectify_raw(raw, maps, 'left')
-    out = np.empty((vp.OUT_HEIGHT, vp.OUT_WIDTH, 3), np.uint8)
+        gpu(); cpu()
     res_t = {}
-    for name, fn in (('GPU', lambda: rect.render(raw, 'left', out)), ('CPU', lambda: sc.rectify_raw(raw, maps, 'left'))):
+    for name, fn in (('GPU', gpu), ('CPU', cpu)):
         w0, c0 = time.perf_counter(), time.process_time()
         for _ in range(args.repeat):
             fn()
         res_t[name] = ((time.perf_counter() - w0) / args.repeat * 1000, (time.process_time() - c0) / args.repeat * 1000)
     tm = {}
     for _ in range(args.repeat):
-        rect.render(raw, 'left', out, timing=tm)
-    print("Zeit je Bild (Mittel aus %d): " % args.repeat
+        rect.render_pair(rl, rr, ol, orr, timing=tm)
+    print("Zeit je Bildpaar (Mittel aus %d): " % args.repeat
           + ", ".join(f"{k} {w:.1f} ms Wanduhr / {c:.1f} ms CPU" for k, (w, c) in res_t.items()))
     print("   GPU-Schritte: " + ", ".join(f"{k} {np.median(v):.2f} ms" for k, v in tm.items()))
     if args.readback:

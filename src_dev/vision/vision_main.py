@@ -1,4 +1,6 @@
 # vision_main.py
+# version 2.5 (01.01.2027)
+# 2.5: rektifizierte Bilder einkanalig (640 × 480 × 1, vision_processor 1.6).
 # version 2.4 (Fixing TypeError: Semaphore.__init__ missing 'ctx')
 #
 # Central Vision System Main Module
@@ -26,7 +28,7 @@ RAW_BYTES_PER_FRAME = IN_WIDTH * IN_HEIGHT
 
 # Output (AI/Post-Process)
 OUT_WIDTH, OUT_HEIGHT = 640, 480
-RGB_SIZE = OUT_WIDTH * OUT_HEIGHT * 3
+OUT_SIZE = OUT_WIDTH * OUT_HEIGHT * 1            # [2.5] einkanalig, vorher × 3
 
 # Dynamically resolve vision module path
 VISION_DIR = os.path.join(os.path.dirname(__file__), "vision")
@@ -62,8 +64,8 @@ def main():
         ("cam0_buffer", RAW_BYTES_PER_FRAME), 
         ("cam1_buffer", RAW_BYTES_PER_FRAME), 
         ("ts_buffer", 16),
-        ("out_l_buffer", RGB_SIZE), 
-        ("out_r_buffer", RGB_SIZE)
+        ("out_l_buffer", OUT_SIZE), 
+        ("out_r_buffer", OUT_SIZE)
     ]
     
     shms = {}

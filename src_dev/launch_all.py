@@ -1,5 +1,6 @@
 # launch_all.py
-# version 2.7 - Central Resource Manager (Fix Graceful Shutdown)
+# version 2.8 - Central Resource Manager (Fix Graceful Shutdown)
+# V2.8 (01.01.2027): rektifizierte Bilder einkanalig (out_l/out_r 640 × 480 × 1, vision_processor 1.6).
 # V2.7 (01.12.2026): Ohne posix_ipc (System-Python) startet sich der Launcher selbst mit dem
 #       Python der venv slarc_base bzw. vision neu; „python3 src_dev/launch_all.py“ reicht.
 #       venv-Ordner im Projekt (REPO/venvs) wird zuerst gesucht.
@@ -72,7 +73,7 @@ except ImportError:
 IN_WIDTH, IN_HEIGHT = 1440, 1080
 RAW_BYTES_PER_FRAME = IN_WIDTH * IN_HEIGHT
 OUT_WIDTH, OUT_HEIGHT = 640, 480
-RGB_SIZE = OUT_WIDTH * OUT_HEIGHT * 3
+OUT_SIZE = OUT_WIDTH * OUT_HEIGHT * 1            # [V2.8] einkanalig (Grau), vorher × 3
 
 # POSIX Semaphore Names (Must be unique across the OS)
 FRAME_READY_SEM_NAME = "/slarc_vision_frame" # Camera -> Post-Processor
@@ -141,8 +142,8 @@ def create_global_shm():
         ("cam0_buffer", RAW_BYTES_PER_FRAME), 
         ("cam1_buffer", RAW_BYTES_PER_FRAME), 
         ("ts_buffer", 16),
-        ("out_l_buffer", RGB_SIZE), 
-        ("out_r_buffer", RGB_SIZE)
+        ("out_l_buffer", OUT_SIZE), 
+        ("out_r_buffer", OUT_SIZE)
     ]
     
     for name, size in shm_configs:
