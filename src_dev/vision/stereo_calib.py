@@ -9,6 +9,8 @@ Version 1.3 (31.12.2026)
          für das echte Rohbild (Drehung eingerechnet) und ein vorher flächengemittelt halbiertes Bild
          (720 × 540, gegen Aliasing; vorher direkt 1440 → 640 bilinear); Anwendung mit rectify_raw().
          capture --look: nur Live-Ansicht (Drehung, links/rechts, Ecken, Trigger prüfen), speichert nichts.
+         Live-Ansicht robuster: Seite holt Einzelbilder (/frame.jpg) per JavaScript und verbindet sich nach
+         Aussetzern selbst neu (vorher MJPEG-Dauerstrom, blieb im Browser gelegentlich schwarz stehen).
     1.2: Live-Ansicht beider Kameras im Browser (Standard, Port 8080: http://slarc:8080), auch über SSH ohne
          Bildschirm: beide Bilder nebeneinander, erkannte Ecken, Abdeckung (3 × 3, Ecken gespeicherter Paare),
          Status und Zeitversatz. --web 0 schaltet sie ab; --preview (Fenster am Pi) bleibt.
@@ -220,10 +222,27 @@ def pose_key(corners, ids, n_all):
 
 
 class WebView:
-    """[1.2] MJPEG-Stream der Vorschau: / zeigt die Seite, /stream die Bilder (~10 Hz)."""
+    """[1.3] Live-Ansicht: / zeigt die Seite, /frame.jpg das neueste Bild, /stream (MJPEG) bleibt für andere Clients.
+
+    Die Seite holt Einzelbilder per JavaScript, immer erst nach dem vorigen. Nach einem Fehler oder einer
+    Zeitüberschreitung versucht sie es selbst wieder; ein Stau über WLAN kann sich so nicht aufbauen.
+    """
+
+    PAGE = (b'<!doctype html><html><head><meta charset="utf-8"><title>SLARC Kalibrierung</title></head>'
+            b'<body style="margin:0;background:#111;color:#aaa;font:14px sans-serif">'
+            b'<img id="v" style="width:100%;display:block"><div id="s" style="padding:4px 8px"></div><script>'
+            b'const v=document.getElementById("v"),s=document.getElementById("s");let last=0,seq=-1;'
+            b'async function loop(){while(true){const c=new AbortController();const t=setTimeout(()=>c.abort(),3000);'
+            b'try{const r=await fetch("/frame.jpg?after="+seq,{cache:"no-store",signal:c.signal});'
+            b'if(r.status==200){seq=+r.headers.get("X-Seq");const b=await r.blob();const u=URL.createObjectURL(b);'
+            b'v.onload=()=>URL.revokeObjectURL(u);v.src=u;last=Date.now();}}catch(e){}'
+            b'clearTimeout(t);const age=(Date.now()-last)/1000;'
+            b's.textContent=age>2?"keine neuen Bilder seit "+age.toFixed(0)+" s (Skript l\xc3\xa4uft?)":"";'
+            b'await new Promise(z=>setTimeout(z,80));}}loop();</script></body></html>')
 
     def __init__(self, port):
-        self.jpg, self.lock = None, threading.Lock()
+        self.jpg, self.seq = None, 0
+        self.cond = threading.Condition()
         view = self
 
         class H(BaseHTTPRequestHandler):
@@ -231,27 +250,53 @@ class WebView:
                 pass
 
             def do_GET(self):
-                if self.path.startswith('/stream'):
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=f')
-                    self.end_headers()
-                    try:
+                try:
+                    if self.path.startswith('/frame.jpg'):
+                        after = -1
+                        if 'after=' in self.path:
+                            try:
+                                after = int(self.path.split('after=')[1].split('&')[0])
+                            except ValueError:
+                                pass
+                        with view.cond:                             # auf neues Bild warten, höchstens 1 s
+                            view.cond.wait_for(lambda: view.seq != after and view.jpg is not None, timeout=1.0)
+                            j, n = view.jpg, view.seq
+                        if j is None:
+                            self.send_response(204)
+                            self.end_headers()
+                            return
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'image/jpeg')
+                        self.send_header('Content-Length', str(len(j)))
+                        self.send_header('Cache-Control', 'no-store')
+                        self.send_header('X-Seq', str(n))
+                        self.end_headers()
+                        self.wfile.write(j)
+                    elif self.path.startswith('/stream'):
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=f')
+                        self.send_header('Cache-Control', 'no-store')
+                        self.end_headers()
+                        n = -1
                         while True:
-                            with view.lock:
-                                j = view.jpg
+                            with view.cond:
+                                view.cond.wait_for(lambda: view.seq != n, timeout=1.0)
+                                j, n = view.jpg, view.seq
                             if j is not None:
                                 self.wfile.write(b'--f\r\nContent-Type: image/jpeg\r\nContent-Length: '
                                                  + str(len(j)).encode() + b'\r\n\r\n' + j + b'\r\n')
-                            time.sleep(0.1)
-                    except (BrokenPipeError, ConnectionResetError):
-                        return
-                else:
-                    page = (b'<html><head><title>SLARC Kalibrierung</title></head>'
-                            b'<body style="margin:0;background:#111"><img src="/stream" style="width:100%"></body></html>')
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'text/html; charset=utf-8')
-                    self.end_headers()
-                    self.wfile.write(page)
+                    else:
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/html; charset=utf-8')
+                        self.send_header('Content-Length', str(len(view.PAGE)))
+                        self.end_headers()
+                        self.wfile.write(view.PAGE)
+                except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                    return
+
+            def setup(self):
+                super().setup()
+                self.connection.settimeout(5)                       # tote Verbindungen nicht ewig halten
 
         self.srv = ThreadingHTTPServer(('0.0.0.0', port), H)
         self.srv.daemon_threads = True
@@ -260,8 +305,10 @@ class WebView:
     def put(self, bgr):
         ok, buf = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, 70])
         if ok:
-            with self.lock:
+            with self.cond:
                 self.jpg = buf.tobytes()
+                self.seq += 1
+                self.cond.notify_all()
 
 
 def draw_view(l, r, res, cover_pts, status, n_saved, dt_ms):
