@@ -1,4 +1,11 @@
 # vision_processor.py
+# version 1.5 (01.01.2027)
+#
+# 1.5: Filter ohne Mipmaps (Standard 'area'): dieselbe Rechnung wie die CPU-Referenz (2 × 2 gemittelt, dann
+#      bilinear), mit 4 bilinearen Abtastungen je Pixel, jede genau in der Mitte eines 2 × 2-Blocks, statt
+#      build_mipmaps() je Bild. Mipmaps hängen am Bildinhalt und müssten jedes Bild neu entstehen; auf dem Pi
+#      (V3D) kostete der Weg mit Mipmaps 5 ms je Bild. Rectifier(filt='mipmap') bleibt zum Vergleich.
+#      render(..., timing=dict) misst Hochladen, Filter, Zeichnen, Auslesen einzeln.
 # version 1.4 (31.12.2026)
 #
 # 1.4: Rektifikation passend zu stereo_calib.py 1.3 (calibration.json):
@@ -57,6 +64,7 @@ uniform mat3 K_old;         // Kameramatrix der Kalibrierung (aufrechtes Rohbild
 uniform float dist[8];      // k1,k2,p1,p2,k3,k4,k5,k6 bzw. Fisheye k1..k4
 uniform int model;          // 0 = Brown-Conrady/rational, 1 = Fisheye
 uniform int rot180;         // 1 = Rohbild steht auf dem Kopf
+uniform int filt;           // [1.5] 0 = Mipmaps (trilinear), 1 = wie CPU: 2 × 2 mitteln, dann bilinear
 uniform vec2 out_res;
 uniform vec2 in_res;
 
@@ -88,7 +96,22 @@ void main() {
     if (final_uv.x < 0.0 || final_uv.x > 1.0 || final_uv.y < 0.0 || final_uv.y > 1.0) {
         fragColor = vec4(0.0, 0.0, 0.0, 1.0);
     } else {
-        float y = texture(texImage, final_uv).r;       // [1.4] mit Mipmaps (trilinear)
+        float y;
+        if (filt == 1) {                                   // [1.5] wie rectify_raw() auf der CPU
+            vec2 hq = (uv + 0.5) * 0.5 - 0.5;              // Pixelmitte im halbierten Bild
+            vec2 i0 = floor(hq);
+            vec2 f = hq - i0;
+            // Bilinear genau in der Mitte des 2 × 2-Blocks = Mittelwert der 4 Rohpixel
+            vec2 c = (2.0 * i0 + 1.0) / in_res;
+            vec2 d2 = 2.0 / in_res;
+            float v00 = textureLod(texImage, c, 0.0).r;
+            float v10 = textureLod(texImage, c + vec2(d2.x, 0.0), 0.0).r;
+            float v01 = textureLod(texImage, c + vec2(0.0, d2.y), 0.0).r;
+            float v11 = textureLod(texImage, c + d2, 0.0).r;
+            y = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+        } else {
+            y = texture(texImage, final_uv).r;             // [1.4] mit Mipmaps (trilinear)
+        }
         fragColor = vec4(y, y, y, 1.0);
     }
 }
@@ -172,8 +195,9 @@ def load_stereo_calibration_v13(filepath):
 class Rectifier:
     """[1.4] Rektifikation eines Rohbilds (IN_HEIGHT × IN_WIDTH uint8) auf OUT_HEIGHT × OUT_WIDTH, auf der GPU."""
 
-    def __init__(self, calib, ctx=None):
+    def __init__(self, calib, ctx=None, filt='area'):
         self.ctx = ctx or make_context()
+        self.mip = filt == 'mipmap'                                     # [1.5]
         self.prog = self.ctx.program(vertex_shader=VERTEX_SHADER, fragment_shader=FRAGMENT_SHADER)
         quad = np.array([-1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype='f4')
         self.vbo = self.ctx.buffer(quad)
@@ -181,7 +205,7 @@ class Rectifier:
         self.tex = {}
         for side in ('left', 'right'):
             t = self.ctx.texture((IN_WIDTH, IN_HEIGHT), 1, dtype='f1')
-            t.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
+            t.filter = (moderngl.LINEAR_MIPMAP_LINEAR if self.mip else moderngl.LINEAR, moderngl.LINEAR)
             self.tex[side] = t
         self.fbo = self.ctx.simple_framebuffer((OUT_WIDTH, OUT_HEIGHT), components=3)
         self.calib = calib
@@ -190,18 +214,31 @@ class Rectifier:
         self.prog['texImage'].value = 0
         self.prog['model'].value = 1 if calib['model'] == 'fisheye' else 0
         self.prog['rot180'].value = 1 if calib['raw_rotation'] == 180 else 0
+        self.prog['filt'].value = 0 if self.mip else 1
         self.u = {}
         for side in ('left', 'right'):
             c = calib[side]
             self.u[side] = (c['K'].T.astype('f4').tobytes(), np.linalg.inv(c['P']).T.astype('f4').tobytes(),
                             np.linalg.inv(c['R']).T.astype('f4').tobytes(), c['D'].astype('f4').tobytes())
 
-    def render(self, raw, side, out_buf=None):
-        """raw: uint8 (IN_HEIGHT, IN_WIDTH); schreibt RGB (OUT_HEIGHT, OUT_WIDTH, 3) in out_buf oder gibt es zurück."""
+    def render(self, raw, side, out_buf=None, timing=None):
+        """raw: uint8 (IN_HEIGHT, IN_WIDTH); schreibt RGB (OUT_HEIGHT, OUT_WIDTH, 3) in out_buf oder gibt es zurück.
+
+        timing: dict → Zeiten je Schritt in ms (mit ctx.finish() dazwischen, dadurch selbst etwas langsamer).
+        """
         k_old, k_new_inv, r_inv, d = self.u[side]
         t = self.tex[side]
+        tk = [time.perf_counter()]
+
+        def mark():
+            if timing is not None:
+                self.ctx.finish()
+                tk.append(time.perf_counter())
         t.write(raw)
-        t.build_mipmaps()
+        mark()
+        if self.mip:
+            t.build_mipmaps()
+        mark()
         t.use(location=0)
         self.prog['K_old'].write(k_old)
         self.prog['K_new_inv'].write(k_new_inv)
@@ -210,10 +247,17 @@ class Rectifier:
         self.fbo.use()
         self.fbo.clear()
         self.vao.render(moderngl.TRIANGLE_STRIP)
+        mark()
         if out_buf is not None:
             self.fbo.read_into(out_buf, components=3)
-            return None
-        return np.frombuffer(self.fbo.read(components=3), np.uint8).reshape(OUT_HEIGHT, OUT_WIDTH, 3)
+            res = None
+        else:
+            res = np.frombuffer(self.fbo.read(components=3), np.uint8).reshape(OUT_HEIGHT, OUT_WIDTH, 3)
+        if timing is not None:
+            tk.append(time.perf_counter())
+            for k, a, b in zip(('hochladen', 'filter', 'zeichnen', 'auslesen'), tk, tk[1:]):
+                timing.setdefault(k, []).append((b - a) * 1000)
+        return res
 
 
 def make_context():
