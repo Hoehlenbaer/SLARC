@@ -1,6 +1,10 @@
 # vision_processor.py
-# version 1.5 (01.01.2027)
+# version 1.6 (01.01.2027)
 #
+# 1.6: Ausgabe einkanalig (Grau, 640 × 480 × 1 je Seite; das Netz nimmt ohnehin Grau). Auf dem Pi (V3D 7.1)
+#      kostete das Auslesen als RGB 3,2 ms Wanduhr / 3,0 ms CPU je Bild, einkanalig 0,7 / 0,5 ms.
+#      Beide Seiten in einen Framebuffer 1280 × 480 (R8), render_pair() zeichnet beide und liest jede Hälfte
+#      direkt in ihren Shared-Memory-Block. Alter Weg (calibration.json ohne out_dim) liest ebenfalls 1 Kanal.
 # 1.5: Filter ohne Mipmaps (Standard 'area'): dieselbe Rechnung wie die CPU-Referenz (2 × 2 gemittelt, dann
 #      bilinear), mit 4 bilinearen Abtastungen je Pixel, jede genau in der Mitte eines 2 × 2-Blocks, statt
 #      build_mipmaps() je Bild. Mipmaps hängen am Bildinhalt und müssten jedes Bild neu entstehen; auf dem Pi
@@ -207,7 +211,8 @@ class Rectifier:
             t = self.ctx.texture((IN_WIDTH, IN_HEIGHT), 1, dtype='f1')
             t.filter = (moderngl.LINEAR_MIPMAP_LINEAR if self.mip else moderngl.LINEAR, moderngl.LINEAR)
             self.tex[side] = t
-        self.fbo = self.ctx.simple_framebuffer((OUT_WIDTH, OUT_HEIGHT), components=3)
+        self.fbo_tex = self.ctx.texture((2 * OUT_WIDTH, OUT_HEIGHT), 1, dtype='f1')     # [1.6] R8, L | R
+        self.fbo = self.ctx.framebuffer(color_attachments=[self.fbo_tex])
         self.calib = calib
         self.prog['in_res'].value = (IN_WIDTH, IN_HEIGHT)
         self.prog['out_res'].value = (OUT_WIDTH, OUT_HEIGHT)
@@ -221,43 +226,57 @@ class Rectifier:
             self.u[side] = (c['K'].T.astype('f4').tobytes(), np.linalg.inv(c['P']).T.astype('f4').tobytes(),
                             np.linalg.inv(c['R']).T.astype('f4').tobytes(), c['D'].astype('f4').tobytes())
 
-    def render(self, raw, side, out_buf=None, timing=None):
-        """raw: uint8 (IN_HEIGHT, IN_WIDTH); schreibt RGB (OUT_HEIGHT, OUT_WIDTH, 3) in out_buf oder gibt es zurück.
+    VIEW = {'left': (0, 0, OUT_WIDTH, OUT_HEIGHT), 'right': (OUT_WIDTH, 0, OUT_WIDTH, OUT_HEIGHT)}
 
-        timing: dict → Zeiten je Schritt in ms (mit ctx.finish() dazwischen, dadurch selbst etwas langsamer).
-        """
+    def _draw(self, raw, side):
         k_old, k_new_inv, r_inv, d = self.u[side]
         t = self.tex[side]
+        t.write(raw)
+        if self.mip:
+            t.build_mipmaps()
+        t.use(location=0)
+        self.prog['K_old'].write(k_old)
+        self.prog['K_new_inv'].write(k_new_inv)
+        self.prog['R_inv'].write(r_inv)
+        self.prog['dist'].write(d)
+        self.fbo.viewport = self.VIEW[side]
+        self.vao.render(moderngl.TRIANGLE_STRIP)
+
+    def render_pair(self, raw_l, raw_r, out_l=None, out_r=None, timing=None):
+        """[1.6] Beide Seiten zeichnen, dann auslesen. out_*: beschreibbarer Puffer (OUT_HEIGHT × OUT_WIDTH Byte)
+        oder None → gibt (links, rechts) als uint8 (OUT_HEIGHT, OUT_WIDTH) zurück.
+        timing: dict → ms je Schritt (mit ctx.finish() dazwischen, dadurch selbst etwas langsamer)."""
         tk = [time.perf_counter()]
 
         def mark():
             if timing is not None:
                 self.ctx.finish()
                 tk.append(time.perf_counter())
-        t.write(raw)
-        mark()
-        if self.mip:
-            t.build_mipmaps()
-        mark()
-        t.use(location=0)
-        self.prog['K_old'].write(k_old)
-        self.prog['K_new_inv'].write(k_new_inv)
-        self.prog['R_inv'].write(r_inv)
-        self.prog['dist'].write(d)
         self.fbo.use()
-        self.fbo.clear()
-        self.vao.render(moderngl.TRIANGLE_STRIP)
+        self._draw(raw_l, 'left')
+        self._draw(raw_r, 'right')
         mark()
-        if out_buf is not None:
-            self.fbo.read_into(out_buf, components=3)
-            res = None
-        else:
-            res = np.frombuffer(self.fbo.read(components=3), np.uint8).reshape(OUT_HEIGHT, OUT_WIDTH, 3)
+        res = []
+        for side, buf in (('left', out_l), ('right', out_r)):
+            if buf is None:
+                buf = bytearray(OUT_WIDTH * OUT_HEIGHT)
+                res.append(buf)
+            self.fbo.read_into(buf, viewport=self.VIEW[side], components=1, alignment=1)
         if timing is not None:
             tk.append(time.perf_counter())
-            for k, a, b in zip(('hochladen', 'filter', 'zeichnen', 'auslesen'), tk, tk[1:]):
+            for k, a, b in zip(('hochladen+zeichnen', 'auslesen'), tk, tk[1:]):
                 timing.setdefault(k, []).append((b - a) * 1000)
-        return res
+        if res:
+            return tuple(np.frombuffer(b, np.uint8).reshape(OUT_HEIGHT, OUT_WIDTH) for b in res)
+        return None
+
+    def render(self, raw, side, out_buf=None):
+        """Eine Seite: uint8 (OUT_HEIGHT, OUT_WIDTH) zurück oder in out_buf (für rectify_check)."""
+        self.fbo.use()
+        self._draw(raw, side)
+        buf = out_buf if out_buf is not None else bytearray(OUT_WIDTH * OUT_HEIGHT)
+        self.fbo.read_into(buf, viewport=self.VIEW[side], components=1, alignment=1)
+        return None if out_buf is not None else np.frombuffer(buf, np.uint8).reshape(OUT_HEIGHT, OUT_WIDTH)
 
 
 def make_context():
@@ -333,8 +352,8 @@ def post_process_worker(shm0_name, shm1_name, ts_shm_name, out_shm_l_name, out_s
         # Numpy Wrappers
         raw_l = np.ndarray((IN_HEIGHT, IN_WIDTH), dtype=np.uint8, buffer=shm0.buf)
         raw_r = np.ndarray((IN_HEIGHT, IN_WIDTH), dtype=np.uint8, buffer=shm1.buf)
-        out_l_array = np.ndarray((OUT_HEIGHT, OUT_WIDTH, 3), dtype=np.uint8, buffer=shm_out_l.buf)
-        out_r_array = np.ndarray((OUT_HEIGHT, OUT_WIDTH, 3), dtype=np.uint8, buffer=shm_out_r.buf)
+        out_l_array = np.ndarray((OUT_HEIGHT, OUT_WIDTH), dtype=np.uint8, buffer=shm_out_l.buf)    # [1.6] Grau
+        out_r_array = np.ndarray((OUT_HEIGHT, OUT_WIDTH), dtype=np.uint8, buffer=shm_out_r.buf)
         
     except Exception as e:
         print(f"[post] SHM Error: {e}")
@@ -371,7 +390,8 @@ def post_process_worker(shm0_name, shm1_name, ts_shm_name, out_shm_l_name, out_s
         u_dr = D_r.tobytes()
 
     else:
-        print("[post] No JSON found. Using IDENTITY matrices.")
+        if not rect:                                            # [1.6] Meldung nur, wenn wirklich keine Kalibrierung
+            print("[post] No JSON found. Using IDENTITY matrices.")
         K_raw = np.array([[IN_WIDTH, 0, IN_WIDTH/2], [0, IN_WIDTH, IN_HEIGHT/2], [0, 0, 1]], dtype='f4')
         K_new = get_scaled_K_new(K_raw, OUT_WIDTH, OUT_HEIGHT, IN_WIDTH, IN_HEIGHT, shrink=0.8)
         R_eye = np.eye(3, dtype='f4'); D_zero = np.zeros(4, dtype='f4')
@@ -418,15 +438,14 @@ def post_process_worker(shm0_name, shm1_name, ts_shm_name, out_shm_l_name, out_s
             if count == 0: start_t = time.time()
             
             if rect:                                            # [1.4]
-                rect.render(raw_l, 'left', shm_out_l.buf)
-                rect.render(raw_r, 'right', shm_out_r.buf)
+                rect.render_pair(raw_l, raw_r, shm_out_l.buf, shm_out_r.buf)       # [1.6]
                 if ai_semaphore:
                     ai_semaphore.release()
                 count += 1
                 if count % FPS_REPORT_INTERVAL == 0:
                     print(f"[post] Pipeline FPS: {count / (time.time() - start_t):.2f}")
                 if not headless:
-                    vis = np.hstack((out_l_array, out_r_array)).copy()
+                    vis = cv2.cvtColor(np.hstack((out_l_array, out_r_array)), cv2.COLOR_GRAY2BGR)
                     for y in range(0, OUT_HEIGHT, 24):
                         cv2.line(vis, (0, y), (OUT_WIDTH * 2, y), (0, 255, 0), 1)
                     cv2.imshow("Stereo Pipeline", vis)
@@ -441,7 +460,7 @@ def post_process_worker(shm0_name, shm1_name, ts_shm_name, out_shm_l_name, out_s
             prog['R_inv'].write(u_rl_inv); prog['distCoeffs'].write(u_dl)
             fbo.clear()
             vao.render(moderngl.TRIANGLE_STRIP)
-            fbo.read_into(shm_out_l.buf, components=3)
+            fbo.read_into(shm_out_l.buf, components=1, alignment=1)                    # [1.6] Grau
 
             # --- RENDER RIGHT & WRITE TO SHM ---
             tex_r.write(raw_r)
@@ -450,7 +469,7 @@ def post_process_worker(shm0_name, shm1_name, ts_shm_name, out_shm_l_name, out_s
             prog['R_inv'].write(u_rr_inv); prog['distCoeffs'].write(u_dr)
             fbo.clear()
             vao.render(moderngl.TRIANGLE_STRIP)
-            fbo.read_into(shm_out_r.buf, components=3)
+            fbo.read_into(shm_out_r.buf, components=1, alignment=1)
 
             # --- SIGNAL AI SYSTEM <--- NEU
             if ai_semaphore:
@@ -460,8 +479,7 @@ def post_process_worker(shm0_name, shm1_name, ts_shm_name, out_shm_l_name, out_s
             # --- VISUALIZE (Conditional) ---
             if not headless:
                 # Use the shared memory buffers for visualization
-                vis = np.hstack((cv2.cvtColor(out_l_array, cv2.COLOR_RGB2BGR), 
-                                 cv2.cvtColor(out_r_array, cv2.COLOR_RGB2BGR)))
+                vis = cv2.cvtColor(np.hstack((out_l_array, out_r_array)), cv2.COLOR_GRAY2BGR)   # [1.6]
                 
                 # Epipolar Lines
                 for y in range(0, OUT_HEIGHT, 24):
