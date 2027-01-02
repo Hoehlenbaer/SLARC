@@ -1,5 +1,6 @@
 # launch_all.py
-# version 2.10 - Central Resource Manager (Fix Graceful Shutdown)
+# version 2.11 - Central Resource Manager (Fix Graceful Shutdown)
+# V2.11 (02.01.2027): Replay-Ordner vor dem Start prüfen (meta.json), sonst Abbruch mit Meldung.
 # V2.10 (02.01.2027): --compare an slam_main (Perzeption, GT-Tiefe + VO und Referenz in einer Ansicht).
 # V2.9 (02.01.2027): SLAM-Kette. "ai" startet ai/ai_worker.py (ai_main.py gab es nie), schreibt percep_buffer
 #       (slam/shm_layout.py) und gibt /slarc_percep_ready frei; "slam" startet slam/slam_main.py.
@@ -182,6 +183,8 @@ def configure_chain(args):
     """[V2.9] Argumente für vision/ai/slam; im Replay ersetzt replay_feeder.py die Kameras."""
     cfg = {c["name"]: c for c in PROCESS_CONFIG}
     replay = os.path.abspath(os.path.expanduser(args.replay)) if args.replay else None
+    if replay and not os.path.isfile(os.path.join(replay, "meta.json")):     # [V2.11]
+        sys.exit(f"[launcher] {replay} ist kein Replay-Ordner (meta.json fehlt) – Export fertig und rsync gelaufen?")
     if replay:
         cfg["vision"]["script"] = REPLAY_FEEDER_PATH
         cfg["vision"]["sync_args"] = [AI_READY_SEM_NAME, "--replay", replay] + (["--lockstep"] if args.lockstep else [])
