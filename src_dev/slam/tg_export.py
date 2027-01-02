@@ -1,6 +1,9 @@
 """
 tg_export.py — TartanGround-Trajektorie als Replay-Ordner für die SLAM-Pipeline exportieren (WSL)
-Version 1.2 (02.01.2027)          Environment: stereo_wsl (nur numpy/cv2)
+Version 1.3 (02.01.2027)          Environment: stereo_wsl (nur numpy/cv2)
+V1.3: list zeigt je Trajektorie den Schritt zwischen zwei vorhandenen Bildern (Median, m) und die Drehung
+      (Median, °). Die VO braucht kleine Schritte: SLARC ≈ 0,03 m bei 15 FPS; CarWelding P0003 ausgedünnt
+      hatte 0,48 m, dort ging die VO auch mit GT-Tiefe verloren.
 V1.2: ausgedünnte Trajektorien (tartanground_fetch.py --keep-every N behält die Bildnummern): Bildrate im
       Replay = 10 Hz / N, Warnung zu den Posen nur noch, wenn Bildnummern über die Posendatei hinausgehen.
 V1.1: Posen auch aus dem meta-Download suchen (--meta-root, Standard ~/datasets/TartanGround, wo
@@ -114,6 +117,18 @@ def find_pose(d: str, tg_root: str, meta_root: str | None):
     return None
 
 
+def step_stats(pose_path: str, frames: list) -> tuple:
+    """Median Schritt (m) und Drehung (°) zwischen aufeinanderfolgenden vorhandenen Bildern."""
+    from slam.geometry import ned_pose_to_T, rot_angle_deg
+    rows = [ln.split() for ln in open(pose_path, encoding="utf-8") if ln.strip() and not ln.startswith("#")]
+    Ts = [ned_pose_to_T(rows[k]) for k in sorted(frames) if k < len(rows)]
+    if len(Ts) < 2:
+        return None, None
+    st = [np.linalg.norm(b[:3, 3] - a[:3, 3]) for a, b in zip(Ts, Ts[1:])]
+    rt = [rot_angle_deg(a[:3, :3].T @ b[:3, :3]) for a, b in zip(Ts, Ts[1:])]
+    return float(np.median(st)), float(np.median(rt))
+
+
 def cmd_list(a) -> None:
     rows = trajectories(a.tg_root)
     if a.env:
@@ -124,7 +139,12 @@ def cmd_list(a) -> None:
         n = len(frame_index(os.path.join(d, CAMS[0])))
         pp = find_pose(d, a.tg_root, a.meta_root)
         pose = "ohne Posen" if pp is None else ("Posen" if pp.startswith(d) else "Posen (meta)")
-        print(f"   {'H' if hold else 'T'}  {os.path.relpath(d, a.tg_root):<50} {n:>5} Bilder  {pose}")
+        step = ""
+        if pp is not None:
+            s_m, r_deg = step_stats(pp, list(frame_index(os.path.join(d, CAMS[0]))))
+            if s_m is not None:
+                step = f"  Schritt {s_m:4.2f} m / {r_deg:4.1f}°"
+        print(f"   {'H' if hold else 'T'}  {os.path.relpath(d, a.tg_root):<50} {n:>5} Bilder  {pose}{step}")
     envs_h = {e for e, _, h in rows if h}
     print(f"H = Holdout (Netz hat die Umgebung nie gesehen), T = Training (Stereo dort geschönt). "
           f"Holdout: {sum(h for _, _, h in rows)} Trajektorien aus {len(envs_h)} Umgebungen"
