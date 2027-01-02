@@ -68,6 +68,16 @@ Die Ansicht zeigt jede Karte einzeln und als **Abweichung zur Referenz** (rot: P
 - Hinterher aus gespeicherten Hailo-Ausgaben: `python -m slam.run_offline --replay DIR --percep-dir DIR/percep_hef --compare` (braucht den Lauf mit `--dump`). Geht auch auf dem PC.
 - `--pose gt` gibt dem Lauf Perzeption die GT-Pose: dann bleiben nur die Tiefenfehler in der Karte.
 
+## Gyro (ab 02.01.2027, imu.py)
+
+Die VO nimmt die Drehung seit dem letzten Bild aus dem Gyro: als Startwert für PnP und, wenn die VO verloren ist, zum Weiterdrehen der Pose (der Ort wird gehalten). Beschleunigung noch nicht benutzt.
+
+- Quelle im Replay: `imu.npz` (t, gyro, acc im optischen Frame der linken Kamera, Bildzeiten). `tg_export export` schreibt sie mit, `tg_export imu --out <Replay>` trägt sie in einen fertigen Ordner nach. Gesucht wird `imu/` oder `imu.zip` im Trajektorienordner, unter `--tg-root/_zip/<Trajektorie>/` (Hugging-Face-Download) und unter `--meta-root`.
+- TartanGround: 100 Hz, aus den Posen abgeleitet, ideal. Bei omni: Roll und Pitch immer 0, Beschleunigung horizontal Median 3 m/s², Spitzen 46 m/s² (Restaurant P0000) – für Lage oder Weg unbrauchbar. Gyro-Integral gegen Gier-Winkel über 83 s: 0,2° Rest (nach 2 × 360° Umlauf).
+- Fehlermodell `--imu icm20948` (Standard): Rauschen 0,015 °/s/√Hz (Datenblatt), Restbias nach Ruhe-Eichung 0,05 °/s und Bias-Drift 0,002 °/s/√s (beides Annahme). `--imu keine` = ideal, `--imu aus` = kein Gyro-Lauf.
+- Mit IMU im Replay rechnet die Session zusätzlich den Lauf `imu` („Perzeption + Gyro“), im Viewer pink.
+- Synthetisch (80 Bilder, auch ausgedünnt jedes 3./4. Bild, 0,43/0,8 px): Ergebnis mit und ohne Gyro gleich, solange die VO nicht verloren geht – der Startwert ändert an PnP nichts. Bei 120 Bildern (15 verloren, Bahn zu nah an der Wand) Enddrehung 48° ohne, 1,3° mit Gyro; ATE gleich (0,47 m). Der Nutzen liegt also im Überbrücken von Verlusten.
+
 ## Was im Blackboard steht (BB 0.2)
 
 Der Lauf Perzeption füllt das Blackboard (`brain/blackboard.py`) so, wie es später das Brain liest:
@@ -102,7 +112,7 @@ VO 11–13 ms je Bild auf dem Entwicklungsrechner (2 Kerne x86), Karte ≈ 2 ms.
 
 ## Grenzen (Stand 1.1)
 
-- Reine Odometrie: kein Loop-Closing, keine Bündelausgleichung, die Bahn driftet mit der Strecke. Die IMU (ICM20948) ist noch nicht eingebunden.
+- Reine Odometrie: kein Loop-Closing, keine Bündelausgleichung, die Bahn driftet mit der Strecke. Die IMU bringt bisher nur den Gyro ein (siehe oben), keine Fusion mit der Beschleunigung und keine Lage aus der Schwerkraft.
 - Bodenebene nur aus dem ersten Bild; sieht das erste Bild keinen Boden, gilt die Annahme `default_height_m`.
 - Das Blackboard lebt in slam_main; der Weg zum Brain-Prozess fehlt (bis dahin `bb_latest.json` alle 5 s).
 - TartanGround: Kamera 0,5–1,5 m hoch, Basis 0,25 m. SLARC: 0,175 m und 0,065 m – die Tiefe reicht dort nur etwa 2,9 m weit (σz ≤ 15 cm bei σd 0,43 px), gegenüber 5,6 m bei TartanGround.

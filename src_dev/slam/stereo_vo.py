@@ -1,5 +1,5 @@
 # slam/stereo_vo.py
-# Version 1.3 (02.01.2027) – Visuelle Odometrie aus linkem Bild + Disparität der Perzeption.  # PORTABLE
+# Version 1.4 (02.01.2027) – Visuelle Odometrie aus linkem Bild + Disparität der Perzeption.  # PORTABLE
 # V1.1: Kantenprüfung der Disparität robust gegen Rauschen (7 von 9 Werten nahe am Median).
 # V1.2: Verloren: nur im ersten Bild mit der letzten Bewegung weiterrechnen, danach Pose halten. Vorher
 #       lief die Pose bei langen Verlusten mit konstanter Geschwindigkeit davon (Pi, TartanGround, 26 m).
@@ -7,6 +7,9 @@
 #       mit 8 m blieben 0–150 Punkte und 0–26 PnP-Inlier, mit 30 m 50–250 (CarWelding P1003, GT-Disparität).
 #       Ferne Punkte stützen vor allem die Drehung; ihr Tiefenfehler wirkt bei kleinem Schritt kaum auf die
 #       Reprojektion. Die untere Grenze setzt min_disp (SLARC fB 23: ab 23 m ohnehin verworfen).
+# V1.4: optional Gyro (R_gyro = Drehung seit dem letzten Bild, optischer Frame): Startwert der Drehung für
+#       PnP statt der Drehung des letzten Bildes; ist die VO verloren, dreht die Pose mit dem Gyro weiter
+#       (Ort wird gehalten wie in V1.2).
 #
 # Ablauf je Bild:
 #   1. ORB-Merkmale im linken Bild (gleichmäßig über ein Raster verteilt).
@@ -119,13 +122,16 @@ class StereoVO:
         self.kf = {"T": T.copy(), "pts3": p3[ok], "des": des[ok], "uv": pts[ok]}
 
     # ---------------------------------------------------------------- ein Bild
-    def process(self, img: np.ndarray, disp: np.ndarray) -> VOResult:
+    def process(self, img: np.ndarray, disp: np.ndarray, R_gyro: np.ndarray | None = None) -> VOResult:
         t0 = cv2.getTickCount()
         self.n_frames += 1
         kps, des, pts = self._detect(img)
+        if self.kf is None and des is None:                      # [V1.4] erstes Bild ohne Merkmale
+            return VOResult(self.T.copy(), False, 0, 0, False, self._ms(t0), {"lost": "leer"})
         if self.kf is None:
             self._make_kf(des, pts, disp, self.T)
             return VOResult(self.T.copy(), True, len(self.kf["pts3"]), 0, True, self._ms(t0), {"init": True})
+        self._R_gyro = R_gyro
         if des is None or len(self.kf["des"]) < 8:
             return self._lost(des, pts, disp, t0, 0)
         raw = self.bf.knnMatch(self.kf["des"], des, k=2)
@@ -135,7 +141,10 @@ class StereoVO:
         obj = self.kf["pts3"][[m.queryIdx for m in good]].astype(np.float64)
         imgp = pts[[m.trainIdx for m in good]].astype(np.float64)
         # Startwert: letzte Pose relativ zum KF plus Bewegung des letzten Bildes
-        T_kf_guess = inv_T(self.kf["T"]) @ self.T @ self.T_prev_rel
+        guess = self.T_prev_rel.copy()
+        if R_gyro is not None:                                   # [V1.4] Drehung aus dem Gyro
+            guess[:3, :3] = R_gyro
+        T_kf_guess = inv_T(self.kf["T"]) @ self.T @ guess
         T_c_kf = inv_T(T_kf_guess)
         rv, _ = cv2.Rodrigues(T_c_kf[:3, :3])
         tv = T_c_kf[:3, 3].reshape(3, 1).copy()
@@ -166,11 +175,17 @@ class StereoVO:
         return VOResult(self.T.copy(), True, n_in, len(good), new_kf, self._ms(t0))
 
     def _lost(self, des, pts, disp, t0, n_match, reason="wenig"):
-        """Verloren: im ersten verlorenen Bild mit der letzten Bewegung weiterrechnen, danach Pose halten
-        (ohne Messung ist Stillstand die kleinere Annahme). Das aktuelle Bild wird Keyframe."""
+        """Verloren: im ersten verlorenen Bild mit der letzten Bewegung weiterrechnen, danach Ort halten
+        (ohne Messung ist Stillstand die kleinere Annahme), mit Gyro weiterdrehen. Das Bild wird Keyframe."""
         self.n_lost += 1
+        R_g = getattr(self, "_R_gyro", None)
         if self.n_lost == 1:
-            self.T = self.T @ self.T_prev_rel
+            step = self.T_prev_rel.copy()
+            if R_g is not None:
+                step[:3, :3] = R_g
+            self.T = self.T @ step
+        elif R_g is not None:                                    # [V1.4] Ort halten, Drehung aus dem Gyro
+            self.T = self.T @ make_T(R_g, (0, 0, 0))
         self.T_prev_rel = np.eye(4)
         if des is not None:
             self._make_kf(des, pts, disp, self.T)

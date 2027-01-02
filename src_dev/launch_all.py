@@ -1,5 +1,6 @@
 # launch_all.py
-# version 2.11 - Central Resource Manager (Fix Graceful Shutdown)
+# version 2.12 - Central Resource Manager (Fix Graceful Shutdown)
+# V2.12 (02.01.2027): --imu an slam_main (Replay mit imu.npz: Lauf „Perzeption + Gyro“).
 # V2.11 (02.01.2027): Replay-Ordner vor dem Start prüfen (meta.json), sonst Abbruch mit Meldung.
 # V2.10 (02.01.2027): --compare an slam_main (Perzeption, GT-Tiefe + VO und Referenz in einer Ansicht).
 # V2.9 (02.01.2027): SLAM-Kette. "ai" startet ai/ai_worker.py (ai_main.py gab es nie), schreibt percep_buffer
@@ -205,6 +206,8 @@ def configure_chain(args):
         if not replay:
             sys.exit("[launcher] --compare braucht --replay")
         sl += ["--compare"]
+    if replay:
+        sl += ["--imu", args.imu]                        # [V2.12]
     cfg["slam"]["sync_args"] = sl
 
 
@@ -337,6 +340,8 @@ if __name__ == "__main__":
     ap.add_argument("--pose", choices=("vo", "gt"), default="vo", help="Karte mit VO- oder GT-Pose (Replay)")
     ap.add_argument("--dump", help="ai_worker: Ergebnisse je Bild als .npz in diesen Ordner")
     ap.add_argument("--compare", action="store_true", help="Replay: SLAM zusätzlich mit GT-Tiefe und Referenz")
+    ap.add_argument("--imu", choices=("icm20948", "keine", "aus"), default="icm20948",
+                    help="Replay mit imu.npz: Gyro-Lauf mit Fehlermodell ICM-20948, ideal (keine) oder aus")
     args = ap.parse_args()
     configure_chain(args)
     names = [c["name"] for c in PROCESS_CONFIG]

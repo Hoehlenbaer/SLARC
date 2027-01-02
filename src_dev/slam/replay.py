@@ -1,5 +1,6 @@
 # slam/replay.py
-# Version 1.0 (02.01.2027) – Replay-Ordner lesen (Bildpaare + Ground Truth einer Trajektorie).
+# Version 1.1 (02.01.2027) – Replay-Ordner lesen (Bildpaare + Ground Truth einer Trajektorie).
+# V1.1: imu.npz (Gyro/Beschleunigung, optischer Frame) und Aufnahmezeit je Bild.
 #
 # Ein Replay-Ordner ersetzt beim Testen Kameras und Rektifikation: Die Bilder liegen schon so vor,
 # wie sie nach der GPU-Rektifikation im Shared Memory stehen (640 × 480, Grau). Erzeugt mit
@@ -10,6 +11,8 @@
 #   right/NNNNNN.png   rechtes Bild
 #   gt_disp/NNNNNN.npy Disparität der Wahrheit, float16, Vollbild-px (optional; Backend "gt")
 #   poses.txt          je Zeile "kennung tx ty tz qx qy qz qw", linke Kamera, NED wie TartanAir (optional)
+#   imu.npz            [V1.1] t (s), gyro (rad/s), acc (m/s², spezifische Kraft mit Schwerkraft), beide im
+#                      optischen Frame der linken Kamera; frame_id/frame_t = Aufnahmezeit je Kennung (optional)
 #
 # Kennung = Bildnummer der Quelle; der Feeder schreibt sie in ts_buffer[0], damit ai_worker
 # (Backend gt) und slam_main (Vergleich mit GT) dasselbe Bild finden.  # SIM ONLY
@@ -82,6 +85,23 @@ class Replay:
                 if len(v) >= 8 and not line.startswith("#"):
                     out[int(v[0])] = ned_pose_to_T(v[1:8])
         return out
+
+    def imu(self) -> Optional[dict]:
+        """[V1.1] Inhalt von imu.npz oder None."""
+        p = os.path.join(self.root, "imu.npz")
+        if not os.path.exists(p):
+            return None
+        if getattr(self, "_imu", None) is None:
+            with np.load(p) as z:
+                self._imu = {k: z[k] for k in z.files}
+            self._ft = dict(zip(self._imu["frame_id"].tolist(), self._imu["frame_t"].tolist()))
+        return self._imu
+
+    def frame_time(self, fid: int) -> Optional[float]:
+        """[V1.1] Aufnahmezeit (s) eines Bildes aus imu.npz, sonst aus der Bildrate."""
+        if self.imu() is not None:
+            return self._ft.get(int(fid))
+        return self.frames.index(int(fid)) / self.fps if int(fid) in self.frames else None
 
     def has_poses(self) -> bool:
         return bool(self._poses)
