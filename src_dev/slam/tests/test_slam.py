@@ -162,9 +162,10 @@ def test_ai_worker_hef_postprocess(monkeypatch):
 
     fake = types.SimpleNamespace(HEF=lambda p: p, VDevice=lambda p: types.SimpleNamespace(release=lambda: None),
                                  make_vdevice_params=lambda m: None, Pipeline3HEF=Pipe,
-                                 HEF_NAMES={"backbone": "b", "geometry": "g", "detection": "d"})
+                                 HEF_NAMES={"backbone": "b", "geometry": "g", "detection": "d"}, INPUT_TABLES={})
     monkeypatch.setitem(sys.modules, "benchmark_hailo_V6", fake)
     be = ai_worker.HEFBackend("/tmp", conf=0.3)
+    assert set(fake.INPUT_TABLES) == {"geo", "det"}                       # Zuordnung geladen (hier feste Tabelle)
     img = np.zeros((480, 640), np.uint8)
     disp, seg, dets = be.run(img, img, 0)
     assert disp.shape == (480, 640) and np.allclose(disp, 20.0)

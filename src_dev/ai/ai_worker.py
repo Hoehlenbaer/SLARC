@@ -1,6 +1,9 @@
 """
 ai_worker.py — Perzeption auf dem Pi: rektifizierte Bildpaare → Disparität, Seg, Detektionen
-Version 1.0 (02.01.2027)          venv: ai (hailo_platform, numpy, cv2, posix_ipc)
+Version 1.1 (02.01.2027)          venv: ai (hailo_platform, numpy, cv2, posix_ipc)
+V1.1: Zuordnung der HEF-Eingänge aus hexapod_v5_<teil>_inputs.json neben der HEF laden (wie main() in
+      benchmark_hailo_V6 6.7). Ohne das brach V5.4A ab: Detection-Eingang input_layer6 (disp_s4) fehlt in der
+      festen Tabelle (Pi, 02.01.2027).
 
 Liest out_l_buffer / out_r_buffer (640 × 480 Grau, vision_processor.py 1.6 oder vision/replay_feeder.py),
 sobald /slarc_ai_ready freigegeben wird, rechnet die Perzeption und legt das Ergebnis in percep_buffer
@@ -84,8 +87,14 @@ class HEFBackend:
         import benchmark_hailo_V6 as B            # noqa: E402  (importiert hailo_platform)
         import det_decode
         self.B, self.det_decode, self.conf = B, det_decode, conf
+        import hef_layout
         hef_dir = os.path.expanduser(hef_dir)
         hefs = {k: B.HEF(os.path.join(hef_dir, n)) for k, n in B.HEF_NAMES.items()}
+        for stage, part in (("geo", "geometry"), ("det", "detection")):          # [V1.1]
+            p = os.path.join(hef_dir, B.HEF_NAMES[part])
+            B.INPUT_TABLES[stage] = hef_layout.load_input_table(part, p)
+            src = "Datei" if os.path.exists(hef_layout.inputs_json_path(p, part)) else "feste Tabelle"
+            print(f"[ai] Eingänge {part} ({src}): {sorted(B.INPUT_TABLES[stage])}")
         self.vdev = B.VDevice(B.make_vdevice_params("scheduler"))
         self.pipe = B.Pipeline3HEF(self.vdev, hefs, "uint8", "scheduler", verbose=True, lut_variant="f32")
         self.pipe.__enter__()
