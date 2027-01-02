@@ -2,10 +2,12 @@
 
 # =============================================================================
 # setup_venvs.sh
-# Version 2.2 (31.12.2026)
+# Version 2.3 (02.01.2027)
 # Richtet alle virtuellen Environments für das SLARC-Projekt ein, installiert den
 # Hailo-Stack (hailo-all), baut llama-server für das High-Level-Brain und lädt die Modelle.
 #
+# V2.3: numpy==1.24 und scipy==1.11.4 entfernt – auf dem Pi läuft Python 3.13 (Trixie), dafür gibt es keine
+#       Wheels; pip brach ab und installierte in slam/sensors gar nichts (02.01.2027, Marco).
 # V2.2: - Kamera-Hardware-Trigger einrichten (utilities/camtrigger/install.sh, sudo): Moduloption
 #         trigger_mode=1, Dienst slarc-camtrigger (GPIO18 = PWM0 Kanal 2), udev-Regel.
 #         Abschalten mit --no-camtrigger.
@@ -552,9 +554,9 @@ install_llama_cpp_custom
 # [V2.0] pillow (Bildfragen, bench_pi), pytest (brain/tests); ollama entfällt (überholt)
 install_packages "ai" opencv-python onnxruntime posix_ipc numpy tabulate py_trees matplotlib torchvision pillow pytest
 
-install_packages "sensors" smbus2 numpy==1.24 matplotlib icm20948 scipy==1.11.4 posix_ipc
+install_packages "sensors" smbus2 numpy matplotlib icm20948 scipy posix_ipc          # [V2.3] keine Pins: 1.24/1.11.4 gibt es für Python 3.13 nicht
 install_packages "motion_control" RPi.GPIO posix_ipc matplotlib scipy
-install_packages "slam" opencv-python matplotlib numpy==1.24 posix_ipc
+install_packages "slam" opencv-python matplotlib numpy posix_ipc                      # [V2.3] wie sensors
 
 # =============================================================================
 # 5. llama-server für das Brain
