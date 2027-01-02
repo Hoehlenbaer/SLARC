@@ -1,6 +1,8 @@
 """
 slam_main.py — SLAM-Prozess auf dem Pi: percep_buffer → Stereo-VO → Karte/Blackboard
-Version 1.0 (02.01.2027)          venv: slam (numpy, cv2, posix_ipc)   (vorher: leeres Gerüst)
+Version 1.1 (02.01.2027)          venv: slam (numpy, cv2, posix_ipc)   (vorher: leeres Gerüst)
+V1.1: --compare (nur Replay mit gt_disp): zusätzlich „GT-Tiefe + VO“ und „Referenz“ über denselben Strom,
+      eine HTML-Ansicht zum Vergleich (slam/core.py Session). Rechnet die VO zweimal – mit --lockstep nutzen.
 
 Wartet auf /slarc_percep_ready (ai_worker.py), liest percep_buffer (slam/shm_layout.py) und rechnet je Bild
 einen Schritt von slam/core.py: Stereo-VO (linkes Bild + Disparität), Bodenebene beim ersten Bild,
@@ -10,8 +12,8 @@ Das Blackboard lebt vorerst in diesem Prozess. Der Weg zum Brain-Prozess (IPC) f
 schreibt slam_main alle --snapshot-s Sekunden bb_latest.json (Blackboard ohne Raster) und bei Ende den
 Viewer (HTML) nach slam/ergebnisse/<Datum>/.
 
-    python slam/slam_main.py [--replay DIR] [--lockstep] [--pose vo|gt] [--band 0.1,0.6]
-Normal über launch_all.py (--replay, --lockstep werden durchgereicht).
+    python slam/slam_main.py [--replay DIR] [--lockstep] [--compare] [--pose vo|gt] [--band 0.1,0.6]
+Normal über launch_all.py (--replay, --lockstep, --compare, --pose werden durchgereicht).
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ import time
 import posix_ipc
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from slam.core import SlamCore, default_out, write_html  # noqa: E402
+from slam.core import Session, default_out, write_html  # noqa: E402
 from slam.mapper import MapConfig  # noqa: E402
 from slam.shm_layout import BACKENDS, PERCEP_NAME, PERCEP_READY_SEM, SLAM_DONE_SEM, PercepView, attach  # noqa: E402
 
@@ -44,6 +46,8 @@ def main() -> None:
     ap.add_argument("--calib", help="ohne Replay: calibration.json der Kameras (Standard: vision/calibration.json)")
     ap.add_argument("--lockstep", action="store_true", help="nach jedem Bild /slarc_slam_done freigeben")
     ap.add_argument("--pose", choices=("vo", "gt"), default="vo")
+    ap.add_argument("--compare", action="store_true", help="zusätzlich GT-Tiefe + VO und Referenz (Replay mit gt_disp)")
+    ap.add_argument("--snap-every", type=int, default=10, help="--compare: Vorschaubilder jedes n-te Bild")
     ap.add_argument("--band", help="Hindernishöhe über Boden in m, z. B. 0.1,0.6")
     ap.add_argument("--snapshot-s", type=float, default=5.0)
     ap.add_argument("--out", help="HTML des Viewers bei Ende")
@@ -63,14 +67,19 @@ def main() -> None:
     cfg = MapConfig()
     if a.band:
         cfg.obst_band = tuple(float(v) for v in a.band.split(","))
-    core = SlamCore(fx, fy, cx, cy, fB, pose_mode=a.pose, map_cfg=cfg, meta=meta)
+    compare = bool(a.compare and replay is not None and replay.has_gt_disp())
+    if a.compare and not compare:
+        print("[slam] --compare braucht --replay mit gt_disp – nur der Lauf der Perzeption")
+    ses = Session(fx, fy, cx, cy, fB, ("real", "gt", "ref") if compare else ("real",), meta, cfg,
+                  snap_every=a.snap_every if compare else 0, real_pose=a.pose)
+    core = ses.main
 
     shm = attach(PERCEP_NAME)
     pv = PercepView(shm.buf)
     sem = posix_ipc.Semaphore(PERCEP_READY_SEM)
     done = posix_ipc.Semaphore(SLAM_DONE_SEM) if a.lockstep else None
     snap_dir = os.path.dirname(a.out) if a.out else os.path.dirname(default_out("x"))
-    print(f"[slam] bereit (fx {fx:.1f}, fB {fB:.2f}, Pose {a.pose})")
+    print(f"[slam] bereit (fx {fx:.1f}, fB {fB:.2f}, Pose {a.pose}{', Vergleich mit GT' if compare else ''})")
     backend_seen = None
     t_first, t_snap = None, time.monotonic()
     try:
@@ -86,8 +95,9 @@ def main() -> None:
                     t_first = fr["t_ns"]
                 t = (fr["t_ns"] - t_first) / 1e9
                 gt = replay.gt_rel(fr["kennung"]) if replay is not None else None
-                res = core.step(fr["kennung"], fr["img"], fr["disp"], fr["seg"], fr["dets"], t, gt)
-                v = res["vo"]
+                gd = replay.gt_disp(fr["kennung"]) if compare else None
+                res = ses.step(fr["kennung"], fr["img"], t, gt, real=(fr["disp"], fr["seg"], fr["dets"]), gt_disp=gd)
+                v = res["real"]["vo"]
                 if core.n % 50 == 0 or not v.ok:
                     e = ""
                     if gt is not None:
@@ -102,12 +112,17 @@ def main() -> None:
                     json.dump(core.mapper.bb.to_dict(), f, ensure_ascii=False)
     finally:
         if core.n:
-            core.rec.data["meta"]["backend"] = {v: k for k, v in BACKENDS.items()}.get(backend_seen, "?")
-            s = core.summary()
-            data = core.rec.finish(s)
-            tag = os.path.basename(replay.root.rstrip("/")) if replay else "live"
+            be = {v: k for k, v in BACKENDS.items()}.get(backend_seen, "?")
+            ses.meta["backend"] = be
+            ses.labels["real"] = f"Perzeption ({be})" + (" + GT-Pose" if a.pose == "gt" else "")
+            data = ses.finish()
+            tag = (os.path.basename(replay.root.rstrip("/")) if replay else "live") + ("_vergleich" if compare else "")
             path = write_html(data, a.out or default_out(tag))
-            print(f"[slam] Ende nach {core.n} Bildern: {json.dumps(s.get('errors', {}), ensure_ascii=False)}")
+            print(f"[slam] Ende nach {core.n} Bildern: {json.dumps(ses.summary(), ensure_ascii=False)}")
+            if data["compare"]:
+                print(f"[slam] Karte gegen Referenz: {json.dumps(data['compare'], ensure_ascii=False)}")
+            if data["depth_summary"]:
+                print(f"[slam] Tiefe gegen GT: {json.dumps(data['depth_summary'], ensure_ascii=False)}")
             print(f"[slam] Viewer: {path}")
         shm.close()
         sem.close()
@@ -127,6 +142,7 @@ def load_calib(path):
     except (KeyError, TypeError, IndexError):
         sys.exit(f"[slam] {p}: left.P oder baseline_mm fehlt – mit --replay starten oder Format prüfen")
     return fx, fy, cx, cy, fB
+
 
 if __name__ == "__main__":
     main()

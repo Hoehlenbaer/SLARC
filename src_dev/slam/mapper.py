@@ -1,5 +1,7 @@
 # slam/mapper.py
-# Version 1.0 (02.01.2027) – Karte und Blackboard aus Pose + Perzeption.  # PORTABLE
+# Version 1.1 (02.01.2027) – Karte und Blackboard aus Pose + Perzeption.  # PORTABLE
+# V1.1: Disparität vor dem Punktraster mit Median 5×5 glätten (smooth_px); ohne das wurde Rauschen
+#       auf dem Boden bei SLARC-Basis zu Phantomhindernissen (synthetisch, siehe README).
 #
 # Eingang je Bild: Pose T_c0_c (Stereo-VO), Disparität (480 × 640, Vollbild-px), Segmentierung
 # (120 × 160, Klassen wie SEG_CLASS_NAMES, 255 = keine), Detektionen (N × 6: x1 y1 x2 y2 score klasse).
@@ -53,6 +55,7 @@ class MapConfig:
     det_max_m: float = 5.0
     default_height_m: float = 0.6  # falls die Bodenebene im ersten Bild nicht gefunden wird
     use_seg: bool = True
+    smooth_px: int = 5             # Median über smooth × smooth px vor dem Raster (0 = aus; cv2 float32: 3 oder 5)
 
 
 def class_names() -> list:
@@ -84,6 +87,9 @@ class Mapper:
     # ---------------------------------------------------------------- Punkte
     def points_cam(self, disp: np.ndarray):
         """3D-Punkte (optisch) auf dem Raster; Maske gültig; Zeilen/Spalten im Seg-Raster."""
+        if self.cfg.smooth_px in (3, 5):
+            import cv2
+            disp = cv2.medianBlur(np.ascontiguousarray(disp, np.float32), self.cfg.smooth_px)
         d = disp[self.vv, self.uu].astype(np.float32)
         ok = np.isfinite(d) & (d > 0.5)
         z = self.fB / np.maximum(d, 1e-3)

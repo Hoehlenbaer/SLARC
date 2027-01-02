@@ -173,3 +173,41 @@ def test_ai_worker_hef_postprocess(monkeypatch):
     cx, cy = (dets[0, 0] + dets[0, 2]) / 2, (dets[0, 1] + dets[0, 3]) / 2
     assert abs(cx - (20 + 0.5) * 16) < 1 and abs(cy - (10 + 0.5) * 16) < 1
     be.close()
+
+
+def test_session_compare_runs_and_maps(replay):
+    """Vergleich: Perzeption (GT + Rauschen), GT-Tiefe + VO, Referenz über denselben Strom."""
+    from slam.core import Session, compare_maps
+    rng = np.random.default_rng(3)
+    ses = Session(replay.fx, replay.fy, replay.cx, replay.cy, replay.fB, ("real", "gt", "ref"), {"fps": 10},
+                  snap_every=10)
+    for i, fid in enumerate(replay.frames):
+        img, _ = replay.load_pair(fid)
+        g = replay.gt_disp(fid)
+        d = g + rng.normal(0, 0.43, g.shape).astype(np.float32)
+        ses.step(fid, img, i / 10, replay.gt_rel(fid), real=(d, None, None), gt_disp=g)
+    data = ses.finish()
+    assert [r["name"] for r in data["runs"]] == ["real", "gt", "ref"]
+    assert all(len(r["frames"]) == N_FRAMES for r in data["runs"])
+    assert "errors" not in data["runs"][2]["summary"]                 # Referenz hat die GT-Pose
+    assert data["compare"]["gt"]["gefunden_pct"] > 90 and data["compare"]["real"]["gefunden_pct"] > 80
+    assert data["compare"]["gt"]["uebersehen_m2"] < 0.1
+    assert 0.2 < data["depth_summary"]["epe_mean"] < 0.5 and len(data["snaps"]) == N_FRAMES // 10
+    assert data["snaps"][0]["err"].startswith("data:image/jpeg;base64,")
+    st = np.zeros((20, 20), np.int8)
+    st[5, 5:15] = 2
+    st[8:12, 5:15] = 1
+    m = compare_maps(st, st, 0.1)
+    assert m["gefunden_pct"] == 100 and m["phantom_m2"] == 0 and m["frei_iou_pct"] == 100
+    sh = np.roll(st, 3, axis=0)                                      # 30 cm daneben
+    m = compare_maps(sh, st, 0.1)
+    assert m["gefunden_pct"] == 0 and m["phantom_m2"] > 0
+
+
+def test_viewer_html_written(tmp_path, replay):
+    from slam.run_offline import run
+    out = tmp_path / "v.html"
+    s = run(replay.root, count=12, quiet=True, compare=True, noise=0.43, out=str(out))
+    html = out.read_text(encoding="utf-8")
+    assert html.startswith("<!doctype html>") and "/*__SLAM_DATA__*/" not in html and '"runs":' in html
+    assert set(s["runs"]) == {"real", "gt", "ref"}

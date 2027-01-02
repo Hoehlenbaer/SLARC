@@ -1,6 +1,6 @@
 # SLAM-Kette: Perzeption → Stereo-VO → Karte → Blackboard
 
-Stand 1.0 (02.01.2027). Erste Stufe: eigene Lokalisierung aus dem Stereo-Bild (visuelle Odometrie), 2D-Belegungskarte und Objekt-Tracks im Blackboard (BB 0.2). Zum Testen ohne Kameras speist ein Replay-Ordner (TartanGround) die Kette direkt hinter der GPU-Rektifikation.
+Stand 1.1 (02.01.2027). Erste Stufe: eigene Lokalisierung aus dem Stereo-Bild (visuelle Odometrie), 2D-Belegungskarte und Objekt-Tracks im Blackboard (BB 0.2). Zum Testen ohne Kameras speist ein Replay-Ordner (TartanGround) die Kette direkt hinter der GPU-Rektifikation.
 
 ## Kette auf dem Pi
 
@@ -52,20 +52,55 @@ Welt-Frame: X vorn beim Start, Y links, Z oben (REP-103), Ursprung auf dem Boden
 
 `--pose gt` baut die Karte mit der Wahrheit statt der VO (trennt Kartenfehler von Posenfehlern). `--band 0.1,0.6` setzt die Höhe über dem Boden, die als Hindernis zählt.
 
-## Messwerte (synthetisch, 02.01.2027)
+## Vergleich Perzeption ↔ Wahrheit (ab 1.1)
 
-`synth.py`, 80 Bilder, 6,1 m mit Links- und Rechtsbogen, `run_offline` mit GT-Disparität (± Rauschen σ in px):
+Mit `--compare` laufen über denselben Bildstrom drei Läufe, alle in einer HTML-Ansicht:
 
-| Geometrie | σ | ATE | ATE ausgerichtet | Drift Ende | Drehfehler Ende | verloren |
-|---|---|---|---|---|---|---|
-| TartanGround (Basis 0,25 m, Höhe 0,6 m) | 0 | 0,030 m | 0,016 m | 0,64 % | 1,45° | 0 |
-| TartanGround | 0,43 | 0,027 m | 0,016 m | 0,45 % | 1,07° | 0 |
-| SLARC (Basis 0,065 m, Höhe 0,175 m) | 0 | 0,055 m | 0,022 m | 1,15 % | 1,36° | 0 |
-| SLARC | 0,43 | 0,085 m | 0,034 m | 1,13 % | 1,02° | 1 |
+| Lauf | Tiefe | Pose | zeigt |
+|---|---|---|---|
+| Perzeption | Hailo (bzw. gewähltes Backend) | eigene VO | was der Roboter sieht und baut |
+| GT-Tiefe | Wahrheit | eigene VO | Obergrenze der VO: Abstand zur Perzeption = Anteil der Tiefenfehler |
+| Referenz | Wahrheit | Wahrheit | die Karte, gegen die verglichen wird |
 
-VO 9–12 ms je Bild auf dem Entwicklungsrechner (2 Kerne x86), Karte ≈ 1 ms. Belegte Zellen: 100 % innerhalb 15 cm der wahren Wände/Kisten (40 Bilder). Die Szene ist ideal (gleichmäßige Textur, exakte Disparität, kein Licht): Die Zahlen prüfen die Rechnung, nicht die Eignung für echte Bilder. Echt wird es mit der Netz-Disparität aus TartanGround auf dem Pi.
+Die Ansicht zeigt jede Karte einzeln und als **Abweichung zur Referenz** (rot: Phantomhindernis, Karte belegt, Referenz frei; violett: übersehen, Referenz belegt, Karte frei), die Bahnen aller Läufe über der Wahrheit, den Positionsfehler und den Tiefenfehler (bad3) über die Zeit (Klick springt zum Bild) und alle n Bilder ein Vorschaubild: linkes Bild, Disparität der Perzeption, Wahrheit, Fehler 0–4 px. Kennzahlen je Lauf: ATE, Drift, Drehfehler, verlorene Bilder, Zeiten; Karte gegen Referenz (±1 Zelle): Hindernisse gefunden / treffsicher, Phantom- und übersehene Fläche, IoU der freien Fläche; Tiefe gegen GT: EPE und bad3, ganz und im Kartenbereich.
 
-## Grenzen (Stand 1.0)
+- Live auf dem Pi: `launch_all.py … --replay DIR --backend hef --lockstep --compare` (rechnet die VO zweimal, daher Gleichschritt).
+- Hinterher aus gespeicherten Hailo-Ausgaben: `python -m slam.run_offline --replay DIR --percep-dir DIR/percep_hef --compare` (braucht den Lauf mit `--dump`). Geht auch auf dem PC.
+- `--pose gt` gibt dem Lauf Perzeption die GT-Pose: dann bleiben nur die Tiefenfehler in der Karte.
+
+## Was im Blackboard steht (BB 0.2)
+
+Der Lauf Perzeption füllt das Blackboard (`brain/blackboard.py`) so, wie es später das Brain liest:
+
+| Feld | Inhalt | Quelle |
+|---|---|---|
+| `pose` | x, y, Gierwinkel θ, Zeit; Welt-Frame am Startpunkt | Stereo-VO + Bodenebene |
+| `map` | Belegungskarte 10 cm, 40 × 40 m (Log-Odds; frei/belegt/unbekannt) | Fächer aus Disparität (+ Seg) über `integrate_scan` |
+| `detections` | Detektionen des aktuellen Bilds: Klasse (deutsch), Weltpunkt x/y, Score, Box im Bild | Detection-Kopf, Tiefe aus der Boxmitte |
+| `objects` | Objekt-Tracks: Kennung (z. B. `stuhl-3`), Klasse, Ort, zuerst/zuletzt gesehen, Anzahl, Zustand da/fehlt, verschoben | `ObjectTracker` (Klasse + Ort, „fehlt“ nur wenn der Ort im Blick und frei sichtbar ist) |
+| `events` | neu, wieder_da, verschoben, fehlt | Tracker |
+| `frontiers` | Grenzen frei/unbekannt: Ort, Größe, erreichbar | `MapLayers.refresh` alle 5 s |
+| `home` | Startpunkt (0, 0, 0) = Ausgangspunkt für die Rückkehr | beim Anlegen |
+| `t` | Zeit des Bildes | Feeder/Kamera |
+
+Nicht gefüllt (kommt aus anderen Teilen oder fehlt noch): `persons` (Personen laufen als Objekt-Tracks der Klasse „person“), Raumnamen und `areas` (Karte hat noch keine Bereichsnamen), `nav`, `robot` (Akku, Modus – Körper-Interface), Namen aus „Was ist das?“ (VLM). Das Blackboard lebt vorerst im SLAM-Prozess (`bb_latest.json` alle 5 s), eine Verbindung zum Brain-Prozess fehlt.
+
+## Messwerte (synthetisch, 02.01.2027, Stand 1.1)
+
+`synth.py`, 80 Bilder, 6,1 m mit Links- und Rechtsbogen, `run_offline --compare`, Lauf Perzeption = GT-Disparität + unabhängiges Rauschen σ je Pixel (strenger als das Netz, dessen Fehler räumlich zusammenhängen):
+
+| Geometrie | σ | ATE | Drift | Drehfehler | Hindernisse gefunden / treffsicher | Phantom | übersehen | frei IoU |
+|---|---|---|---|---|---|---|---|---|
+| TartanGround (Basis 0,25 m, Höhe 0,6 m) | 0 | 0,027 m | 0,45 % | 0,98° | 100 / 100 % | 0 | 0 | 99,0 % |
+| TartanGround | 0,43 | 0,032 m | 0,44 % | 1,01° | 100 / 100 % | 0 | 0 | 99,1 % |
+| TartanGround | 0,8 | 0,048 m | 1,10 % | 1,77° | 99,7 / 100 % | 0 | 0 | 98,4 % |
+| SLARC (Basis 0,065 m, Höhe 0,175 m) | 0 | 0,034 m | 0,76 % | 1,17° | 100 / 100 % | 0 | 0 | 99,0 % |
+| SLARC | 0,43 | 0,094 m | 1,54 % | 2,11° | 100 / 100 % | 0 | 0 | 97,6 % |
+| SLARC | 0,8 | 0,128 m | 2,14 % | 3,28° | 93,4 / 98,4 % | 0,02 m² | 0 | 95,4 % |
+
+VO 11–13 ms je Bild auf dem Entwicklungsrechner (2 Kerne x86), Karte ≈ 2 ms. Zwei Korrekturen aus diesem Vergleich (1.1): Die Kantenprüfung der VO verwarf bei 0,8 px Rauschen fast alle Punkte (VO verloren ab Bild 1) – jetzt müssen 7 von 9 Werten nahe am Median liegen. Ohne Glättung der Disparität wurden verrauschte Bodenpunkte bei SLARC-Basis zu Hindernissen (0,8 px: 56 % gefunden, 1,6 m² Phantom) – jetzt Median 5 × 5 vor dem Punktraster (+1 ms). Die Szene ist ideal (gleichmäßige Textur, kein Licht): Die Zahlen prüfen die Rechnung, nicht die Eignung für echte Bilder.
+
+## Grenzen (Stand 1.1)
 
 - Reine Odometrie: kein Loop-Closing, keine Bündelausgleichung, die Bahn driftet mit der Strecke. Die IMU (ICM20948) ist noch nicht eingebunden.
 - Bodenebene nur aus dem ersten Bild; sieht das erste Bild keinen Boden, gilt die Annahme `default_height_m`.

@@ -1,5 +1,6 @@
 # slam/stereo_vo.py
-# Version 1.0 (02.01.2027) – Visuelle Odometrie aus linkem Bild + Disparität der Perzeption.  # PORTABLE
+# Version 1.1 (02.01.2027) – Visuelle Odometrie aus linkem Bild + Disparität der Perzeption.  # PORTABLE
+# V1.1: Kantenprüfung der Disparität robust gegen Rauschen (7 von 9 Werten nahe am Median).
 #
 # Ablauf je Bild:
 #   1. ORB-Merkmale im linken Bild (gleichmäßig über ein Raster verteilt).
@@ -34,7 +35,8 @@ class VOConfig:
     ratio: float = 0.8                # Verhältnistest beim Abgleich
     min_disp: float = 1.0             # kleiner: zu weit weg (bei fB 90: 90 m; bei SLARC fB 23: 23 m)
     max_depth_m: float = 8.0
-    edge_rel: float = 0.08            # Disparität im 5×5-Fenster darf höchstens so stark schwanken
+    edge_rel: float = 0.08            # Disparität im 5×5-Fenster: Abweichung vom Median höchstens edge_rel·d + edge_px
+    edge_px: float = 1.0
     reproj_px: float = 2.0
     ransac_iters: int = 200
     min_inliers: int = 25             # darunter gilt das Bild als verloren
@@ -95,8 +97,11 @@ class StereoVO:
         v = np.clip(np.round(pts[:, 1]).astype(int), 2, h - 3)
         win = np.stack([disp[v + dy, u + dx] for dy in (-2, 0, 2) for dx in (-2, 0, 2)], 1)
         d = np.median(win, 1)
-        spread = win.max(1) - win.min(1)
-        ok = (d > self.cfg.min_disp) & (spread < self.cfg.edge_rel * d + 0.5) & np.isfinite(d)
+        # [V1.1] Kante = Werte ringsum weichen stark vom Median ab. Robust gegen Rauschen: 7 von 9 müssen
+        # innerhalb der Toleranz liegen (vorher max − min, das verwarf bei 0,8 px Rauschen fast alle Punkte).
+        tol = self.cfg.edge_rel * d + self.cfg.edge_px
+        near = (np.abs(win - d[:, None]) < tol[:, None]).sum(1)
+        ok = (d > self.cfg.min_disp) & (near >= 7) & np.isfinite(d)
         z = self.fB / np.maximum(d, 1e-3)
         ok &= z < self.cfg.max_depth_m
         x = (pts[:, 0] - self.cx) * z / self.fx
