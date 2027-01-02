@@ -1,5 +1,6 @@
 # slam/mapper.py
 # Version 1.1 (02.01.2027) – Karte und Blackboard aus Pose + Perzeption.  # PORTABLE
+# V1.2: update(integrate=False) – Pose setzen, aber Karte und Tracks nicht anfassen (VO verloren).
 # V1.1: Disparität vor dem Punktraster mit Median 5×5 glätten (smooth_px); ohne das wurde Rauschen
 #       auf dem Boden bei SLARC-Basis zu Phantomhindernissen (synthetisch, siehe README).
 #
@@ -156,7 +157,7 @@ class Mapper:
         return self.T_w_c0 @ T_c0_c
 
     def update(self, T_c0_c: np.ndarray, disp: np.ndarray, seg: Optional[np.ndarray], dets: Optional[np.ndarray],
-               t: float) -> dict:
+               t: float, integrate: bool = True) -> dict:
         if self.T_w_c0 is None:
             self.init_ground(disp, seg)
         c = self.cfg
@@ -167,6 +168,9 @@ class Mapper:
         yaw = math.atan2(fwd[1], fwd[0])
         bb.t = t
         bb.pose = Pose(float(cam[0]), float(cam[1]), yaw, t)
+        if not integrate:                          # [V1.2] Pose unsicher: nichts in Karte und Tracks schreiben
+            bb.detections = []
+            return {"floor": 0, "obst": 0, "hits": 0, "events": [], "yaw": yaw, "skipped": True}
 
         P, ok = self.points_cam(disp)
         Pw = P @ T[:3, :3].T + cam

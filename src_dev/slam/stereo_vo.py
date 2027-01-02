@@ -1,6 +1,8 @@
 # slam/stereo_vo.py
 # Version 1.1 (02.01.2027) – Visuelle Odometrie aus linkem Bild + Disparität der Perzeption.  # PORTABLE
 # V1.1: Kantenprüfung der Disparität robust gegen Rauschen (7 von 9 Werten nahe am Median).
+# V1.2: Verloren: nur im ersten Bild mit der letzten Bewegung weiterrechnen, danach Pose halten. Vorher
+#       lief die Pose bei langen Verlusten mit konstanter Geschwindigkeit davon (Pi, TartanGround, 26 m).
 #
 # Ablauf je Bild:
 #   1. ORB-Merkmale im linken Bild (gleichmäßig über ein Raster verteilt).
@@ -160,9 +162,12 @@ class StereoVO:
         return VOResult(self.T.copy(), True, n_in, len(good), new_kf, self._ms(t0))
 
     def _lost(self, des, pts, disp, t0, n_match, reason="wenig"):
-        """Verloren: mit konstanter Geschwindigkeit weiterrechnen, aktuelles Bild wird Keyframe."""
+        """Verloren: im ersten verlorenen Bild mit der letzten Bewegung weiterrechnen, danach Pose halten
+        (ohne Messung ist Stillstand die kleinere Annahme). Das aktuelle Bild wird Keyframe."""
         self.n_lost += 1
-        self.T = self.T @ self.T_prev_rel
+        if self.n_lost == 1:
+            self.T = self.T @ self.T_prev_rel
+        self.T_prev_rel = np.eye(4)
         if des is not None:
             self._make_kf(des, pts, disp, self.T)
         return VOResult(self.T.copy(), False, 0, n_match, True, self._ms(t0), {"lost": reason})

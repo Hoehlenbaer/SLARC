@@ -1,5 +1,6 @@
 # slam/core.py
-# Version 1.1 (02.01.2027) – Ein Schritt SLAM: Stereo-VO → Karte/Blackboard → Aufzeichnung.
+# Version 1.2 (02.01.2027) – Ein Schritt SLAM: Stereo-VO → Karte/Blackboard → Aufzeichnung.
+# V1.2: Bilder mit verlorener VO gehen nicht in Karte und Tracks (Pose unbekannt).
 #
 # Gemeinsam für slam_main.py (Shared Memory, Pi) und run_offline.py (ein Prozess, PC/Tests).
 # pose_mode "vo": Karte mit der eigenen Pose; "gt": mit der Wahrheit (nur zum Eingrenzen von Fehlern).
@@ -54,7 +55,8 @@ class SlamCore:
         self.lost += 0 if r.ok else 1
         T_use = gt_T if (self.pose_mode == "gt" and gt_T is not None) else r.T
         t0 = time.perf_counter()
-        info = self.mapper.update(T_use, disp, seg, dets, t)
+        integrate = r.ok or self.pose_mode == "gt"          # [V1.2] verlorene VO-Bilder nicht in die Karte
+        info = self.mapper.update(T_use, disp, seg, dets, t, integrate=integrate)
         self.t_map.append((time.perf_counter() - t0) * 1000)
         self.est.append(r.T)
         if gt_T is not None:
