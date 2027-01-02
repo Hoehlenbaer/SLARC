@@ -1,0 +1,186 @@
+"""
+tg_export.py — TartanGround-Trajektorie als Replay-Ordner für die SLAM-Pipeline exportieren (WSL)
+Version 1.0 (02.01.2027)          Environment: stereo_wsl (nur numpy/cv2)
+
+Die Bilder werden genau wie im Training aufbereitet (FusedHexapodModel_V5_3-Tuning: Mitte 568 × 426
+aus 640 × 640, linear auf 640 × 480, dann Grau). Damit stehen sie so im Replay-Ordner, wie die
+GPU-Rektifikation sie auf dem Pi in out_l/out_r_buffer schreibt, und das Netz sieht, was es kennt.
+Brennweite danach fx = 320 · 640 / 568 ≈ 360,6 px (SLARC: 360,6), Hauptpunkt (319,5, 239,5),
+fB = fx · 0,25 m (TartanGround-Basis).
+
+Befehle:
+    list     Trajektorien unter --tg-root mit Bildzahl, Posen ja/nein und H (Holdout-Umgebung, vom
+             Netz nie gesehen: jede 7. Umgebung sortiert wie tg_holdout_every im Tuning) bzw. T (Training)
+    export   eine Trajektorie → Replay-Ordner (Format in slam/replay.py)
+
+Aufruf:
+    conda activate stereo_wsl
+    cd ~/SLARC/src_dev
+    python -m slam.tg_export list --tg-root /mnt/h/datasets/TartanGround [--env Hospital]
+    python -m slam.tg_export export --tg-root /mnt/h/datasets/TartanGround \\
+        --traj Hospital/Data_omni/P0000 --out ~/replay/hospital_p0 --count 600 [--stride 1] [--no-gt]
+Danach den Ordner auf den Pi kopieren (≈ 0,4 MB je Bildpaar mit GT-Disparität, ≈ 0,25 MB ohne):
+    rsync -a ~/replay/hospital_p0 admin@slarc:~/replay/
+
+Posen: pose_lcam_front.txt im Trajektorienordner (tx ty tz qx qy qz qw, NED, eine Zeile je Bild ab 0,
+wie TartanAir). Fehlt die Datei, exportiert das Skript ohne Posen (dann kein Vergleich mit GT) und
+sagt es. Annahme: Zeile k gehört zu Bild k – das Skript prüft die Zeilenzahl gegen die Bildzahl.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import sys
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from slam.replay import stem, write_meta  # noqa: E402
+
+CROP = (568, 426)              # wie CONFIG['tg_crop'] im Tuning
+OUT = (640, 480)
+BASE_M = 0.25                  # TartanGround-Stereobasis (tartanairpy: f·B = 80 bei f = 320)
+HOLDOUT_EVERY = 7              # wie CONFIG['tg_holdout_every']
+CAMS = ("image_lcam_front", "image_rcam_front", "depth_lcam_front")
+
+
+def frame_index(folder: str) -> dict:
+    """{Bildnummer: Pfad} über die führenden Ziffern (wie frame_index im Tuning)."""
+    res = {}
+    for f in glob.glob(os.path.join(folder, "*.png")):
+        num = os.path.basename(f).split("_")[0]
+        if num.isdigit():
+            res[int(num)] = f
+    return res
+
+
+def trajectories(root: str) -> list:
+    """(Umgebung, Ordner, holdout) aller Trajektorien mit linkem/rechtem Bild und Tiefe."""
+    out = []
+    for d in sorted(glob.glob(os.path.join(root, "*", "Data_*", "P*"))):
+        if all(os.path.isdir(os.path.join(d, c)) for c in CAMS):
+            out.append((os.path.relpath(d, root).split(os.sep)[0], d))
+    envs = sorted({e for e, _ in out})
+    hold = {e for i, e in enumerate(envs) if i % HOLDOUT_EVERY == 0}
+    return [(e, d, e in hold) for e, d in out]
+
+
+def crop(a: np.ndarray, interp: int) -> np.ndarray:
+    cw, ch = CROP
+    H, W = a.shape[:2]
+    y0, x0 = (H - ch) // 2, (W - cw) // 2
+    return cv2.resize(a[y0:y0 + ch, x0:x0 + cw], OUT, interpolation=interp)
+
+
+def read_depth_png(path: str):
+    """TartanGround: float32 als RGBA-PNG (wie read_depth_png im Tuning)."""
+    a = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    if a is None or a.ndim != 3 or a.shape[2] != 4:
+        return None
+    return np.ascontiguousarray(a).view("<f4")[..., 0].copy()
+
+
+def intrinsics() -> tuple[float, float, float, float]:
+    cw, ch = CROP
+    s = OUT[0] / cw
+    fx = 320.0 * s
+    # Pixelmitten wie cv2.resize: x_dst = (x_src + 0,5)·s − 0,5, Hauptpunkt der Quelle 319,5 (640 px)
+    cx = (319.5 - (640 - cw) // 2 + 0.5) * s - 0.5
+    cy = (319.5 - (640 - ch) // 2 + 0.5) * s - 0.5
+    return fx, fx, cx, cy
+
+
+def cmd_list(a) -> None:
+    rows = trajectories(a.tg_root)
+    if a.env:
+        rows = [r for r in rows if a.env.lower() in r[0].lower()]
+    if not rows:
+        sys.exit(f"keine Trajektorien unter {a.tg_root}")
+    for env, d, hold in rows:
+        n = len(frame_index(os.path.join(d, CAMS[0])))
+        pose = "Posen" if os.path.exists(os.path.join(d, "pose_lcam_front.txt")) else "ohne Posen"
+        print(f"   {'H' if hold else 'T'}  {os.path.relpath(d, a.tg_root):<50} {n:>5} Bilder  {pose}")
+    print("H = Holdout (Netz hat die Umgebung nie gesehen), T = Training (Stereo dort geschönt)")
+
+
+def cmd_export(a) -> None:
+    d = os.path.join(a.tg_root, a.traj)
+    if not all(os.path.isdir(os.path.join(d, c)) for c in CAMS):
+        sys.exit(f"Trajektorie unvollständig oder fehlt: {d} (braucht {', '.join(CAMS)})")
+    L, R, D = (frame_index(os.path.join(d, c)) for c in CAMS)
+    keys = sorted(set(L) & set(R) & (set(D) if not a.no_gt else set(L)))
+    sel = keys[a.start:a.start + a.count * a.stride:a.stride]
+    if not sel:
+        sys.exit(f"keine Bilder ab {a.start} (Trajektorie hat {len(keys)})")
+    out = os.path.expanduser(a.out)
+    for sub in ("left", "right") + (() if a.no_gt else ("gt_disp",)):
+        os.makedirs(os.path.join(out, sub), exist_ok=True)
+    fx, fy, cx, cy = intrinsics()
+    fB = fx * BASE_M
+
+    pose_lines = {}
+    pp = os.path.join(d, "pose_lcam_front.txt")
+    if os.path.exists(pp):
+        rows = [ln.split() for ln in open(pp, encoding="utf-8") if ln.strip() and not ln.startswith("#")]
+        if len(rows) != len(L):
+            print(f"   Achtung: {len(rows)} Posen, aber {len(L)} Bilder – Zuordnung Zeile k = Bild k unsicher")
+        pose_lines = {k: rows[k] for k in sel if k < len(rows)}
+    else:
+        print("   pose_lcam_front.txt fehlt: Export ohne Posen (kein Vergleich mit GT)")
+
+    done = []
+    for k in sel:
+        l, r = cv2.imread(L[k], cv2.IMREAD_COLOR), cv2.imread(R[k], cv2.IMREAD_COLOR)
+        if l is None or r is None:
+            continue
+        gl = cv2.cvtColor(crop(l, cv2.INTER_LINEAR), cv2.COLOR_BGR2GRAY)     # wie Training: erst skalieren
+        gr = cv2.cvtColor(crop(r, cv2.INTER_LINEAR), cv2.COLOR_BGR2GRAY)
+        cv2.imwrite(os.path.join(out, "left", stem(k) + ".png"), gl)
+        cv2.imwrite(os.path.join(out, "right", stem(k) + ".png"), gr)
+        if not a.no_gt:
+            z = read_depth_png(D[k])
+            if z is not None:
+                z = crop(z, cv2.INTER_NEAREST)
+                disp = np.where(z > 1e-4, fB / np.maximum(z, 1e-4), 0).astype(np.float16)
+                np.save(os.path.join(out, "gt_disp", stem(k) + ".npy"), disp)
+        done.append(k)
+    if pose_lines:
+        with open(os.path.join(out, "poses.txt"), "w", encoding="utf-8") as f:
+            f.write("# kennung tx ty tz qx qy qz qw (pose_lcam_front.txt, NED)\n")
+            for k in done:
+                if k in pose_lines:
+                    f.write(f"{k} " + " ".join(pose_lines[k][:7]) + "\n")
+    env = a.traj.split("/")[0]
+    hold = any(e == env and h for e, _, h in trajectories(a.tg_root))
+    write_meta(out, done, fx, fy, cx, cy, fB, a.fps / a.stride, source="TartanGround (CMU AirLab, CC-BY-4.0)",
+               traj=a.traj, stride=a.stride, crop=list(CROP), baseline_m=BASE_M, holdout=hold)
+    print(f"   {len(done)} Paare von {a.traj} ({'Holdout' if hold else 'Training'}, Bilder {done[0]}–{done[-1]}, "
+          f"{a.fps / a.stride:g} Hz) → {out}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
+    ap.add_argument("cmd", choices=("list", "export"))
+    ap.add_argument("--tg-root", default="/mnt/h/datasets/TartanGround")
+    ap.add_argument("--env", help="list: nur Umgebungen, deren Name dies enthält")
+    ap.add_argument("--traj", help="export: Pfad relativ zu --tg-root, z. B. Hospital/Data_omni/P0000")
+    ap.add_argument("--out", help="export: Replay-Ordner")
+    ap.add_argument("--start", type=int, default=0)
+    ap.add_argument("--count", type=int, default=600)
+    ap.add_argument("--stride", type=int, default=1, help="jede n-te Aufnahme (TartanGround: 10 Hz)")
+    ap.add_argument("--fps", type=float, default=10.0, help="Aufnahmerate der Quelle")
+    ap.add_argument("--no-gt", action="store_true", help="ohne GT-Disparität (nur Backend hef)")
+    a = ap.parse_args()
+    if a.cmd == "list":
+        cmd_list(a)
+    else:
+        if not a.traj or not a.out:
+            sys.exit("export braucht --traj und --out")
+        cmd_export(a)
+
+
+if __name__ == "__main__":
+    main()

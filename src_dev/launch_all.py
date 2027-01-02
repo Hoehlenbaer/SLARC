@@ -1,5 +1,11 @@
 # launch_all.py
-# version 2.8 - Central Resource Manager (Fix Graceful Shutdown)
+# version 2.9 - Central Resource Manager (Fix Graceful Shutdown)
+# V2.9 (02.01.2027): SLAM-Kette. "ai" startet ai/ai_worker.py (ai_main.py gab es nie), schreibt percep_buffer
+#       (slam/shm_layout.py) und gibt /slarc_percep_ready frei; "slam" startet slam/slam_main.py.
+#       --replay DIR: vision/replay_feeder.py statt Kameras (Hook nach der GPU-Rektifikation), dazu
+#       replay_id_buffer; --backend hef|gt|none und --hef-dir für ai_worker, --lockstep (Feeder wartet auf
+#       slam_main, /slarc_slam_done), --pose vo|gt, --dump DIR. Reste eines abgestürzten Laufs (Shared Memory,
+#       Semaphoren) werden vor dem Anlegen entfernt, statt mit Fehler abzubrechen.
 # V2.8 (01.01.2027): rektifizierte Bilder einkanalig (out_l/out_r 640 × 480 × 1, vision_processor 1.6).
 # V2.7 (01.12.2026): Ohne posix_ipc (System-Python) startet sich der Launcher selbst mit dem
 #       Python der venv slarc_base bzw. vision neu; „python3 src_dev/launch_all.py“ reicht.
@@ -29,7 +35,9 @@ from multiprocessing import shared_memory
 SRC_DEV_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(SRC_DEV_DIR)
 VISION_MAIN_PATH = os.path.join(SRC_DEV_DIR, "vision", "vision_main.py")
-AI_MAIN_PATH = os.path.join(SRC_DEV_DIR, "ai", "ai_main.py")
+AI_MAIN_PATH = os.path.join(SRC_DEV_DIR, "ai", "ai_worker.py")               # [V2.9]
+REPLAY_FEEDER_PATH = os.path.join(SRC_DEV_DIR, "vision", "replay_feeder.py")   # [V2.9]
+SLAM_MAIN_PATH = os.path.join(SRC_DEV_DIR, "slam", "slam_main.py")
 BRAIN_MAIN_PATH = os.path.join(SRC_DEV_DIR, "ai", "brain_main.py")
 LLM_SERVER_SH = os.path.join(REPO_DIR, "utilities", "llm_server.sh")
 
@@ -78,6 +86,10 @@ OUT_SIZE = OUT_WIDTH * OUT_HEIGHT * 1            # [V2.8] einkanalig (Grau), vor
 # POSIX Semaphore Names (Must be unique across the OS)
 FRAME_READY_SEM_NAME = "/slarc_vision_frame" # Camera -> Post-Processor
 AI_READY_SEM_NAME = "/slarc_ai_ready" # Post-Processor -> AI
+PERCEP_READY_SEM_NAME = "/slarc_percep_ready"   # [V2.9] AI -> SLAM (slam/shm_layout.py)
+SLAM_DONE_SEM_NAME = "/slarc_slam_done"         # [V2.9] SLAM -> Replay-Feeder (nur --lockstep)
+sys.path.insert(0, SRC_DEV_DIR)
+from slam.shm_layout import PERCEP_NAME, PERCEP_SIZE, REPLAY_ID_NAME, REPLAY_ID_SIZE  # noqa: E402  [V2.9]
 
 # Define subprocesses configuration
 PROCESS_CONFIG = [
@@ -121,7 +133,7 @@ PROCESS_CONFIG = [
     {
         "name": "slam",
         "venv": venv_python("slam"),
-        "script": os.path.join(SRC_DEV_DIR, "slam", "slam_main.py"),
+        "script": SLAM_MAIN_PATH,
         "sync_args": []
     }
 ]
@@ -129,11 +141,11 @@ PROCESS_CONFIG = [
 # Global lists for cleanup
 processes = [] # Stores dicts: [{"name": str, "process": Popen object}]
 shm_list = []
-sem_names = [FRAME_READY_SEM_NAME, AI_READY_SEM_NAME]
+sem_names = [FRAME_READY_SEM_NAME, AI_READY_SEM_NAME, PERCEP_READY_SEM_NAME, SLAM_DONE_SEM_NAME]
 
 # --- 2. RESOURCE MANAGEMENT FUNCTIONS ---
 
-def create_global_shm():
+def create_global_shm(replay=False):
     """Creates all necessary Shared Memory blocks."""
     global shm_list
     print("[launcher] Creating Global Shared Memory Buffers...")
@@ -143,23 +155,60 @@ def create_global_shm():
         ("cam1_buffer", RAW_BYTES_PER_FRAME), 
         ("ts_buffer", 16),
         ("out_l_buffer", OUT_SIZE), 
-        ("out_r_buffer", OUT_SIZE)
+        ("out_r_buffer", OUT_SIZE),
+        (PERCEP_NAME, PERCEP_SIZE),                       # [V2.9] Ergebnisse der Perzeption für SLAM
     ]
-    
+    if replay:
+        shm_configs.append((REPLAY_ID_NAME, REPLAY_ID_SIZE))
+
     for name, size in shm_configs:
         try:
-            shm = shared_memory.SharedMemory(name=name, create=True, size=size)
+            try:
+                shm = shared_memory.SharedMemory(name=name, create=True, size=size)
+            except FileExistsError:                      # [V2.9] Rest eines abgestürzten Laufs
+                old = shared_memory.SharedMemory(name=name)
+                old.close()
+                old.unlink()
+                print(f" -> alten Block {name} entfernt")
+                shm = shared_memory.SharedMemory(name=name, create=True, size=size)
             shm_list.append(shm)
         except Exception as e:
             print(f"[launcher ERROR] Failed to create SHM '{name}': {e}. Exiting.")
             shutdown_all(None, None)
             sys.exit(1)
 
+def configure_chain(args):
+    """[V2.9] Argumente für vision/ai/slam; im Replay ersetzt replay_feeder.py die Kameras."""
+    cfg = {c["name"]: c for c in PROCESS_CONFIG}
+    replay = os.path.abspath(os.path.expanduser(args.replay)) if args.replay else None
+    if replay:
+        cfg["vision"]["script"] = REPLAY_FEEDER_PATH
+        cfg["vision"]["sync_args"] = [AI_READY_SEM_NAME, "--replay", replay] + (["--lockstep"] if args.lockstep else [])
+    elif args.backend == "gt":
+        sys.exit("[launcher] --backend gt braucht --replay (die Wahrheit kommt aus dem Replay-Ordner)")
+    ai = ["--backend", args.backend, "--hef-dir", args.hef_dir]
+    if replay:
+        ai += ["--replay", replay]
+    if args.dump:
+        ai += ["--dump", os.path.abspath(os.path.expanduser(args.dump))]
+    cfg["ai"]["sync_args"] = [AI_READY_SEM_NAME] + ai
+    sl = ["--pose", args.pose]
+    if replay:
+        sl += ["--replay", replay]
+    if args.lockstep:
+        sl += ["--lockstep"]
+    cfg["slam"]["sync_args"] = sl
+
+
 def create_posix_semaphores():
     """Creates all necessary POSIX Semaphores."""
     print("[launcher] Creating POSIX Semaphores...")
     for name in sem_names:
         try:
+            try:                                         # [V2.9] alte Semaphore mit Restzählerstand entfernen
+                posix_ipc.unlink_semaphore(name)
+            except posix_ipc.ExistentialError:
+                pass
             # Create semaphore with initial value 0
             posix_ipc.Semaphore(name, posix_ipc.O_CREAT, initial_value=0)
             print(f" -> Created semaphore: {name}")
@@ -272,7 +321,15 @@ if __name__ == "__main__":
     ap.add_argument("--only", default="", help="nur diese, kommagetrennt (z. B. llm,brain)")
     ap.add_argument("--skip", default="", help="diese nicht starten, kommagetrennt")
     ap.add_argument("--no-llm", action="store_true", help="ohne llama-server und Brain (~4,3 GB weniger)")
+    # [V2.9] SLAM-Kette / Replay
+    ap.add_argument("--replay", help="Replay-Ordner statt Kameras (slam/tg_export.py); Vision = replay_feeder.py")
+    ap.add_argument("--backend", choices=("hef", "gt", "none"), default="hef", help="Perzeption in ai_worker.py")
+    ap.add_argument("--hef-dir", default="~/hefs_V5.4A")
+    ap.add_argument("--lockstep", action="store_true", help="Replay: jedes Bild bis zum SLAM-Ergebnis abwarten")
+    ap.add_argument("--pose", choices=("vo", "gt"), default="vo", help="Karte mit VO- oder GT-Pose (Replay)")
+    ap.add_argument("--dump", help="ai_worker: Ergebnisse je Bild als .npz in diesen Ordner")
     args = ap.parse_args()
+    configure_chain(args)
     names = [c["name"] for c in PROCESS_CONFIG]
     selected = set(x for x in args.only.split(",") if x) or set(names)
     selected -= set(x for x in args.skip.split(",") if x)
@@ -284,7 +341,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, shutdown_all)
 
     # 1. Create all global resources
-    create_global_shm()
+    create_global_shm(replay=bool(args.replay))
     create_posix_semaphores()
     
     # 2. Launch all systems via Popen

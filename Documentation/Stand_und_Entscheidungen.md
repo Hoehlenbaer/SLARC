@@ -229,10 +229,20 @@ Die Zahlen von V5.0 (EPE 0,97 px auf s4, mAP@50 0,253, mIoU 22,6 %) sind wegen a
 
 **Offen:**
 - Himmel und echte Bilder: alle Zahlen synthetisch bzw. COCO; Nachtraining mit SLARC-Bildern braucht zuerst die Stereo-Kalibrierung.
-- AI-Worker (`ai_worker.py`) und Höhenraster sind noch Gerüst (Punkt 22).
+- Höhenraster noch Gerüst (Punkt 22). AI-Worker seit 02.01.2027 (`ai_worker.py` 1.0, siehe „SLAM-Kette“ unten), auf dem Pi noch nicht gelaufen.
 - disp_s4 ist auf −20,9…43,3 quantisiert, ein Drittel der Codes für negative Werte; für das Höhenraster prüfen.
 - Neue Klassen Tür, Fenster, Dose (Punkt 12); zeitliche Fusion der Tiefe (Punkt 14).
 - **Ziel Bildrate (13.12.2026, bestätigt): ≥ 15 FPS reine Inferenz auf dem Pi (≤ 66,7 ms je Bildpaar).** Plausibilisiert: Tripod in der Ebene ≈ 0,43 m/s laut Sim (V10.17, `--no-stairs --auto 4800 --gait tripod`, cmd_vx 1,0, Mittel über 4800 Frames bei 240 Hz; ob die echten ST3215 unter Last so schnell sind, ist offen), Klettern im Mittel 1–2 cm/s. Bei 15 FPS bewegt sich SLARC ≈ 3 cm je Bild; vom Ereignis bis zum Ergebnis der Perzeption vergehen höchstens ≈ 130 ms (ein Bildtakt warten + Inferenz), weniger als die menschliche Reaktionszeit (≈ 200–250 ms). Die ganze Kette (Brain, ESP32, Servo) kommt dazu und liegt damit etwa in der Größenordnung des Menschen, nicht deutlich darunter. Stand V5.3C: 44,7 ms / 22,4 FPS (uint8:scheduler) – ≈ 22 ms Reserve, die für Qualität (z. B. stärkere Backbone) genutzt werden darf; Rest für CPU-Arbeit nebenher (Rektifizierung, Dekodierung, Tiefe) nicht ganz verplanen.
+
+### 9c. SLAM-Kette mit TartanGround-Replay (02.01.2027, `src_dev/slam/`, README dort)
+
+Auftrag Marco (02.01.2027): parallel zum Hardware-Bau SLAM angehen – Perzeption mit Bildpaaren einer TartanGround-Szene füttern (Hook nach der GPU-Rektifikation), aus den Ausgaben des Netzes eine Karte zeichnen und das Blackboard befüllen. Festgelegt (Marco): Pose aus eigener Stereo-VO, GT-Pose nur zum Vergleich; Kette auf dem Pi mit den HEFs, dazu ein GT-Backend zum Testen ohne Hailo; zuerst 2D-Belegungskarte + Objekte.
+- Kette: `vision/replay_feeder.py` schreibt Replay-Bildpaare (640 × 480 Grau, wie nach der Rektifikation) in `out_l/out_r_buffer` → `ai/ai_worker.py` 1.0 (Backend `hef`: Pipeline3HEF aus `benchmark_hailo_V6.py`, uint8:scheduler; `gt`; `none`) → neuer Block `percep_buffer` (Bild, Disparität float16, Seg 120 × 160, bis 64 Detektionen, Seqlock) und `/slarc_percep_ready` → `slam/slam_main.py` 1.0. `launch_all.py` 2.9: `--replay`, `--backend`, `--hef-dir`, `--lockstep` (Feeder wartet auf SLAM), `--pose`, `--dump`.
+- VO (`stereo_vo.py`): ORB im linken Bild (Raster 4 × 6), 3D aus der Disparität des Keyframes (nur glatte Stellen), PnP-RANSAC + LM, Keyframe-Wechsel bei < 120 Inliern, 0,6 m oder 15°. Kein Loop-Closing, keine IMU.
+- Karte (`mapper.py`): Bodenebene per RANSAC im ersten Bild legt Welt-Frame (REP-103) und Kamerahöhe fest; Punkte auf 160 × 120, Boden/Hindernis über Höhe (Band 0,10–0,60 m) und Seg (WALKABLE/TERRAIN, WALL/OBSTACLE); Fächer in 1°-Sektoren → `GridMap.integrate_scan`. Reichweite aus σz = Z² · σd / fB ≤ 0,15 m mit σd 0,43 px: TartanGround 5,6 m, SLARC 2,9 m. Detektionen → Weltpunkt über den Median der Disparität in der Boxmitte → `ObjectTracker`; Grenzen über `MapLayers`.
+- Replay-Format (`replay.py`) und Export (`tg_export.py`, WSL): Bildaufbereitung wie im Training (Mitte 568 × 426 → 640 × 480, dann Grau), fx 360,6, Hauptpunkt (319,5, 239,5), fB = fx · 0,25; GT-Disparität; Posen aus `pose_lcam_front.txt` (NED, Annahme Zeile k = Bild k, wird geprüft).
+- Geprüft nur synthetisch (`synth.py`, 80 Bilder, 6,1 m, GT-Disparität): TartanGround-Geometrie ATE 0,030 m, Drift 0,64 %; SLARC-Geometrie (Basis 0,065, Höhe 0,175) ATE 0,055 m, Drift 1,15 %, mit 0,43 px Rauschen 0,085 m / 1,13 %. Shared-Memory-Kette lokal mit Backend gt durchgelaufen (Ergebnis gleich dem Offline-Lauf). HEF-Backend nur gegen eine Attrappe getestet.
+- Offen: Lauf auf dem Pi mit V5.4A und echter TartanGround-Trajektorie (Holdout-Umgebung); Zeiten auf dem Pi; Blackboard zum Brain-Prozess (IPC, heute `bb_latest.json`); IMU; Loop-Closing.
 
 ### 9b. Wiedererkennen von Objekten und Personen (08.11.2026, fest)
 
