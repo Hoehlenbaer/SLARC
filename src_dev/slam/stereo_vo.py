@@ -1,8 +1,12 @@
 # slam/stereo_vo.py
-# Version 1.1 (02.01.2027) – Visuelle Odometrie aus linkem Bild + Disparität der Perzeption.  # PORTABLE
+# Version 1.3 (02.01.2027) – Visuelle Odometrie aus linkem Bild + Disparität der Perzeption.  # PORTABLE
 # V1.1: Kantenprüfung der Disparität robust gegen Rauschen (7 von 9 Werten nahe am Median).
 # V1.2: Verloren: nur im ersten Bild mit der letzten Bewegung weiterrechnen, danach Pose halten. Vorher
 #       lief die Pose bei langen Verlusten mit konstanter Geschwindigkeit davon (Pi, TartanGround, 26 m).
+# V1.3: Tiefengrenze der Keyframe-Punkte 8 m → 40 m. In Hallen liegt die mittlere Merkmalstiefe bei 15–22 m;
+#       mit 8 m blieben 0–150 Punkte und 0–26 PnP-Inlier, mit 30 m 50–250 (CarWelding P1003, GT-Disparität).
+#       Ferne Punkte stützen vor allem die Drehung; ihr Tiefenfehler wirkt bei kleinem Schritt kaum auf die
+#       Reprojektion. Die untere Grenze setzt min_disp (SLARC fB 23: ab 23 m ohnehin verworfen).
 #
 # Ablauf je Bild:
 #   1. ORB-Merkmale im linken Bild (gleichmäßig über ein Raster verteilt).
@@ -36,7 +40,7 @@ class VOConfig:
     fast_threshold: int = 12
     ratio: float = 0.8                # Verhältnistest beim Abgleich
     min_disp: float = 1.0             # kleiner: zu weit weg (bei fB 90: 90 m; bei SLARC fB 23: 23 m)
-    max_depth_m: float = 8.0
+    max_depth_m: float = 40.0         # [V1.3] vorher 8.0
     edge_rel: float = 0.08            # Disparität im 5×5-Fenster: Abweichung vom Median höchstens edge_rel·d + edge_px
     edge_px: float = 1.0
     reproj_px: float = 2.0
