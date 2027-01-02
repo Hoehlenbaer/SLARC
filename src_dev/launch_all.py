@@ -1,5 +1,6 @@
 # launch_all.py
-# version 2.9 - Central Resource Manager (Fix Graceful Shutdown)
+# version 2.10 - Central Resource Manager (Fix Graceful Shutdown)
+# V2.10 (02.01.2027): --compare an slam_main (Perzeption, GT-Tiefe + VO und Referenz in einer Ansicht).
 # V2.9 (02.01.2027): SLAM-Kette. "ai" startet ai/ai_worker.py (ai_main.py gab es nie), schreibt percep_buffer
 #       (slam/shm_layout.py) und gibt /slarc_percep_ready frei; "slam" startet slam/slam_main.py.
 #       --replay DIR: vision/replay_feeder.py statt Kameras (Hook nach der GPU-Rektifikation), dazu
@@ -197,6 +198,10 @@ def configure_chain(args):
         sl += ["--replay", replay]
     if args.lockstep:
         sl += ["--lockstep"]
+    if args.compare:                                     # [V2.10]
+        if not replay:
+            sys.exit("[launcher] --compare braucht --replay")
+        sl += ["--compare"]
     cfg["slam"]["sync_args"] = sl
 
 
@@ -328,6 +333,7 @@ if __name__ == "__main__":
     ap.add_argument("--lockstep", action="store_true", help="Replay: jedes Bild bis zum SLAM-Ergebnis abwarten")
     ap.add_argument("--pose", choices=("vo", "gt"), default="vo", help="Karte mit VO- oder GT-Pose (Replay)")
     ap.add_argument("--dump", help="ai_worker: Ergebnisse je Bild als .npz in diesen Ordner")
+    ap.add_argument("--compare", action="store_true", help="Replay: SLAM zusätzlich mit GT-Tiefe und Referenz")
     args = ap.parse_args()
     configure_chain(args)
     names = [c["name"] for c in PROCESS_CONFIG]
