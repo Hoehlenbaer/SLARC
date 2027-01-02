@@ -1,5 +1,6 @@
 # slam/core.py
-# Version 1.2 (02.01.2027) – Ein Schritt SLAM: Stereo-VO → Karte/Blackboard → Aufzeichnung.
+# Version 1.3 (02.01.2027) – Ein Schritt SLAM: Stereo-VO → Karte/Blackboard → Aufzeichnung.
+# V1.3: Variante imu = Perzeption + VO mit Gyro (R_gyro je Bild, siehe imu.py); Session.step(..., gyro=).
 # V1.2: Bilder mit verlorener VO gehen nicht in Karte und Tracks (Pose unbekannt).
 #
 # Gemeinsam für slam_main.py (Shared Memory, Pi) und run_offline.py (ein Prozess, PC/Tests).
@@ -46,11 +47,12 @@ class SlamCore:
         self.rec = Recorder(self.mapper, meta or {})
 
     def step(self, fid: int, img: np.ndarray, disp: np.ndarray, seg: Optional[np.ndarray],
-             dets: Optional[np.ndarray], t: float, gt_T: Optional[np.ndarray] = None) -> dict:
+             dets: Optional[np.ndarray], t: float, gt_T: Optional[np.ndarray] = None,
+             R_gyro: Optional[np.ndarray] = None) -> dict:
         if self.pose_mode == "gt" and gt_T is not None:          # [V1.1] Referenz: keine VO nötig
             r = VOResult(gt_T.copy(), True, 0, 0, False, 0.0)
         else:
-            r = self.vo.process(img, disp)
+            r = self.vo.process(img, disp, R_gyro)
         self.t_vo.append(r.ms)
         self.lost += 0 if r.ok else 1
         T_use = gt_T if (self.pose_mode == "gt" and gt_T is not None) else r.T
@@ -130,6 +132,7 @@ class Recorder:
 
 VARIANTS = {          # Name: (Anzeige, Posenquelle)
     "real": ("Perzeption", "vo"),
+    "imu": ("Perzeption + Gyro", "vo"),          # [V1.3]
     "gt": ("GT-Tiefe + VO", "vo"),
     "ref": ("Referenz (GT-Tiefe + GT-Pose)", "gt"),
 }
@@ -162,14 +165,17 @@ class Session:
         return self.cores.get("real") or next(iter(self.cores.values()))
 
     def step(self, fid: int, img: np.ndarray, t: float, gt_T: Optional[np.ndarray] = None,
-             real: Optional[tuple] = None, gt_disp: Optional[np.ndarray] = None) -> dict:
-        """real = (disp, seg, dets) der Perzeption; gt_disp = Disparität der Wahrheit (für gt/ref)."""
+             real: Optional[tuple] = None, gt_disp: Optional[np.ndarray] = None,
+             gyro: Optional[np.ndarray] = None) -> dict:
+        """real = (disp, seg, dets) der Perzeption; gt_disp = Disparität der Wahrheit (für gt/ref);
+        gyro = R_prev_cur aus dem Gyro (nur Variante imu)."""
         out = {}
         for name, core in self.cores.items():
-            if name == "real":
+            if name in ("real", "imu"):
                 if real is None:
                     continue
-                out[name] = core.step(fid, img, real[0], real[1], real[2], t, gt_T)
+                out[name] = core.step(fid, img, real[0], real[1], real[2], t, gt_T,
+                                      R_gyro=gyro if name == "imu" else None)
             elif gt_disp is not None:
                 out[name] = core.step(fid, img, gt_disp, None, None, t, gt_T)
         if real is not None and gt_disp is not None:

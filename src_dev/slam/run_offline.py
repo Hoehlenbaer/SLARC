@@ -1,6 +1,7 @@
 """
 run_offline.py — SLAM-Kette in einem Prozess über einen Replay-Ordner (PC, Tests, schnelle Auswertung)
-Version 1.1 (02.01.2027)
+Version 1.2 (02.01.2027)
+V1.2: Replay mit imu.npz → zusätzlich Lauf „Perzeption + Gyro“ (--imu icm20948|keine|aus, Standard icm20948).
 
 Dieselben Bausteine wie auf dem Pi (stereo_vo, mapper, core), aber ohne Shared Memory und ohne Hailo:
 Die Disparität der Perzeption kommt aus einem Ordner mit gespeicherten Ausgaben (--percep-dir, .npz je
@@ -50,7 +51,7 @@ def load_percep(d: str, fid: int):
 
 def run(replay: str, count: int = 0, start: int = 0, pose: str = "vo", noise: float = 0.0,
         percep_dir: str | None = None, band: tuple | None = None, out: str | None = None, quiet: bool = False,
-        compare: bool = False, snap_every: int = 0) -> dict:
+        compare: bool = False, snap_every: int = 0, imu: str = "icm20948") -> dict:
     r = Replay(replay)
     cfg = MapConfig()
     if band:
@@ -60,7 +61,12 @@ def run(replay: str, count: int = 0, start: int = 0, pose: str = "vo", noise: fl
     src = "Hailo (--dump)" if percep_dir else (f"GT + Rauschen {noise:g} px" if noise > 0 else "GT-Disparität")
     meta = {"replay": r.root, "traj": r.meta.get("traj", r.meta.get("source", "")), "fps": r.fps,
             "backend": src, "noise_px": noise}
-    names = ("real", "gt", "ref") if compare else ("real",)
+    gyro = None
+    if imu != "aus" and r.imu() is not None:                   # [V1.2]
+        from slam.imu import ReplayGyro
+        gyro = ReplayGyro(r, imu)
+        meta["imu_noise"] = imu
+    names = ("real",) + (("imu",) if gyro else ()) + (("gt", "ref") if compare else ())
     frames = r.frames[start:start + count] if count else r.frames[start:]
     snap = snap_every or max(1, len(frames) // 60)
     ses = Session(r.fx, r.fy, r.cx, r.cy, r.fB, names, meta, cfg, snap_every=snap if compare else 0,
@@ -78,7 +84,8 @@ def run(replay: str, count: int = 0, start: int = 0, pose: str = "vo", noise: fl
                 sys.exit(f"gt_disp/{stem(fid)}.npy fehlt – Replay mit GT exportieren oder --percep-dir angeben")
             d = g + rng.normal(0, noise, g.shape).astype(np.float32) if noise > 0 else g
             p = (d, None, None)
-        res = ses.step(fid, img, i / r.fps, r.gt_rel(fid), real=p, gt_disp=g)
+        Rg = gyro.step(fid) if gyro else None
+        res = ses.step(fid, img, i / r.fps, r.gt_rel(fid), real=p, gt_disp=g, gyro=Rg)
         if not quiet and (i % 50 == 0 or not res["real"]["vo"].ok):
             v = res["real"]["vo"]
             print(f"   {i:5d} id {fid:6d}  {'ok ' if v.ok else 'VERLOREN'} inlier {v.inliers:4d}  "
@@ -104,10 +111,12 @@ def main() -> None:
     ap.add_argument("--snap-every", type=int, default=0, help="Vorschaubilder jedes n-te Bild (Standard: ≈ 60 Stück)")
     ap.add_argument("--band", help="Hindernishöhe über Boden in m, z. B. 0.1,0.6")
     ap.add_argument("--out", help="HTML-Datei des Viewers")
+    ap.add_argument("--imu", choices=("icm20948", "keine", "aus"), default="icm20948",
+                    help="Gyro aus imu.npz: Fehlermodell ICM-20948, ideal (keine) oder ohne Gyro-Lauf (aus)")
     a = ap.parse_args()
     band = tuple(float(v) for v in a.band.split(",")) if a.band else None
     run(a.replay, a.count, a.start, a.pose, a.noise, a.percep_dir, band, a.out, compare=a.compare,
-        snap_every=a.snap_every)
+        snap_every=a.snap_every, imu=a.imu)
 
 
 if __name__ == "__main__":

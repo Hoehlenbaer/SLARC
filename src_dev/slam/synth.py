@@ -1,6 +1,7 @@
 """
 synth.py — Synthetische Stereo-Szene als Replay-Ordner (Tests ohne TartanGround)   # SIM ONLY
-Version 1.0 (02.01.2027)
+Version 1.1 (02.01.2027)
+V1.1: imu.npz mit idealem Gyro (100 Hz, optischer Frame), wie tg_export ihn schreibt.
 
 Ein Raum (Boden, Wände, Decke) mit Kisten, Oberflächen mit glattem Wertrauschen (zwei Oktaven,
 keine Aliasing-Kanten), Strahlverfolgung in numpy. Kamera wie nach der Rektifikation: 640 × 480,
@@ -141,9 +142,10 @@ def make(out: str, frames: int = 120, height: float = 0.6, base: float = 0.25, f
         os.makedirs(os.path.join(out, sub), exist_ok=True)
     fB = FX * base
     ids = []
+    traj = trajectory(frames, height)
     with open(os.path.join(out, "poses.txt"), "w", encoding="utf-8") as f:
         f.write("# kennung tx ty tz qx qy qz qw (synthetisch, NED)\n")
-        for k, (x, y, psi) in enumerate(trajectory(frames, height)):
+        for k, (x, y, psi) in enumerate(traj):
             R = R_world_opt(psi)
             cl = np.array([x, y, height])
             cr = cl + R[:, 0] * base
@@ -154,6 +156,15 @@ def make(out: str, frames: int = 120, height: float = 0.6, base: float = 0.25, f
             np.save(os.path.join(out, "gt_disp", stem(k) + ".npy"), (fB / np.maximum(zl, 1e-3)).astype(np.float16))
             f.write(f"{k} " + " ".join(f"{v:.6f}" for v in ned_row(x, y, height, psi)) + "\n")
             ids.append(k)
+    # [V1.1] Gyro: Linksdrehung (ψ wächst, z oben) = Drehung um −y_optisch (y zeigt nach unten)
+    t = np.arange(0, (frames - 1) / fps, 0.01)
+    psis = np.array([p[2] for p in traj])
+    rate = np.diff(psis) * fps
+    gyro = np.zeros((len(t), 3))
+    gyro[:, 1] = -rate[np.minimum((t * fps + 1e-9).astype(int), len(rate) - 1)]
+    acc = np.tile([0.0, -9.81, 0.0], (len(t), 1))
+    np.savez(os.path.join(out, "imu.npz"), t=t, gyro=gyro, acc=acc, frame_id=np.array(ids, np.int64),
+             frame_t=np.array(ids, float) / fps)
     write_meta(out, ids, FX, FX, CX, CY, fB, fps, source="synth.py", baseline_m=base, cam_height_m=height,
                boxes=BOXES, room=ROOM)
     return out

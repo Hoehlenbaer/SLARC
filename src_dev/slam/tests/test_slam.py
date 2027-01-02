@@ -1,5 +1,6 @@
 # slam/tests/test_slam.py
-# Version 1.0 (02.01.2027) – Tests der SLAM-Kette mit der synthetischen Szene (synth.py).
+# Version 1.1 (02.01.2027) – Tests der SLAM-Kette mit der synthetischen Szene (synth.py).
+# V1.1: Gyro (imu.py, tg_export IMU, VO mit Gyro, Variante imu).
 #     cd src_dev && python -m pytest slam/tests -q
 
 import math
@@ -211,4 +212,62 @@ def test_viewer_html_written(tmp_path, replay):
     s = run(replay.root, count=12, quiet=True, compare=True, noise=0.43, out=str(out))
     html = out.read_text(encoding="utf-8")
     assert html.startswith("<!doctype html>") and "/*__SLAM_DATA__*/" not in html and '"runs":' in html
-    assert set(s["runs"]) == {"real", "gt", "ref"}
+    assert set(s["runs"]) == {"real", "imu", "gt", "ref"}
+
+
+def test_gyro_integration_matches_gt_rotation(replay):
+    """Idealer Gyro aus synth.py, integriert zwischen zwei Bildern = GT-Drehung zwischen den Bildern."""
+    from slam.geometry import inv_T, rot_angle_deg
+    from slam.imu import ReplayGyro
+    g = ReplayGyro(replay, "keine")
+    worst = 0.0
+    for a, b in zip(replay.frames, replay.frames[1:]):
+        if a == replay.frames[0]:
+            g.step(a)
+        R = g.step(b)
+        Rgt = (inv_T(replay.gt_rel(a)) @ replay.gt_rel(b))[:3, :3]
+        worst = max(worst, rot_angle_deg(R.T @ Rgt))
+    assert worst < 0.01
+
+
+def test_gyro_noise_model_small():
+    """ICM-20948-Modell: nach 1 s Integration in Ruhe höchstens einige Zehntel Grad."""
+    from slam.imu import ImuNoise, integrate
+    from slam.geometry import rot_angle_deg
+    t = np.arange(0, 1.0, 0.01)
+    w = ImuNoise(seed=1).apply(t, np.zeros((len(t), 3)))
+    assert rot_angle_deg(integrate(t, w, 0.0, 1.0)) < 0.5
+
+
+def test_tg_imu_export_axes(tmp_path):
+    """TartanGround NED: Linksdrehung = −z (unten) → optisch −y; imu.npz mit Bildzeiten."""
+    from slam.tg_export import write_imu
+    src = tmp_path / "imu"
+    src.mkdir()
+    n = 200
+    t = np.arange(n) * 0.01
+    gyro = np.zeros((n, 3)); gyro[:, 2] = -0.5
+    acc = np.zeros((n, 3)); acc[:, 0] = 1.0; acc[:, 2] = -9.8
+    for k, v in dict(gyro=gyro, acc=acc, imu_time=t, cam_time=np.arange(20) * 0.1,
+                     ori_global=np.zeros((n, 3)), pos_global=np.zeros((n, 3))).items():
+        np.save(src / f"{k}.npy", v)
+    write_imu(str(tmp_path), str(src), [0, 3, 6, 9], {})
+    z = np.load(tmp_path / "imu.npz")
+    assert np.allclose(z["gyro"][0], [0, -0.5, 0]) and np.allclose(z["acc"][0], [0, -9.8, 1.0])
+    assert list(z["frame_id"]) == [0, 3, 6, 9] and np.allclose(z["frame_t"], [0, 0.3, 0.6, 0.9])
+
+
+def test_vo_lost_turns_with_gyro(replay):
+    """Verloren (kein Merkmal): Ort bleibt, Drehung folgt dem Gyro."""
+    from slam.imu import so3_exp
+    from slam.geometry import rot_angle_deg
+    from slam.stereo_vo import StereoVO
+    vo = StereoVO(360.6, 360.6, 319.5, 239.5, 90.0)
+    blank, disp = np.zeros((480, 640), np.uint8), np.zeros((480, 640), np.float32)
+    assert not vo.process(blank, disp).ok                        # erstes Bild leer: kein Absturz
+    img, _ = replay.load_pair(replay.frames[0])
+    assert vo.process(img, replay.gt_disp(replay.frames[0])).ok  # Keyframe
+    Rg = so3_exp(np.array([0, -np.radians(5), 0]))
+    for _ in range(4):
+        r = vo.process(blank, disp, Rg)
+    assert not r.ok and abs(rot_angle_deg(r.T[:3, :3]) - 20) < 1e-6 and np.allclose(r.T[:3, 3], 0)

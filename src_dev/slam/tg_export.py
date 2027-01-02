@@ -1,6 +1,12 @@
 """
 tg_export.py — TartanGround-Trajektorie als Replay-Ordner für die SLAM-Pipeline exportieren (WSL)
-Version 1.3 (02.01.2027)          Environment: stereo_wsl (nur numpy/cv2)
+Version 1.4 (02.01.2027)          Environment: stereo_wsl (nur numpy/cv2)
+V1.4: IMU mit exportieren (imu.npz, Format in slam/replay.py). Quelle: Ordner imu/ oder imu.zip im
+      Trajektorienordner, unter --meta-root oder unter --tg-root/_zip/<Trajektorie>/ (dort legt der
+      Hugging-Face-Download sie ab), oder --imu-zip. TartanGround: 100 Hz, Körperframe NED, ideal aus den
+      Posen abgeleitet (kein Rauschen, kein Bias). Umrechnung NED (x vor, y rechts, z unten) → optisch
+      (x rechts, y unten, z vor). Annahme: Körperachsen = Achsen der linken Frontkamera; das Skript
+      vergleicht dazu Gier-Winkel und Ort der IMU mit pose_lcam_front.txt und gibt die Abweichung aus.
 V1.3: list zeigt je Trajektorie den Schritt zwischen zwei vorhandenen Bildern (Median, m) und die Drehung
       (Median, °). Die VO braucht kleine Schritte: SLARC ≈ 0,03 m bei 15 FPS; CarWelding P0003 ausgedünnt
       hatte 0,48 m, dort ging die VO auch mit GT-Tiefe verloren.
@@ -19,6 +25,7 @@ Befehle:
     list     Trajektorien unter --tg-root mit Bildzahl, Posen ja/nein und H (Holdout-Umgebung, vom
              Netz nie gesehen: jede 7. Umgebung sortiert wie tg_holdout_every im Tuning) bzw. T (Training)
     export   eine Trajektorie → Replay-Ordner (Format in slam/replay.py)
+    imu      [V1.4] nur imu.npz in einen vorhandenen Replay-Ordner nachtragen (Bilder bleiben)
 
 Aufruf:
     conda activate stereo_wsl
@@ -117,6 +124,65 @@ def find_pose(d: str, tg_root: str, meta_root: str | None):
     return None
 
 
+def find_imu(d: str, tg_root: str, meta_root: str | None, explicit: str | None = None):
+    """[V1.4] Ordner imu/ oder imu.zip einer Trajektorie oder None."""
+    rel = os.path.relpath(d, tg_root)
+    roots = [d, os.path.join(tg_root, "_zip", rel)]
+    if meta_root:
+        roots.append(os.path.join(os.path.expanduser(meta_root), rel))
+    cands = [os.path.expanduser(explicit)] if explicit else []
+    for r in roots:
+        cands += [os.path.join(r, "imu"), os.path.join(r, "imu.zip")]
+    for c in cands:
+        if os.path.isdir(c) and os.path.exists(os.path.join(c, "gyro.npy")) or c.endswith(".zip") and os.path.isfile(c):
+            return c
+    return None
+
+
+def read_imu(src: str) -> dict:
+    """[V1.4] gyro, acc, imu_time, cam_time, ori_global, pos_global aus Ordner oder Zip."""
+    import io
+    import zipfile
+    names = ("gyro", "acc", "imu_time", "cam_time", "ori_global", "pos_global")
+    if os.path.isdir(src):
+        return {n: np.load(os.path.join(src, n + ".npy")) for n in names}
+    with zipfile.ZipFile(src) as z:
+        idx = {os.path.basename(m): m for m in z.namelist()}
+        return {n: np.load(io.BytesIO(z.read(idx[n + ".npy"]))) for n in names}
+
+
+def ned_to_opt(v: np.ndarray) -> np.ndarray:
+    """Vektoren NED-Körper (x vor, y rechts, z unten) → optisch (x rechts, y unten, z vor)."""
+    return np.stack([v[:, 1], v[:, 2], v[:, 0]], 1)
+
+
+def write_imu(out: str, src: str, frames: list, pose_lines: dict) -> None:
+    """[V1.4] imu.npz schreiben und gegen die Kamerapose prüfen."""
+    m = read_imu(src)
+    t, ct = m["imu_time"].astype(np.float64), m["cam_time"].astype(np.float64)
+    fr = [k for k in frames if k < len(ct)]
+    np.savez(os.path.join(out, "imu.npz"), t=t, gyro=ned_to_opt(m["gyro"]), acc=ned_to_opt(m["acc"]),
+             frame_id=np.array(fr, np.int64), frame_t=ct[fr])
+    rate = 1.0 / float(np.median(np.diff(t)))
+    msg = f"   IMU: {src}, {len(t)} Werte, {rate:.0f} Hz, {len(fr)} Bilder mit Zeit"
+    if pose_lines:
+        from slam.geometry import quat_to_R
+        dp, dy = [], []
+        for k in fr:
+            if k not in pose_lines:
+                continue
+            j = int(np.argmin(np.abs(t - ct[k])))
+            row = [float(v) for v in pose_lines[k][:7]]
+            R = quat_to_R(*row[3:7])
+            dp.append(np.linalg.norm(np.array(row[:3]) - m["pos_global"][j]))
+            yaw_c = np.arctan2(R[1, 0], R[0, 0])
+            dy.append(abs((yaw_c - m["ori_global"][j, 2] + np.pi) % (2 * np.pi) - np.pi))
+        if dp:
+            msg += (f"; gegen pose_lcam_front: Ort max {max(dp):.3f} m, Gier max {np.degrees(max(dy)):.2f}°"
+                    + ("" if max(dy) < np.radians(1) else "  ACHTUNG: Körper ≠ Kamera, Achsen prüfen"))
+    print(msg)
+
+
 def step_stats(pose_path: str, frames: list) -> tuple:
     """Median Schritt (m) und Drehung (°) zwischen aufeinanderfolgenden vorhandenen Bildern."""
     from slam.geometry import ned_pose_to_T, rot_angle_deg
@@ -211,13 +277,37 @@ def cmd_export(a) -> None:
     hold = any(e == env and h for e, _, h in trajectories(a.tg_root))
     write_meta(out, done, fx, fy, cx, cy, fB, fps, source="TartanGround (CMU AirLab, CC-BY-4.0)",
                traj=a.traj, stride=a.stride, crop=list(CROP), baseline_m=BASE_M, holdout=hold)
+    imu_src = None if a.no_imu else find_imu(d, a.tg_root, a.meta_root, a.imu_zip)      # [V1.4]
+    if imu_src:
+        write_imu(out, imu_src, done, pose_lines)
+    elif not a.no_imu:
+        print("   keine IMU gefunden (imu/ oder imu.zip) – Export ohne IMU")
     print(f"   {len(done)} Paare von {a.traj} ({'Holdout' if hold else 'Training'}, Bilder {done[0]}–{done[-1]}, "
           f"{fps:g} Hz) → {out}")
 
 
+def cmd_imu(a) -> None:
+    """[V1.4] imu.npz für einen vorhandenen Replay-Ordner (Bildnummern aus meta.json)."""
+    import json
+    out = os.path.expanduser(a.out)
+    meta = json.load(open(os.path.join(out, "meta.json"), encoding="utf-8"))
+    traj = a.traj or meta.get("traj")
+    d = os.path.join(a.tg_root, traj)
+    src = find_imu(d, a.tg_root, a.meta_root, a.imu_zip)
+    if not src:
+        sys.exit(f"keine IMU für {traj} (imu/ oder imu.zip unter {d}, {a.tg_root}/_zip/{traj} oder --meta-root; "
+                 "sonst --imu-zip)")
+    pose_lines = {}
+    pp = find_pose(d, a.tg_root, a.meta_root)
+    if pp:
+        rows = [ln.split() for ln in open(pp, encoding="utf-8") if ln.strip() and not ln.startswith("#")]
+        pose_lines = {k: rows[k] for k in meta["frames"] if k < len(rows)}
+    write_imu(out, src, meta["frames"], pose_lines)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
-    ap.add_argument("cmd", choices=("list", "export"))
+    ap.add_argument("cmd", choices=("list", "export", "imu"))
     ap.add_argument("--tg-root", default="/mnt/h/datasets/TartanGround")
     ap.add_argument("--meta-root", default="~/datasets/TartanGround",
                     help="Ordner des meta-Downloads (tartanground_fetch.py meta --root)")
@@ -229,9 +319,15 @@ def main() -> None:
     ap.add_argument("--stride", type=int, default=1, help="jede n-te Aufnahme (TartanGround: 10 Hz)")
     ap.add_argument("--fps", type=float, default=10.0, help="Aufnahmerate der Quelle")
     ap.add_argument("--no-gt", action="store_true", help="ohne GT-Disparität (nur Backend hef)")
+    ap.add_argument("--imu-zip", help="export: imu.zip oder imu/-Ordner, falls nicht automatisch gefunden")
+    ap.add_argument("--no-imu", action="store_true", help="export: ohne IMU")
     a = ap.parse_args()
     if a.cmd == "list":
         cmd_list(a)
+    elif a.cmd == "imu":
+        if not a.out:
+            sys.exit("imu braucht --out (vorhandener Replay-Ordner)")
+        cmd_imu(a)
     else:
         if not a.traj or not a.out:
             sys.exit("export braucht --traj und --out")

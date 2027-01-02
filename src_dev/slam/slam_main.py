@@ -1,6 +1,8 @@
 """
 slam_main.py — SLAM-Prozess auf dem Pi: percep_buffer → Stereo-VO → Karte/Blackboard
-Version 1.1 (02.01.2027)          venv: slam (numpy, cv2, posix_ipc)   (vorher: leeres Gerüst)
+Version 1.2 (02.01.2027)          venv: slam (numpy, cv2, posix_ipc)   (vorher: leeres Gerüst)
+V1.2: Replay mit imu.npz → zusätzlich Lauf „Perzeption + Gyro“ (--imu icm20948|keine|aus). Auf dem Roboter
+      kommt der Gyro später aus dem sensors-Prozess; bis dahin nur im Replay.
 V1.1: --compare (nur Replay mit gt_disp): zusätzlich „GT-Tiefe + VO“ und „Referenz“ über denselben Strom,
       eine HTML-Ansicht zum Vergleich (slam/core.py Session). Rechnet die VO zweimal – mit --lockstep nutzen.
 
@@ -51,6 +53,8 @@ def main() -> None:
     ap.add_argument("--band", help="Hindernishöhe über Boden in m, z. B. 0.1,0.6")
     ap.add_argument("--snapshot-s", type=float, default=5.0)
     ap.add_argument("--out", help="HTML des Viewers bei Ende")
+    ap.add_argument("--imu", choices=("icm20948", "keine", "aus"), default="icm20948",
+                    help="Replay mit imu.npz: Gyro mit Fehlermodell ICM-20948, ideal (keine) oder aus")
     a = ap.parse_args()
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
@@ -70,7 +74,13 @@ def main() -> None:
     compare = bool(a.compare and replay is not None and replay.has_gt_disp())
     if a.compare and not compare:
         print("[slam] --compare braucht --replay mit gt_disp – nur der Lauf der Perzeption")
-    ses = Session(fx, fy, cx, cy, fB, ("real", "gt", "ref") if compare else ("real",), meta, cfg,
+    gyro = None
+    if replay is not None and a.imu != "aus" and replay.imu() is not None:      # [V1.2]
+        from slam.imu import ReplayGyro
+        gyro = ReplayGyro(replay, a.imu)
+        meta["imu_noise"] = a.imu
+    names = ("real",) + (("imu",) if gyro else ()) + (("gt", "ref") if compare else ())
+    ses = Session(fx, fy, cx, cy, fB, names, meta, cfg,
                   snap_every=a.snap_every if compare else 0, real_pose=a.pose)
     core = ses.main
 
@@ -79,7 +89,8 @@ def main() -> None:
     sem = posix_ipc.Semaphore(PERCEP_READY_SEM)
     done = posix_ipc.Semaphore(SLAM_DONE_SEM) if a.lockstep else None
     snap_dir = os.path.dirname(a.out) if a.out else os.path.dirname(default_out("x"))
-    print(f"[slam] bereit (fx {fx:.1f}, fB {fB:.2f}, Pose {a.pose}{', Vergleich mit GT' if compare else ''})")
+    print(f"[slam] bereit (fx {fx:.1f}, fB {fB:.2f}, Pose {a.pose}{', Vergleich mit GT' if compare else ''}"
+          f"{', Gyro ' + a.imu if gyro else ''})")
     backend_seen = None
     t_first, t_snap = None, time.monotonic()
     try:
@@ -96,12 +107,18 @@ def main() -> None:
                 t = (fr["t_ns"] - t_first) / 1e9
                 gt = replay.gt_rel(fr["kennung"]) if replay is not None else None
                 gd = replay.gt_disp(fr["kennung"]) if compare else None
-                res = ses.step(fr["kennung"], fr["img"], t, gt, real=(fr["disp"], fr["seg"], fr["dets"]), gt_disp=gd)
+                Rg = gyro.step(fr["kennung"]) if gyro else None
+                res = ses.step(fr["kennung"], fr["img"], t, gt, real=(fr["disp"], fr["seg"], fr["dets"]), gt_disp=gd,
+                               gyro=Rg)
                 v = res["real"]["vo"]
                 if core.n % 50 == 0 or not v.ok:
                     e = ""
                     if gt is not None:
                         e = f", Fehler {float(((v.T[:3, 3] - gt[:3, 3]) ** 2).sum()) ** 0.5:.2f} m"
+                    if "imu" in res and gt is not None:                 # [V1.2]
+                        w = res["imu"]["vo"]
+                        e += (f" | Gyro {'ok' if w.ok else 'verloren'}, "
+                              f"Fehler {float(((w.T[:3, 3] - gt[:3, 3]) ** 2).sum()) ** 0.5:.2f} m")
                     print(f"[slam] {core.n} Bilder, VO {'ok' if v.ok else 'verloren'}, Inlier {v.inliers}, "
                           f"{v.ms:.0f} ms{e}")
             if done is not None:

@@ -4,17 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SLARC SLAM-Replay</title>
-<!-- slam/viewer.html – Version 2.0 (02.01.2027): mehrere Läufe (Perzeption, GT-Tiefe + VO, Referenz),
+<!-- slam/viewer.html – Version 2.1 (02.01.2027): V2.1 Lauf „Perzeption + Gyro“ (imu).
+     Version 2.0: mehrere Läufe (Perzeption, GT-Tiefe + VO, Referenz),
      Kartenvergleich, Tiefenfehler je Bild, Vorschaubilder. Daten: slam/core.py Session.finish(). -->
 <style>
 :root { --bg:#f6f5f1; --panel:#ffffff; --fg:#1d2a2a; --muted:#66706e; --line:#d9dcd6;
-  --unk:#e4e2dc; --free:#fbfaf6; --occ:#2f3b3a; --real:#c2410c; --gtd:#2563eb; --ref:#0f766e;
+  --unk:#e4e2dc; --free:#fbfaf6; --occ:#2f3b3a; --real:#c2410c; --imu:#be185d; --gtd:#2563eb; --ref:#0f766e;
   --obj:#7c3aed; --fr:#ca8a04; --bad:#b91c1c; --phantom:#ef4444; --missed:#a21caf; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#121615; --panel:#1a201f; --fg:#e3e8e6;
-  --muted:#93a09c; --line:#2c3533; --unk:#242b2a; --free:#384341; --occ:#d6ddd9; --real:#fb923c; --gtd:#60a5fa; --ref:#2dd4bf;
+  --muted:#93a09c; --line:#2c3533; --unk:#242b2a; --free:#384341; --occ:#d6ddd9; --real:#fb923c; --imu:#f472b6; --gtd:#60a5fa; --ref:#2dd4bf;
   --obj:#a78bfa; --fr:#facc15; --bad:#f87171; --phantom:#f87171; --missed:#e879f9; color-scheme:dark } }
 :root[data-theme="dark"] { --bg:#121615; --panel:#1a201f; --fg:#e3e8e6; --muted:#93a09c; --line:#2c3533; --unk:#242b2a;
-  --free:#384341; --occ:#d6ddd9; --real:#fb923c; --gtd:#60a5fa; --ref:#2dd4bf; --obj:#a78bfa; --fr:#facc15; --bad:#f87171;
+  --free:#384341; --occ:#d6ddd9; --real:#fb923c; --imu:#f472b6; --gtd:#60a5fa; --ref:#2dd4bf; --obj:#a78bfa; --fr:#facc15; --bad:#f87171;
   --phantom:#f87171; --missed:#e879f9; color-scheme:dark }
 * { box-sizing:border-box }
 body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -83,9 +84,9 @@ h2:first-child { margin-top:0 }
 <script>
 const D = /*__SLAM_DATA__*/null;
 const RUNS = D.runs, M = D.meta.map, CMP = D.compare || {}, DEP = D.depth || [], SN = D.snaps || [];
-const COL = { real: '--real', gt: '--gtd', ref: '--ref' };
+const COL = { real: '--real', imu: '--imu', gt: '--gtd', ref: '--ref' };
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-const SHORT = { real: 'Perzeption', gt: 'GT-Tiefe', ref: 'Referenz' };
+const SHORT = { real: 'Perzeption', imu: '+ Gyro', gt: 'GT-Tiefe', ref: 'Referenz' };
 const short = r => SHORT[r.name] || r.label;
 const main = RUNS.find(r => r.name === 'real') || RUNS[0];
 const F = main.frames;
