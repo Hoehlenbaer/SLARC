@@ -1,6 +1,8 @@
 """
 tg_export.py — TartanGround-Trajektorie als Replay-Ordner für die SLAM-Pipeline exportieren (WSL)
-Version 1.1 (02.01.2027)          Environment: stereo_wsl (nur numpy/cv2)
+Version 1.2 (02.01.2027)          Environment: stereo_wsl (nur numpy/cv2)
+V1.2: ausgedünnte Trajektorien (tartanground_fetch.py --keep-every N behält die Bildnummern): Bildrate im
+      Replay = 10 Hz / N, Warnung zu den Posen nur noch, wenn Bildnummern über die Posendatei hinausgehen.
 V1.1: Posen auch aus dem meta-Download suchen (--meta-root, Standard ~/datasets/TartanGround, wo
       tartanground_fetch.py meta sie ablegt); list zählt Holdout-Umgebungen und zeigt, wo die Posen liegen.
 
@@ -138,6 +140,8 @@ def cmd_export(a) -> None:
         sys.exit(f"Trajektorie unvollständig oder fehlt: {d} (braucht {', '.join(CAMS)})")
     L, R, D = (frame_index(os.path.join(d, c)) for c in CAMS)
     keys = sorted(set(L) & set(R) & (set(D) if not a.no_gt else set(L)))
+    gap = int(np.median(np.diff(keys))) if len(keys) > 1 else 1      # [V1.2] ausgedünnt: Abstand der Bildnummern
+    fps = a.fps / (gap * a.stride)
     sel = keys[a.start:a.start + a.count * a.stride:a.stride]
     if not sel:
         sys.exit(f"keine Bilder ab {a.start} (Trajektorie hat {len(keys)})")
@@ -152,8 +156,10 @@ def cmd_export(a) -> None:
     if pp:
         print(f"   Posen: {pp}")
         rows = [ln.split() for ln in open(pp, encoding="utf-8") if ln.strip() and not ln.startswith("#")]
-        if len(rows) != len(L):
-            print(f"   Achtung: {len(rows)} Posen, aber {len(L)} Bilder – Zuordnung Zeile k = Bild k unsicher")
+        if max(L) >= len(rows):
+            print(f"   Achtung: Bildnummern bis {max(L)}, aber nur {len(rows)} Posen – Zuordnung Zeile k = Bild k unsicher")
+        elif gap > 1:
+            print(f"   {len(rows)} Posen, {len(L)} Bilder: ausgedünnt auf jedes {gap}. Bild (Bildnummer = Zeile der Posen)")
         pose_lines = {k: rows[k] for k in sel if k < len(rows)}
     else:
         print(f"   pose_lcam_front.txt weder in {d} noch unter --meta-root {a.meta_root}: "
@@ -183,10 +189,10 @@ def cmd_export(a) -> None:
                     f.write(f"{k} " + " ".join(pose_lines[k][:7]) + "\n")
     env = a.traj.split("/")[0]
     hold = any(e == env and h for e, _, h in trajectories(a.tg_root))
-    write_meta(out, done, fx, fy, cx, cy, fB, a.fps / a.stride, source="TartanGround (CMU AirLab, CC-BY-4.0)",
+    write_meta(out, done, fx, fy, cx, cy, fB, fps, source="TartanGround (CMU AirLab, CC-BY-4.0)",
                traj=a.traj, stride=a.stride, crop=list(CROP), baseline_m=BASE_M, holdout=hold)
     print(f"   {len(done)} Paare von {a.traj} ({'Holdout' if hold else 'Training'}, Bilder {done[0]}–{done[-1]}, "
-          f"{a.fps / a.stride:g} Hz) → {out}")
+          f"{fps:g} Hz) → {out}")
 
 
 def main() -> None:
