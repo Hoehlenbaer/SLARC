@@ -1,6 +1,8 @@
 """
 tg_export.py — TartanGround-Trajektorie als Replay-Ordner für die SLAM-Pipeline exportieren (WSL)
-Version 1.0 (02.01.2027)          Environment: stereo_wsl (nur numpy/cv2)
+Version 1.1 (02.01.2027)          Environment: stereo_wsl (nur numpy/cv2)
+V1.1: Posen auch aus dem meta-Download suchen (--meta-root, Standard ~/datasets/TartanGround, wo
+      tartanground_fetch.py meta sie ablegt); list zählt Holdout-Umgebungen und zeigt, wo die Posen liegen.
 
 Die Bilder werden genau wie im Training aufbereitet (FusedHexapodModel_V5_3-Tuning: Mitte 568 × 426
 aus 640 × 640, linear auf 640 × 480, dann Grau). Damit stehen sie so im Replay-Ordner, wie die
@@ -22,9 +24,10 @@ Aufruf:
 Danach den Ordner auf den Pi kopieren (≈ 0,4 MB je Bildpaar mit GT-Disparität, ≈ 0,25 MB ohne):
     rsync -a ~/replay/hospital_p0 admin@slarc:~/replay/
 
-Posen: pose_lcam_front.txt im Trajektorienordner (tx ty tz qx qy qz qw, NED, eine Zeile je Bild ab 0,
-wie TartanAir). Fehlt die Datei, exportiert das Skript ohne Posen (dann kein Vergleich mit GT) und
-sagt es. Annahme: Zeile k gehört zu Bild k – das Skript prüft die Zeilenzahl gegen die Bildzahl.
+Posen: pose_lcam_front.txt (tx ty tz qx qy qz qw, NED, eine Zeile je Bild ab 0, wie TartanAir). Sie kommen
+in TartanGround mit der Modalität „meta“, nicht mit den Bildern. Gesucht wird im Trajektorienordner, dann unter
+--meta-root/<Umgebung>/<Data_…>/<P…>/ (auch tiefer). Fehlt die Datei, exportiert das Skript ohne Posen
+(dann kein Vergleich der Bahn mit GT) und sagt es. Annahme: Zeile k gehört zu Bild k – das Skript prüft die Zeilenzahl gegen die Bildzahl.
 """
 
 from __future__ import annotations
@@ -93,6 +96,22 @@ def intrinsics() -> tuple[float, float, float, float]:
     return fx, fx, cx, cy
 
 
+def find_pose(d: str, tg_root: str, meta_root: str | None):
+    """Pfad zu pose_lcam_front.txt einer Trajektorie oder None (Trajektorienordner, dann meta-Ordner)."""
+    p = os.path.join(d, "pose_lcam_front.txt")
+    if os.path.exists(p):
+        return p
+    if meta_root:
+        m = os.path.join(os.path.expanduser(meta_root), os.path.relpath(d, tg_root))
+        p = os.path.join(m, "pose_lcam_front.txt")
+        if os.path.exists(p):
+            return p
+        hits = sorted(glob.glob(os.path.join(m, "**", "pose_lcam_front.txt"), recursive=True))
+        if hits:
+            return hits[0]
+    return None
+
+
 def cmd_list(a) -> None:
     rows = trajectories(a.tg_root)
     if a.env:
@@ -101,9 +120,16 @@ def cmd_list(a) -> None:
         sys.exit(f"keine Trajektorien unter {a.tg_root}")
     for env, d, hold in rows:
         n = len(frame_index(os.path.join(d, CAMS[0])))
-        pose = "Posen" if os.path.exists(os.path.join(d, "pose_lcam_front.txt")) else "ohne Posen"
+        pp = find_pose(d, a.tg_root, a.meta_root)
+        pose = "ohne Posen" if pp is None else ("Posen" if pp.startswith(d) else "Posen (meta)")
         print(f"   {'H' if hold else 'T'}  {os.path.relpath(d, a.tg_root):<50} {n:>5} Bilder  {pose}")
-    print("H = Holdout (Netz hat die Umgebung nie gesehen), T = Training (Stereo dort geschönt)")
+    envs_h = {e for e, _, h in rows if h}
+    print(f"H = Holdout (Netz hat die Umgebung nie gesehen), T = Training (Stereo dort geschönt). "
+          f"Holdout: {sum(h for _, _, h in rows)} Trajektorien aus {len(envs_h)} Umgebungen"
+          f"{'' if a.env else ' (v54-Training: 18 aus 9)'}")
+    if not any(find_pose(d, a.tg_root, a.meta_root) for _, d, _ in rows):
+        print(f"Keine Posen gefunden – meta laden (src_dev/ai/tartanground_fetch.py meta) oder --meta-root setzen "
+              f"(jetzt {a.meta_root})")
 
 
 def cmd_export(a) -> None:
@@ -122,14 +148,16 @@ def cmd_export(a) -> None:
     fB = fx * BASE_M
 
     pose_lines = {}
-    pp = os.path.join(d, "pose_lcam_front.txt")
-    if os.path.exists(pp):
+    pp = find_pose(d, a.tg_root, a.meta_root)
+    if pp:
+        print(f"   Posen: {pp}")
         rows = [ln.split() for ln in open(pp, encoding="utf-8") if ln.strip() and not ln.startswith("#")]
         if len(rows) != len(L):
             print(f"   Achtung: {len(rows)} Posen, aber {len(L)} Bilder – Zuordnung Zeile k = Bild k unsicher")
         pose_lines = {k: rows[k] for k in sel if k < len(rows)}
     else:
-        print("   pose_lcam_front.txt fehlt: Export ohne Posen (kein Vergleich mit GT)")
+        print(f"   pose_lcam_front.txt weder in {d} noch unter --meta-root {a.meta_root}: "
+              "Export ohne Posen (kein Vergleich der Bahn mit GT)")
 
     done = []
     for k in sel:
@@ -165,6 +193,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("cmd", choices=("list", "export"))
     ap.add_argument("--tg-root", default="/mnt/h/datasets/TartanGround")
+    ap.add_argument("--meta-root", default="~/datasets/TartanGround",
+                    help="Ordner des meta-Downloads (tartanground_fetch.py meta --root)")
     ap.add_argument("--env", help="list: nur Umgebungen, deren Name dies enthält")
     ap.add_argument("--traj", help="export: Pfad relativ zu --tg-root, z. B. Hospital/Data_omni/P0000")
     ap.add_argument("--out", help="export: Replay-Ordner")
